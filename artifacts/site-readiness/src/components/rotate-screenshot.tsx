@@ -1,11 +1,9 @@
 import { useState } from "react";
-import { onlineManager, useQueryClient } from "@tanstack/react-query";
-import {
-  useRotateFindingScreenshot,
-  getGetReportQueryKey,
-} from "@workspace/api-client-react";
+import { onlineManager } from "@tanstack/react-query";
+import { useRotateFindingScreenshot } from "@workspace/api-client-react";
 import type { Report, Finding } from "@workspace/api-client-react";
 import { statusOf } from "@/lib/api-errors";
+import { bodyOrNull, useCommitOwnWrite } from "@/lib/own-write";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { Loader2, RotateCw } from "lucide-react";
@@ -70,7 +68,7 @@ export function RotateScreenshot({
   report: Report;
   finding: Finding;
 }) {
-  const queryClient = useQueryClient();
+  const commitOwnWrite = useCommitOwnWrite();
   const [failed, setFailed] = useState<string | null>(null);
   const [pending, setPending] = useState<Quarter | null>(null);
 
@@ -93,29 +91,25 @@ export function RotateScreenshot({
       // list, and a finding whose picture changed can take a different branch.
       // A per-call `onSuccess` would then never clear the preview and the card
       // would keep showing a transform on top of an already-turned picture.
-      onSuccess: async (updated) => {
-        const queryKey = getGetReportQueryKey(report.id);
-        // CANCEL BEFORE SEEDING, or an older read wins the race. The session
-        // probe refetches this report on window focus and on reconnect, both of
-        // which happen constantly on a jobsite, so a GET can be in flight that
-        // READ the report before this write committed. Seeding without
-        // cancelling leaves that older response free to land afterwards and
-        // overwrite the cache with the previous revision: the picture appears
-        // to snap back to sideways with nothing pending, while the database and
-        // the delivered PDF are turned, and the PM's next edit is refused for a
-        // revision they never saw move. A paused fetch is parked rather than
-        // dropped, so this covers the offline case too.
-        await queryClient.cancelQueries({ queryKey });
-        // SEED, do not merely invalidate. The response IS the new report, and
-        // waiting for a second GET on a jobsite connection leaves the PM
-        // looking at the old picture with no confirmation. A 204 means the
-        // write landed and could not be read back, so there is nothing to seed
-        // and the refetch is the recovery.
-        if (updated && typeof updated === "object" && "revision" in updated) {
-          queryClient.setQueryData(queryKey, updated);
-        } else {
-          queryClient.invalidateQueries({ queryKey });
-        }
+      onSuccess: async (updated, variables) => {
+        // Cancel, announce, then seed, in that order and for three separate
+        // reasons. `commitOwnWrite` owns all three; the reasoning that used to
+        // live here is on that function now, including the one this card was
+        // written for. The short version of the cancel is that an older GET
+        // landing afterwards puts the cache back a revision, and the PM's next
+        // edit is then refused for a revision they never saw move.
+        //
+        // The announce is what stops a turn refusing an editor the PM left
+        // open elsewhere on the page. NOT this finding's own editor: this
+        // control lives in `FindingEditor`'s children, which render only while
+        // that editor is CLOSED, so the two are never on screen together. The
+        // refusals a turn caused were any other section's open editor, another
+        // finding's, and a turn still in flight when Edit is tapped here.
+        await commitOwnWrite(
+          variables.reportId,
+          variables.data.expected_revision,
+          bodyOrNull(updated),
+        );
       },
     },
   });

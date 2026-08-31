@@ -12,6 +12,7 @@ import {
   type Report,
 } from "@workspace/api-client-react";
 import {
+  AddFindingSection,
   ActionItemsEditor,
   FindingEditor,
   ReportDetailsEditor,
@@ -30,6 +31,27 @@ import {
   TEST_USER,
   createTestQueryClient,
 } from "@/test/utils";
+import { OwnWriteProvider, useCommitOwnWrite } from "@/lib/own-write";
+import type { ReactElement } from "react";
+import type { QueryClient } from "@tanstack/react-query";
+import type { AuthUser } from "@workspace/api-client-react";
+
+/**
+ * The report page's own-write broadcast, around the components under test.
+ *
+ * LOCAL to this file, and deliberately NOT added to `renderSignedIn` in
+ * `@/test/utils`. `useCommitOwnWrite` throws without a provider precisely so
+ * that a tree which forgot one fails loudly; putting the provider in the shared
+ * render helper would make every component test pass without it and turn that
+ * throw into decoration. `own-write.test.tsx` keeps the positive control that
+ * the throw still fires.
+ */
+const renderInPage = (
+  ui: ReactElement,
+  queryClient?: QueryClient,
+  user?: AuthUser,
+) =>
+  renderSignedIn(<OwnWriteProvider>{ui}</OwnWriteProvider>, queryClient, user);
 
 // What this file protects: what a save actually PUTS ON THE WIRE, and what a PM
 // sees while it is happening or after it fails.
@@ -140,7 +162,7 @@ describe("SummaryEditor", () => {
     };
     const fetchStub = stubFetch(() => jsonResponse(saved));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -171,7 +193,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -200,7 +222,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -225,7 +247,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => pendingForever());
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -254,7 +276,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => errorResponse(500));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -282,7 +304,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -324,7 +346,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -348,7 +370,7 @@ describe("SummaryEditor", () => {
     const saved: Report = { ...baseReport, summary: "The slab is cured." };
     stubFetch(() => jsonResponse(saved));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -372,7 +394,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -411,7 +433,7 @@ describe("a draft outliving the page it was typed on", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    const first = renderSignedIn(
+    const first = renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -427,7 +449,7 @@ describe("a draft outliving the page it was typed on", () => {
     // Navigating away. Nothing was saved: no PATCH went out.
     first.unmount();
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -457,7 +479,7 @@ describe("a draft outliving the page it was typed on", () => {
       user: ReturnType<typeof userEvent.setup>,
       text = "Typed before they edited.",
     ) => {
-      const first = renderSignedIn(
+      const first = renderInPage(
         <Harness
           initial={baseReport}
           render={(report) => <SummaryEditor report={report} />}
@@ -503,7 +525,7 @@ describe("a draft outliving the page it was typed on", () => {
         summary: "Their rewrite.",
         revision: 9,
       };
-      renderSignedIn(
+      renderInPage(
         <Harness
           initial={moved}
           render={(report) => <SummaryEditor report={report} />}
@@ -549,7 +571,7 @@ describe("a draft outliving the page it was typed on", () => {
       );
       await stashADraft(user);
 
-      renderSignedIn(<LiveSummary initial={moved} />);
+      renderInPage(<LiveSummary initial={moved} />);
       await user.click(
         screen.getByRole("button", { name: /edit the executive summary/i }),
       );
@@ -587,7 +609,7 @@ describe("a draft outliving the page it was typed on", () => {
         JSON.stringify("Words from before the deploy."),
       );
 
-      renderSignedIn(<LiveSummary initial={{ ...baseReport, revision: 9 }} />);
+      renderInPage(<LiveSummary initial={{ ...baseReport, revision: 9 }} />);
       await user.click(
         screen.getByRole("button", { name: /edit the executive summary/i }),
       );
@@ -614,7 +636,7 @@ describe("a draft outliving the page it was typed on", () => {
       const fetchStub = stubFetch(() => jsonResponse(baseReport));
       await stashADraft(user, "Nobody else touched this.");
 
-      renderSignedIn(
+      renderInPage(
         <Harness
           initial={baseReport}
           render={(report) => <SummaryEditor report={report} />}
@@ -682,7 +704,7 @@ describe("a draft outliving the page it was typed on", () => {
         JSON.stringify("Words from before the deploy."),
       );
 
-      renderSignedIn(
+      renderInPage(
         <Harness
           initial={{ ...baseReport, revision: 9 }}
           render={(report) => <SummaryEditor report={report} />}
@@ -775,7 +797,7 @@ describe("a draft outliving the page it was typed on", () => {
       return jsonResponse(done ? saved : baseReport);
     });
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -872,12 +894,18 @@ describe("a draft outliving the page it was typed on", () => {
         bodyAfter((m.index ?? 0) + m[0].length).includes("stash.forget()"),
       ).length;
 
+    // `async` is optional in the pattern because every success handler on this
+    // page became one when the own-write announcement landed: they await the
+    // cache commit before collapsing the editor. A matcher pinned to the
+    // synchronous spelling reported ZERO here, which reads as "no editor clears
+    // its stash any more" for a pairing that never changed. Spelling, not rule.
+    const onSuccessOpener = /onSuccess: (?:async )?\([^)]*\) => \{/g;
     expect(clearsInside(/useReportEdit\(report\.id, \(\) => \{/g)).toBe(3);
-    expect(clearsInside(/onSuccess: \([^)]*\) => \{/g)).toBe(2);
+    expect(clearsInside(onSuccessOpener)).toBe(2);
     // The scan is only worth anything if it can also SEE handlers that do not
     // clear. A matcher that found nothing at all would satisfy the two counts
     // above the moment they were both zero.
-    const allOnSuccess = [...code.matchAll(/onSuccess: \([^)]*\) => \{/g)];
+    const allOnSuccess = [...code.matchAll(onSuccessOpener)];
     expect(allOnSuccess.length).toBeGreaterThan(2);
   });
 
@@ -885,7 +913,7 @@ describe("a draft outliving the page it was typed on", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    const first = renderSignedIn(
+    const first = renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -900,7 +928,7 @@ describe("a draft outliving the page it was typed on", () => {
     await user.type(screen.getByRole("textbox"), baseReport.summary);
     first.unmount();
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -915,7 +943,7 @@ describe("a draft outliving the page it was typed on", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    const first = renderSignedIn(
+    const first = renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -930,7 +958,7 @@ describe("a draft outliving the page it was typed on", () => {
     await user.click(screen.getByRole("button", { name: /discard changes/i }));
     first.unmount();
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -948,7 +976,7 @@ describe("when somebody else edited first", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse({ error: "conflict" }, { status: 409 }));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -1022,7 +1050,7 @@ describe("when somebody else edited first", () => {
       return jsonResponse(conflicted ? theirs : baseReport);
     });
 
-    renderSignedIn(<LiveHarness />);
+    renderInPage(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1087,7 +1115,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderSignedIn(<LiveHarness />);
+    renderInPage(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1162,7 +1190,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderSignedIn(<LiveHarness />);
+    renderInPage(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1243,7 +1271,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    const { queryClient } = renderSignedIn(<LiveHarness />);
+    const { queryClient } = renderInPage(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1344,7 +1372,7 @@ describe("when somebody else edited first", () => {
       });
     });
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -1405,7 +1433,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderSignedIn(<LiveHarness />);
+    renderInPage(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1477,7 +1505,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderSignedIn(<LiveHarness />);
+    renderInPage(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1521,7 +1549,7 @@ describe("when somebody else edited first", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -1755,7 +1783,7 @@ describe("whether their edit was in THIS section", () => {
         const user = userEvent.setup();
         const after = editor.changedHere();
         saveSucceedsAs(after);
-        renderSignedIn(<LiveHarness render={editor.render} />);
+        renderInPage(<LiveHarness render={editor.render} />);
 
         await user.click(screen.getByRole("button", { name: editor.open }));
         await editor.type(user);
@@ -1788,7 +1816,7 @@ describe("whether their edit was in THIS section", () => {
             ? jsonResponse({ error: "boom" }, { status: 500 })
             : jsonResponse(baseReport),
         );
-        const first = renderSignedIn(<LiveHarness render={editor.render} />);
+        const first = renderInPage(<LiveHarness render={editor.render} />);
 
         await user.click(screen.getByRole("button", { name: editor.open }));
         await editor.type(user);
@@ -1805,7 +1833,7 @@ describe("whether their edit was in THIS section", () => {
         expect(returned).toBe(editor.typedText);
         first.unmount();
 
-        renderSignedIn(<LiveHarness render={editor.render} />);
+        renderInPage(<LiveHarness render={editor.render} />);
         // Announced before anything is opened, so the draft is not a surprise.
         expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
         await user.click(screen.getByRole("button", { name: editor.open }));
@@ -1841,7 +1869,7 @@ describe("whether their edit was in THIS section", () => {
       }
       return jsonResponse(conflicted ? after : baseReport);
     });
-    renderSignedIn(
+    renderInPage(
       <LiveHarness
         render={(report) => (
           <>
@@ -1901,7 +1929,7 @@ describe("whether their edit was in THIS section", () => {
       const arrive = async (after: Report) => {
         const user = userEvent.setup();
         serveUntilConflict(after);
-        renderSignedIn(<LiveHarness render={editor.render} />);
+        renderInPage(<LiveHarness render={editor.render} />);
         await user.click(screen.getByRole("button", { name: editor.open }));
         await editor.type(user);
         await user.click(screen.getByRole("button", { name: editor.save }));
@@ -1958,7 +1986,7 @@ describe("whether their edit was in THIS section", () => {
         const user = userEvent.setup();
         const after = editor.changedHere();
         serveUntilConflict(after);
-        const { queryClient } = renderSignedIn(
+        const { queryClient } = renderInPage(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2040,7 +2068,7 @@ describe("whether their edit was in THIS section", () => {
         after: Report,
       ) => {
         const user = userEvent.setup();
-        const { queryClient } = renderSignedIn(
+        const { queryClient } = renderInPage(
           <LiveHarness render={editor.render} />,
         );
         await user.click(screen.getByRole("button", { name: editor.open }));
@@ -2092,7 +2120,7 @@ describe("whether their edit was in THIS section", () => {
         // they had already been shown.
         const server = concurrentServer();
         const user = userEvent.setup();
-        const { queryClient } = renderSignedIn(
+        const { queryClient } = renderInPage(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2236,7 +2264,7 @@ describe("whether their edit was in THIS section", () => {
           }
           return jsonResponse(landed ? after : baseReport);
         });
-        const { queryClient } = renderSignedIn(
+        const { queryClient } = renderInPage(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2283,7 +2311,7 @@ describe("whether their edit was in THIS section", () => {
           }
           return jsonResponse(moved ? after : baseReport);
         });
-        const { queryClient } = renderSignedIn(
+        const { queryClient } = renderInPage(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2334,7 +2362,7 @@ describe("whether their edit was in THIS section", () => {
           if (!landed) return jsonResponse(baseReport);
           return jsonResponse(after);
         });
-        const { queryClient } = renderSignedIn(
+        const { queryClient } = renderInPage(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2371,7 +2399,7 @@ describe("whether their edit was in THIS section", () => {
           }
           return conflicted ? pendingForever() : jsonResponse(baseReport);
         });
-        renderSignedIn(<LiveHarness render={editor.render} />);
+        renderInPage(<LiveHarness render={editor.render} />);
 
         await user.click(screen.getByRole("button", { name: editor.open }));
         await editor.type(user);
@@ -2440,7 +2468,7 @@ describe("whether their edit was in THIS section", () => {
     });
 
     const user = userEvent.setup();
-    const { queryClient } = renderSignedIn(
+    const { queryClient } = renderInPage(
       <LiveHarness render={(report) => <SummaryEditor report={report} />} />,
     );
     const revisionInCache = () =>
@@ -2514,7 +2542,7 @@ describe("where focus goes when a section flips mode", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -2532,7 +2560,7 @@ describe("where focus goes when a section flips mode", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -2561,7 +2589,7 @@ describe("where focus goes when a section flips mode", () => {
     stubFetch(() => jsonResponse(baseReport));
     const empty: Report = { ...baseReport, action_items_for_gc: [] };
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={empty}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2592,7 +2620,7 @@ describe("where focus goes when a section flips mode", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2622,7 +2650,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
+    renderInPage(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     const title = screen.getByLabelText(/^title$/i);
@@ -2651,7 +2679,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
+    renderInPage(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     const location = screen.getByLabelText(/^location$/i);
@@ -2672,7 +2700,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
+    renderInPage(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     await user.clear(screen.getByLabelText(/^trade$/i));
@@ -2693,7 +2721,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
+    renderInPage(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     await user.clear(screen.getByLabelText(/^title$/i));
@@ -2713,7 +2741,7 @@ describe("ActionItemsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2750,7 +2778,7 @@ describe("ActionItemsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2781,7 +2809,7 @@ describe("ActionItemsEditor", () => {
     stubFetch(() => jsonResponse(baseReport));
     const empty: Report = { ...baseReport, action_items_for_gc: [] };
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={empty}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2805,7 +2833,7 @@ describe("ReportDetailsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <ReportDetailsEditor report={report} />}
@@ -2832,7 +2860,7 @@ describe("ReportDetailsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => <ReportDetailsEditor report={report} />}
@@ -2889,7 +2917,7 @@ describe("whose draft it is", () => {
   it("keys the draft on the signed-in person", async () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
-    renderSignedIn(<LiveSummaryPage />);
+    renderInPage(<LiveSummaryPage />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -2916,7 +2944,7 @@ describe("whose draft it is", () => {
   it("does not move an open draft to whoever the session becomes", async () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
-    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+    const { queryClient } = renderInPage(<LiveSummaryPage />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -2966,7 +2994,12 @@ describe("whose draft it is", () => {
     const theirs = draftKey(TEST_USER.id, baseReport.id, "summary");
     window.sessionStorage.setItem(theirs, JSON.stringify("Still here."));
 
-    renderWithClient(<LiveSummaryPage />, client);
+    renderWithClient(
+      <OwnWriteProvider>
+        <LiveSummaryPage />
+      </OwnWriteProvider>,
+      client,
+    );
 
     // No badge, because nothing can be read without knowing whose it is.
     expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
@@ -3007,7 +3040,7 @@ describe("whose draft it is", () => {
   it("follows the session to a different person while the editor is closed", async () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
-    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+    const { queryClient } = renderInPage(<LiveSummaryPage />);
     expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
 
     // What the other person left in this tab on an earlier visit. Reachable:
@@ -3041,7 +3074,7 @@ describe("whose draft it is", () => {
    */
   it("takes the previous person's draft with it", async () => {
     stubFetch(() => jsonResponse(baseReport));
-    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+    const { queryClient } = renderInPage(<LiveSummaryPage />);
     const mine = draftKey(TEST_USER.id, baseReport.id, "summary");
     window.sessionStorage.setItem(mine, JSON.stringify("Mine, from earlier."));
 
@@ -3070,7 +3103,7 @@ describe("whose draft it is", () => {
       draftKey(TEST_USER.id, baseReport.id, "summary"),
       JSON.stringify("From earlier."),
     );
-    renderSignedIn(<LiveSummaryPage />);
+    renderInPage(<LiveSummaryPage />);
 
     expect(
       await screen.findByRole("button", {
@@ -3081,7 +3114,7 @@ describe("whose draft it is", () => {
 
   it("does not say it when there is nothing waiting", async () => {
     stubFetch(() => jsonResponse(baseReport));
-    renderSignedIn(<LiveSummaryPage />);
+    renderInPage(<LiveSummaryPage />);
 
     expect(
       await screen.findByRole("button", {
@@ -3104,7 +3137,12 @@ describe("whose draft it is", () => {
       JSON.stringify("From earlier."),
     );
 
-    renderWithClient(<LiveSummaryPage />, client);
+    renderWithClient(
+      <OwnWriteProvider>
+        <LiveSummaryPage />
+      </OwnWriteProvider>,
+      client,
+    );
     expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
 
     await act(async () => {
@@ -3167,7 +3205,7 @@ describe("a 404 on a section editor is about the report, not the section", () =>
         return jsonResponse(baseReport);
       });
 
-      renderSignedIn(<Harness initial={baseReport} render={c.render} />);
+      renderInPage(<Harness initial={baseReport} render={c.render} />);
 
       await user.click(screen.getByRole("button", { name: c.open }));
       const field = screen.getAllByRole("textbox")[0];
@@ -3232,7 +3270,7 @@ describe("a 404 reaching a section editor", () => {
       const user = userEvent.setup();
       stubFetch(() => errorResponse(404, "report not found"));
 
-      renderSignedIn(<Harness initial={baseReport} render={section.render} />);
+      renderInPage(<Harness initial={baseReport} render={section.render} />);
 
       await user.click(screen.getByRole("button", { name: section.open }));
       const field = screen.getAllByRole("textbox")[0];
@@ -3251,4 +3289,601 @@ describe("a 404 reaching a section editor", () => {
       ).toHaveAttribute("aria-disabled", "false");
     });
   }
+});
+
+/**
+ * The PM's OWN writes, and why an open editor must not be refused for one.
+ *
+ * All four editors share one revision and each freezes it when it opens, so
+ * before this every write the PM made on this page refused every other editor
+ * they had left open. The sequence is ordinary: open the summary, scroll down,
+ * fix a finding, save it, come back and tap Save. Refused.
+ *
+ * What is NOT relaxed is the guarantee that makes the freeze worth having. The
+ * cases below come in pairs on purpose: for every refusal removed there is a
+ * refusal that must survive, and a version that advances on any movement passes
+ * the first half of every pair.
+ */
+describe("a write the PM made on this page", () => {
+  /**
+   * A live query plus a server that enforces the revision the way the real one
+   * does: a write whose `expected_revision` is not the stored one is refused,
+   * an accepted one moves the report on by exactly one.
+   *
+   * An always-409 stub cannot measure this. The outcome being prevented is a
+   * save the server ACCEPTS, so a harness that refuses everything reports every
+   * one of these green while the guarantee is fully absent.
+   */
+  function page() {
+    let stored: Report = baseReport;
+    const stub = stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET") return jsonResponse(stored);
+      // The spelling check the add-finding form runs before it creates. It
+      // writes nothing and must not move the revision.
+      if (url.endsWith("/proofread")) {
+        return jsonResponse({ edits: [], checked: true });
+      }
+      // The create path posts multipart FormData, because a new finding can
+      // carry a photo. Every other write posts JSON. Reading only the JSON
+      // shape made `JSON.parse` throw on "[object FormData]", the create
+      // failed, and the test read as "the announcement did not reach the
+      // summary editor" for a request that never landed.
+      const raw = init?.body;
+      const sent = (
+        typeof FormData !== "undefined" && raw instanceof FormData
+          ? {
+              expected_revision: Number(raw.get("expected_revision")),
+            }
+          : JSON.parse(String(raw ?? "{}"))
+      ) as {
+        expected_revision?: number;
+        summary?: string;
+        action_items_for_gc?: string[];
+      };
+      if (sent.expected_revision !== stored.revision) {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      stored = {
+        ...stored,
+        revision: stored.revision + 1,
+        ...(sent.summary !== undefined ? { summary: sent.summary } : {}),
+        ...(sent.action_items_for_gc !== undefined
+          ? { action_items_for_gc: sent.action_items_for_gc }
+          : {}),
+        ...(method === "DELETE" ? { findings: [] } : {}),
+      };
+      return jsonResponse(stored);
+    });
+    return {
+      stub,
+      /** Somebody else saves, so the stored report moves on under the page. */
+      theyEdit: (next: Partial<Report>) => {
+        stored = { ...stored, revision: stored.revision + 1, ...next };
+      },
+      stored: () => stored,
+    };
+  }
+
+  function BothEditors() {
+    const { data } = useGetReport(baseReport.id, {
+      query: {
+        queryKey: getGetReportQueryKey(baseReport.id),
+        initialData: baseReport,
+      },
+    });
+    const report = data ?? baseReport;
+    return (
+      <>
+        <SummaryEditor report={report} />
+        <ActionItemsEditor report={report} />
+        {/* Guarded, because one of the cases below deletes it: rendering an
+          editor for a finding that is gone crashes the whole tree and the
+          failure reads as "the summary editor vanished". */}
+        {report.findings[0] && (
+          <FindingEditor report={report} finding={report.findings[0]}>
+            <p>Slab undercut</p>
+          </FindingEditor>
+        )}
+      </>
+    );
+  }
+
+  const patches = (server: ReturnType<typeof page>) =>
+    server.stub.calls.filter((c) => c.method === "PATCH");
+
+  const saveTheActionItems = async (
+    user: ReturnType<typeof userEvent.setup>,
+  ) => {
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+    const boxes = screen.getAllByRole("textbox");
+    await user.clear(boxes[boxes.length - 1]);
+    await user.type(boxes[boxes.length - 1], "Clear the east approach.");
+    await user.click(
+      screen.getByRole("button", { name: /save action items/i }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /save action items/i }),
+      ).not.toBeInTheDocument(),
+    );
+  };
+
+  it("does not refuse an open editor after the PM saves a DIFFERENT section", async () => {
+    // The card's whole subject, driven end to end through two real editors
+    // sharing one report.
+    const user = userEvent.setup();
+    const server = page();
+    renderInPage(<BothEditors />);
+
+    // Open the summary FIRST, so its pair freezes at revision 2.
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await saveTheActionItems(user);
+
+    const summaryBox = screen.getByRole("textbox");
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    await waitFor(() => expect(patches(server)).toHaveLength(2));
+    // THE EXACT INTEGER. "Some newer revision" passes on the wrong value, and
+    // the wrong value here is the one that would be refused.
+    expect(body(patches(server)[1])).toMatchObject({ expected_revision: 3 });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(server.stored().summary).toBe("My version.");
+  });
+
+  it("STILL refuses when anything landed before the PM's own write", async () => {
+    // The other half of the pair: a version that advances whenever the report
+    // moves passes the test above and fails here.
+    //
+    // NAMED FOR WHAT IT PROVES. An earlier title said "the open editor's own
+    // section", which this does not measure: the colleague's edit takes the
+    // report to 3 before the PM's own write announces from 3, and the summary
+    // editor is frozen at 2, so it is the CONTIGUITY guard that refuses, and it
+    // would refuse whichever field the colleague had touched. The section check
+    // has its own coverage in `report-editing.test.ts`, where it can be
+    // isolated. A title claiming the wrong guard is how a mutation to the other
+    // one reads as covered.
+    const user = userEvent.setup();
+    const server = page();
+    const { queryClient } = renderInPage(<BothEditors />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    // Their edit lands in THIS editor's section, and the page picks it up the
+    // way a jobsite does: signal drops and returns, the reconnect refetch runs.
+    server.theyEdit({
+      summary: "Marcus corrected the summary from the office.",
+    });
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryData<Report>(getGetReportQueryKey(baseReport.id))
+          ?.revision,
+      ).toBe(3),
+    );
+
+    // Now the PM writes from this page, which advances the report again.
+    await saveTheActionItems(user);
+
+    const summaryBox = screen.getByRole("textbox");
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /this report changed while you had this open/i,
+    );
+    // The frozen 2, not the live 4. Asserting only the alert would also pass if
+    // the request were refused for some unrelated reason.
+    expect(body(patches(server)[1])).toMatchObject({ expected_revision: 2 });
+    expect(server.stored().summary).toBe(
+      "Marcus corrected the summary from the office.",
+    );
+  });
+
+  it("advances NOTHING on a background refetch, however far the report moves", async () => {
+    // No write from this page at all: only the cache moving underneath. This is
+    // the tap-time baseline the whole design rejects, and the one shortcut that
+    // would make the test above pass with three fewer guards.
+    const user = userEvent.setup();
+    const server = page();
+    const { queryClient } = renderInPage(<BothEditors />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    server.theyEdit({ project_name: "Perry's - Katy (renamed)" });
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryData<Report>(getGetReportQueryKey(baseReport.id))
+          ?.revision,
+      ).toBe(3),
+    );
+
+    const summaryBox = screen.getByRole("textbox");
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /this report changed while you had this open/i,
+    );
+    expect(body(patches(server)[0])).toMatchObject({ expected_revision: 2 });
+  });
+
+  it("does not refuse an open editor after the PM saves a FINDING", async () => {
+    // The finding patch as the WRITER, which the other cases do not cover.
+    // Measured by mutation: reading the token from the response rather than
+    // from the request survived every other test in this block, and it makes
+    // `advanceOnOwnWrite` return null for every listener, which is the whole
+    // defect restored on the path the design calls most adjacent.
+    const user = userEvent.setup();
+    const server = page();
+    renderInPage(<BothEditors />);
+
+    // Summary open first, frozen at 2.
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
+    const title = screen.getByLabelText(/^title$/i);
+    await user.clear(title);
+    await user.type(title, "Slab edge undercut at grid C4");
+    await user.click(screen.getByRole("button", { name: /save finding/i }));
+    await waitFor(() => expect(patches(server)).toHaveLength(1));
+
+    const summaryBox = screen.getByRole("textbox", {
+      name: /executive summary/i,
+    });
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    await waitFor(() => expect(patches(server)).toHaveLength(2));
+    expect(body(patches(server)[1])).toMatchObject({ expected_revision: 3 });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("does not refuse an open editor after the PM DELETES a finding", async () => {
+    // The delete path announces too, and nothing covered it: reading the token
+    // from the rendered report rather than from the request survived every
+    // other case in this block. It is also the path whose response can arrive
+    // with no body at all, so the branch that DOES carry one is worth pinning.
+    const user = userEvent.setup();
+    const server = page();
+    renderInPage(<BothEditors />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    await user.click(screen.getByRole("button", { name: /delete finding/i }));
+    await user.click(
+      screen.getByRole("button", { name: /delete finding/i, hidden: false }),
+    );
+    await waitFor(() =>
+      expect(
+        server.stub.calls.filter((c) => c.method === "DELETE"),
+      ).toHaveLength(1),
+    );
+
+    const summaryBox = screen.getByRole("textbox", {
+      name: /executive summary/i,
+    });
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    await waitFor(() => expect(patches(server)).toHaveLength(1));
+    expect(body(patches(server)[0])).toMatchObject({ expected_revision: 3 });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("does not refuse an open editor after the PM ADDS a finding", async () => {
+    // The create path shares `useApplyReportUpdate` with the section editors
+    // but had no announcement test of its own, so reading the token from the
+    // response instead of from the request survived here as well.
+    const user = userEvent.setup();
+    const server = page();
+    function WithAddForm() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          queryKey: getGetReportQueryKey(baseReport.id),
+          initialData: baseReport,
+        },
+      });
+      const report = data ?? baseReport;
+      return (
+        <>
+          <SummaryEditor report={report} />
+          <AddFindingSection report={report} />
+        </>
+      );
+    }
+    renderInPage(<WithAddForm />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    await user.type(screen.getByLabelText(/^title$/i), "Missing handrail");
+    await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
+    await user.type(
+      screen.getByLabelText(/deficiency/i),
+      "No handrail on the east stair.",
+    );
+    // Both the collapsed trigger and the form's submit read "Add finding"; the
+    // submit is the second one on screen once the form is open.
+    const addButtons = screen.getAllByRole("button", { name: /add finding/i });
+    await user.click(addButtons[addButtons.length - 1]);
+    await waitFor(() =>
+      expect(
+        server.stub.calls.filter(
+          (c) => c.method === "POST" && !c.url.endsWith("/proofread"),
+        ),
+      ).toHaveLength(1),
+    );
+
+    const summaryBox = screen.getByRole("textbox", {
+      name: /executive summary/i,
+    });
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    await waitFor(() => expect(patches(server)).toHaveLength(1));
+    expect(body(patches(server)[0])).toMatchObject({ expected_revision: 3 });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("seeds the cache BEFORE the editor collapses", async () => {
+    // The `await` in front of the cache commit, which nothing else observes.
+    // Without it the panel closes over the report as it was before the save and
+    // the PM watches their own edit vanish and come back. Every other assertion
+    // in this file is behind `waitFor`, which tolerates the extra tick, so the
+    // dropped await is invisible to all of them.
+    const user = userEvent.setup();
+    const server = page();
+    const { queryClient } = renderInPage(<BothEditors />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    const summaryBox = screen.getByRole("textbox", {
+      name: /executive summary/i,
+    });
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    // Read the cache in the SAME commit the editor closes in: the collapse is
+    // what marks the end of the awaited work.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /save summary/i }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      queryClient.getQueryData<Report>(getGetReportQueryKey(baseReport.id))
+        ?.summary,
+    ).toBe("My version.");
+  });
+
+  it("advances BOTH open editors from one write, not just the first", async () => {
+    // Two listeners, one announcement. A publish that stopped after the first
+    // subscriber would leave one editor still refusing, which is the defect
+    // surviving in half the cases and is invisible with a single editor open.
+    const user = userEvent.setup();
+    const server = page();
+    renderInPage(<BothEditors />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+
+    // A THIRD writer, so neither editor under test is the one that saved. The
+    // first version of this drove the report forward through the action items
+    // editor itself, which closes on its own success, so only the summary's
+    // token was ever checked and a publish reaching one listener would have
+    // passed.
+    await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
+    const title = screen.getByLabelText(/^title$/i);
+    await user.clear(title);
+    await user.type(title, "Slab edge undercut at grid C4");
+    await user.click(screen.getByRole("button", { name: /save finding/i }));
+    await waitFor(() => expect(patches(server)).toHaveLength(1));
+
+    // BOTH still open, and both must now save against the new revision.
+    const summaryBox = screen.getByRole("textbox", {
+      name: /executive summary/i,
+    });
+    await user.clear(summaryBox);
+    await user.type(summaryBox, "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await waitFor(() => expect(patches(server)).toHaveLength(2));
+    expect(body(patches(server)[1])).toMatchObject({ expected_revision: 3 });
+
+    const itemBoxes = screen.getAllByRole("textbox");
+    await user.clear(itemBoxes[itemBoxes.length - 1]);
+    await user.type(
+      itemBoxes[itemBoxes.length - 1],
+      "Clear the east approach.",
+    );
+    await user.click(
+      screen.getByRole("button", { name: /save action items/i }),
+    );
+    await waitFor(() => expect(patches(server)).toHaveLength(3));
+    // The action items editor advanced too, and to the revision the SUMMARY
+    // save produced, so it heard both writes rather than only the first.
+    expect(body(patches(server)[2])).toMatchObject({ expected_revision: 4 });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
+/**
+ * An editor left OPEN while the page changes report.
+ *
+ * The report page renders `/reports/:id` through one route instance, so moving
+ * between two reports that are both cached RE-RENDERS rather than remounts.
+ * Everything an editor holds survives that: the frozen pair is a ref, `editing`
+ * and the draft are state. So the pair has to carry the report it was frozen
+ * on, or the editor judges the NEW report's writes against the OLD report's
+ * frozen revision.
+ *
+ * Section keys collide across reports trivially, which is what makes this
+ * reachable rather than theoretical: two reports with the same action items key
+ * as the same string. Once the old frozen revision matches the new report's
+ * live one, an unguarded editor advances onto the new report and its next save
+ * carries a revision the server accepts.
+ *
+ * Not reachable from today's screens, which route every report-to-report move
+ * through the dashboard and so do unmount. Pinned because nothing else in the
+ * suite would notice the guard being removed: both halves of it survived a
+ * mutation battery green.
+ */
+describe("an editor open while the page moves to another report", () => {
+  const reportA: Report = { ...baseReport, id: 5, revision: 2 };
+  // Same section content, so `actionItemsKey` is the SAME STRING for both, and
+  // the same revision, so the contiguity guard cannot be what refuses.
+  const reportB: Report = { ...baseReport, id: 9, revision: 2 };
+
+  let commit:
+    | ((
+        reportId: number,
+        from: number,
+        updated: Report | null,
+      ) => Promise<void>)
+    | null = null;
+
+  function Writer() {
+    commit = useCommitOwnWrite();
+    return null;
+  }
+
+  function Page({ report }: { report: Report }) {
+    return (
+      <>
+        <ActionItemsEditor report={report} />
+        <Writer />
+      </>
+    );
+  }
+
+  const patchesTo = (stub: ReturnType<typeof stubFetch>, id: number) =>
+    stub.calls.filter((c) => c.method === "PATCH" && c.url.includes(`/${id}`));
+
+  it("does not advance onto the new report's write", async () => {
+    const user = userEvent.setup();
+    const stub = stubFetch((_url, init) =>
+      (init?.method ?? "GET").toUpperCase() === "PATCH"
+        ? jsonResponse({ error: "conflict" }, { status: 409 })
+        : jsonResponse(reportA),
+    );
+
+    const { rerenderWithClient } = renderInPage(<Page report={reportA} />);
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+
+    // The page moves to another report WITHOUT remounting, exactly as the route
+    // does. Same element shape, so React reconciles rather than rebuilding, and
+    // the editor keeps its frozen pair.
+    rerenderWithClient(
+      <OwnWriteProvider>
+        <Page report={reportB} />
+      </OwnWriteProvider>,
+    );
+
+    // A write on the NEW report, correctly labelled, one revision ahead, with
+    // this section's key unchanged. Everything except the report matches.
+    await act(async () => {
+      await commit!(reportB.id, 2, { ...reportB, revision: 3 });
+    });
+
+    const boxes = screen.getAllByRole("textbox");
+    await user.clear(boxes[0]);
+    await user.type(boxes[0], "My action item.");
+    await user.click(
+      screen.getByRole("button", { name: /save action items/i }),
+    );
+
+    await waitFor(() => expect(patchesTo(stub, reportB.id)).toHaveLength(1));
+    // STILL the revision this editor froze on report A, not the 3 that report
+    // B's write produced. The exact integer, because "some older revision"
+    // passes on the wrong value.
+    expect(body(patchesTo(stub, reportB.id)[0])).toMatchObject({
+      expected_revision: 2,
+    });
+  });
+
+  it("does advance once the editor is REOPENED on the new report", async () => {
+    // The other half, and the one that fails if the freeze is never refreshed.
+    // Reopening is what re-freezes both the pair and the report it belongs to,
+    // so an editor the PM opened on the new report must behave normally.
+    const user = userEvent.setup();
+    let stored: Report = reportB;
+    const stub = stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() !== "PATCH") {
+        return jsonResponse(stored);
+      }
+      const sent = JSON.parse(String(init?.body ?? "{}")) as {
+        expected_revision?: number;
+      };
+      if (sent.expected_revision !== stored.revision) {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      stored = { ...stored, revision: stored.revision + 1 };
+      return jsonResponse(stored);
+    });
+
+    const { rerenderWithClient } = renderInPage(<Page report={reportA} />);
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+
+    rerenderWithClient(
+      <OwnWriteProvider>
+        <Page report={reportB} />
+      </OwnWriteProvider>,
+    );
+    // Opened on report B, so the pair freezes against B.
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+
+    await act(async () => {
+      await commit!(reportB.id, 2, { ...reportB, revision: 3 });
+    });
+    stored = { ...reportB, revision: 3 };
+
+    const boxes = screen.getAllByRole("textbox");
+    await user.clear(boxes[0]);
+    await user.type(boxes[0], "My action item.");
+    await user.click(
+      screen.getByRole("button", { name: /save action items/i }),
+    );
+
+    await waitFor(() => expect(patchesTo(stub, reportB.id)).toHaveLength(1));
+    expect(body(patchesTo(stub, reportB.id)[0])).toMatchObject({
+      expected_revision: 3,
+    });
+  });
 });

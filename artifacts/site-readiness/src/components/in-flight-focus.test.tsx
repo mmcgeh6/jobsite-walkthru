@@ -26,6 +26,27 @@ import {
   renderSignedIn,
   stubFetch,
 } from "@/test/utils";
+import { OwnWriteProvider } from "@/lib/own-write";
+import type { ReactElement } from "react";
+import type { QueryClient } from "@tanstack/react-query";
+import type { AuthUser } from "@workspace/api-client-react";
+
+/**
+ * The report page's own-write broadcast, around the components under test.
+ *
+ * LOCAL to this file, and deliberately NOT added to `renderSignedIn` in
+ * `@/test/utils`. `useCommitOwnWrite` throws without a provider precisely so
+ * that a tree which forgot one fails loudly; putting the provider in the shared
+ * render helper would make every component test pass without it and turn that
+ * throw into decoration. `own-write.test.tsx` keeps the positive control that
+ * the throw still fires.
+ */
+const renderInPage = (
+  ui: ReactElement,
+  queryClient?: QueryClient,
+  user?: AuthUser,
+) =>
+  renderSignedIn(<OwnWriteProvider>{ui}</OwnWriteProvider>, queryClient, user);
 
 // What this file protects: a control never takes a PM's place away while it is
 // working.
@@ -118,7 +139,7 @@ function Harness({
 
 const openSummary = async () => {
   const user = userEvent.setup();
-  renderSignedIn(
+  renderInPage(
     <Harness
       initial={baseReport}
       render={(report) => <SummaryEditor report={report} />}
@@ -283,7 +304,7 @@ describe("the Load the latest version button", () => {
         : pendingForever(),
     );
     const user = userEvent.setup();
-    renderSignedIn(<LiveHarness initial={baseReport} />);
+    renderInPage(<LiveHarness initial={baseReport} />);
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
@@ -311,7 +332,7 @@ describe("the Load the latest version button", () => {
         : pendingForever(),
     );
     const user = userEvent.setup();
-    renderSignedIn(<LiveHarness initial={baseReport} />);
+    renderInPage(<LiveHarness initial={baseReport} />);
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
@@ -346,7 +367,7 @@ describe("the Load the latest version button", () => {
         : pendingForever(),
     );
     const user = userEvent.setup();
-    renderSignedIn(<LiveHarness initial={baseReport} />);
+    renderInPage(<LiveHarness initial={baseReport} />);
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
@@ -377,7 +398,7 @@ describe("the Add finding button", () => {
 
   const openAddForm = async () => {
     const user = userEvent.setup();
-    renderSignedIn(<AddFindingSection report={emptyReport} />);
+    renderInPage(<AddFindingSection report={emptyReport} />);
     await user.click(screen.getByRole("button", { name: /add finding/i }));
     await user.type(screen.getByLabelText(/^title$/i), "Missing handrail");
     await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
@@ -434,7 +455,7 @@ describe("the finding editor", () => {
   it("keeps focus on Save while the finding save is in flight", async () => {
     stubFetch(() => pendingForever());
     const user = userEvent.setup();
-    renderSignedIn(
+    renderInPage(
       <Harness
         initial={baseReport}
         render={(report) => (
@@ -482,7 +503,7 @@ describe("the filter bar's unavailable notices", () => {
   };
 
   const renderBar = () =>
-    renderSignedIn(
+    renderInPage(
       <ReportFiltersBar
         filters={EMPTY_FILTERS}
         onChange={() => {}}

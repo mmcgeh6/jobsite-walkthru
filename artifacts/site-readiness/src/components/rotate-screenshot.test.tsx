@@ -3,7 +3,34 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { onlineManager } from "@tanstack/react-query";
 import { renderSignedIn, stubFetch, jsonResponse } from "@/test/utils";
+import { OwnWriteProvider } from "@/lib/own-write";
+import type { ReactElement } from "react";
+import type { QueryClient } from "@tanstack/react-query";
+import type { AuthUser } from "@workspace/api-client-react";
+
+/**
+ * The report page's own-write broadcast, around the components under test.
+ *
+ * LOCAL to this file, and deliberately NOT added to `renderSignedIn` in
+ * `@/test/utils`. `useCommitOwnWrite` throws without a provider precisely so
+ * that a tree which forgot one fails loudly; putting the provider in the shared
+ * render helper would make every component test pass without it and turn that
+ * throw into decoration. `own-write.test.tsx` keeps the positive control that
+ * the throw still fires.
+ */
+const renderInPage = (
+  ui: ReactElement,
+  queryClient?: QueryClient,
+  user?: AuthUser,
+) =>
+  renderSignedIn(<OwnWriteProvider>{ui}</OwnWriteProvider>, queryClient, user);
+
 import { RotateScreenshot } from "./rotate-screenshot";
+import { SummaryEditor } from "./report-editors";
+import {
+  useGetReport,
+  getGetReportQueryKey,
+} from "@workspace/api-client-react";
 import type { Finding, Report } from "@workspace/api-client-react";
 
 /**
@@ -77,7 +104,7 @@ beforeEach(() => {
 
 describe("the control itself", () => {
   it("offers nothing on a finding with no picture", () => {
-    renderSignedIn(
+    renderInPage(
       <RotateScreenshot
         report={REPORT}
         finding={{ ...FINDING, screenshot_url: null }}
@@ -89,7 +116,7 @@ describe("the control itself", () => {
   });
 
   it("shows no save until something is actually pending", () => {
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
     expect(screen.getByRole("button", { name: /turn right/i })).toBeVisible();
     expect(
       screen.queryByRole("button", { name: /save this way up/i }),
@@ -101,7 +128,7 @@ describe("taps are local", () => {
   it("SENDS NOTHING on a tap, and everything on the save", async () => {
     const fetchStub = stubFetch(() => jsonResponse(turnedReport()));
     const user = userEvent.setup();
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     await user.click(screen.getByRole("button", { name: /turn right/i }));
@@ -125,7 +152,7 @@ describe("taps are local", () => {
     const user = userEvent.setup();
     // Already turned a quarter. One more tap is 180 in absolute terms; a step
     // contract would send 90 again and a retry would turn it twice.
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={TURNED} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={TURNED} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     await user.click(screen.getByRole("button", { name: /save this way up/i }));
@@ -137,7 +164,7 @@ describe("taps are local", () => {
   it("wraps back to 0 on the fourth tap, so undo is reachable by tapping", async () => {
     const fetchStub = stubFetch(() => jsonResponse(turnedReport()));
     const user = userEvent.setup();
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={TURNED} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={TURNED} />);
 
     // From 90: 180, 270, 0.
     for (let i = 0; i < 3; i++) {
@@ -152,7 +179,7 @@ describe("taps are local", () => {
   it("cancel puts it back to what is saved and sends nothing", async () => {
     const fetchStub = stubFetch(() => jsonResponse(turnedReport()));
     const user = userEvent.setup();
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     expect(
@@ -171,7 +198,7 @@ describe("the preview", () => {
   it("appears only while something is pending, and carries the angle in its name", async () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(turnedReport()));
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
 
     expect(screen.queryByAltText(/preview/i)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /turn right/i }));
@@ -185,7 +212,7 @@ describe("the preview", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(turnedReport()));
     // Saved at 90, so the file already carries a quarter turn in its bytes.
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={TURNED} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={TURNED} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
 
@@ -205,7 +232,7 @@ describe("after a save", () => {
     function Harness() {
       return <RotateScreenshot report={REPORT} finding={FINDING} />;
     }
-    renderSignedIn(<Harness />);
+    renderInPage(<Harness />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     const before = screen.getByAltText(/preview/i).getAttribute("src");
@@ -223,7 +250,7 @@ describe("after a save", () => {
   });
 
   it("says NOTHING on a finding nobody has touched", async () => {
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
     // The region is mounted, because one that appears at the same moment as its
     // first message is often not announced at all. It is EMPTY, because
     // `sr-only` text sits in the reading order like anything else: a sentence
@@ -239,7 +266,7 @@ describe("after a save", () => {
   it("says what happened, with the angle in the sentence", async () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(turnedReport()));
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     // A live region whose words never change is silent the second time it says
@@ -255,7 +282,7 @@ describe("when it does not go through", () => {
     vi.spyOn(onlineManager, "isOnline").mockReturnValue(false);
     const fetchStub = stubFetch(() => jsonResponse(turnedReport()));
     const user = userEvent.setup();
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     await user.click(screen.getByRole("button", { name: /save this way up/i }));
@@ -277,7 +304,7 @@ describe("when it does not go through", () => {
           headers: { "Content-Type": "application/json" },
         }),
     );
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     await user.click(screen.getByRole("button", { name: /save this way up/i }));
@@ -297,7 +324,7 @@ describe("when it does not go through", () => {
           headers: { "Content-Type": "application/json" },
         }),
     );
-    renderSignedIn(<RotateScreenshot report={REPORT} finding={FINDING} />);
+    renderInPage(<RotateScreenshot report={REPORT} finding={FINDING} />);
 
     await user.click(screen.getByRole("button", { name: /turn right/i }));
     await user.click(screen.getByRole("button", { name: /save this way up/i }));
@@ -308,5 +335,95 @@ describe("when it does not go through", () => {
     expect(
       screen.getByRole("button", { name: /save this way up/i }),
     ).toBeVisible();
+  });
+});
+
+/**
+ * Turning a picture, then fixing the words on the same finding.
+ *
+ * This control is rendered INSIDE `FindingEditor`'s own children on the report
+ * page, so this is the most physically adjacent instance of the refusal that
+ * card 86bbfv58j is about: the turn bumps the report's revision, and before the
+ * own-write announcement the editor an inch above it refused the PM's next
+ * save for a revision they had just moved themselves.
+ *
+ * It lives here rather than with the other editor tests because the two halves
+ * are in different files, and a fix that covered only the editors would leave
+ * this pair broken while every test in the other file went green.
+ */
+describe("turning the picture and then editing the words", () => {
+  function Page() {
+    const { data } = useGetReport(REPORT.id, {
+      query: {
+        queryKey: getGetReportQueryKey(REPORT.id),
+        initialData: REPORT,
+      },
+    });
+    const report = (data ?? REPORT) as Report;
+    return (
+      <>
+        <SummaryEditor report={report} />
+        <RotateScreenshot report={report} finding={report.findings[0]} />
+      </>
+    );
+  }
+
+  it("does not refuse the text edit after the turn", async () => {
+    const user = userEvent.setup();
+    let stored: Report = REPORT;
+    const stub = stubFetch((_url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET") return jsonResponse(stored);
+      const sent = JSON.parse(String(init?.body ?? "{}")) as {
+        expected_revision?: number;
+        summary?: string;
+      };
+      // The real server's rule. An always-accepting stub cannot measure this:
+      // the outcome being removed is a REFUSAL, so a stub that never refuses
+      // reports the fix working before it exists.
+      if (sent.expected_revision !== stored.revision) {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      stored =
+        sent.summary !== undefined
+          ? ({
+              ...stored,
+              revision: stored.revision + 1,
+              summary: sent.summary,
+            } as Report)
+          : (turnedReport() as Report);
+      return jsonResponse(stored);
+    });
+
+    renderInPage(<Page />);
+
+    // Open the summary FIRST, so its pair freezes at revision 5.
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    // Turn the picture, from inside the same page.
+    await user.click(screen.getByRole("button", { name: /turn right/i }));
+    await user.click(screen.getByRole("button", { name: /save this way up/i }));
+    await waitFor(() => expect(stored.revision).toBe(6));
+
+    const box = screen.getByRole("textbox");
+    await user.clear(box);
+    await user.type(box, "The east bay slab is cured.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    // A GETTER, not a snapshot. `stub.calls.filter(...)` taken before the wait
+    // freezes the array, so the `waitFor` re-evaluates a value that can never
+    // change: it is a no-op when the call already landed and a full 20 second
+    // timeout when it had not, reported as a hang rather than as the one extra
+    // tick it needed.
+    const patches = () => stub.calls.filter((c) => c.method === "PATCH");
+    await waitFor(() => expect(patches().length).toBeGreaterThan(0));
+    // The EXACT revision the turn produced, not the one the editor opened on.
+    const last = patches()[patches().length - 1];
+    expect(JSON.parse(String(last.body ?? "{}"))).toMatchObject({
+      expected_revision: 6,
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

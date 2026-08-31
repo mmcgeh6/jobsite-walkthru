@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
+import { OwnWriteProvider } from "@/lib/own-write";
 import { Button } from "@/components/ui/button";
 import { ErrorPanel } from "@/components/error-panel";
 import { RetryButton } from "@/components/retry-button";
@@ -442,400 +443,415 @@ export function ReportDetail() {
   }
 
   return (
-    <Layout>
-      <div className="bg-primary text-primary-foreground border-b border-border">
-        <div className="container mx-auto px-4 md:px-8 py-6 max-w-5xl">
-          <Button
-            asChild
-            variant="link"
-            // The one `variant="link"` in the app, and it is not an inline
-            // target: it sits alone on its row above the page title, in no
-            // sentence, so WCAG's inline exception does not reach it. At 36px
-            // it cleared the 24px AA floor and missed the 44px AAA one this
-            // product holds. It was `p-0 h-auto mb-6`; `h-auto` never defeated
-            // the height floor anyway, since `cn` merges and heights and
-            // minimums are different conflict groups.
-            //
-            // `px-2` with `-ml-2` gives the hit box real width while leaving
-            // the text optically aligned with the title below it. `mb-4` is the
-            // exact absorb: the control gained 8px (36 to 44) and the margin
-            // gives up the same 8 (24 to 16), so the header block keeps its
-            // height and the link keeps symmetric space above and below.
-            //
-            // `active:underline` because the tint does not reach here. The
-            // `link` variant opts out of the press overlay by zeroing the
-            // elevate tokens, which was right while this was a 36px inline
-            // link and is wrong now that it is a thumb-sized target: its only
-            // other state is `hover:underline`, which never fires on a phone.
-            className="text-primary-foreground/70 hover:text-primary-foreground active:underline px-2 -ml-2 font-mono text-xs uppercase mb-4 flex items-center w-fit"
-          >
-            <Link href="/">
-              <ArrowLeft className="w-3 h-3 mr-1" /> Back to Dashboard
-            </Link>
-          </Button>
+    // WRAPS THE WHOLE PAGE, and it has to, because the two sides of the
+    // announcement sit far apart: every control that writes the report is
+    // somewhere in this body, and so is every editor that needs to hear about a
+    // write. Anything narrower would put a writer outside a listener's provider
+    // and the write would be heard by nobody, which is the pre-fix behaviour
+    // restored quietly. No count here on purpose: the population is pinned in
+    // `own-write-sites`, and a second copy of a number is how the two disagree.
+    //
+    // `useCommitOwnWrite` throws without this, so a tree that loses the wrapper
+    // fails loudly rather than going back to refusing the PM's own saves.
+    <OwnWriteProvider>
+      <Layout>
+        <div className="bg-primary text-primary-foreground border-b border-border">
+          <div className="container mx-auto px-4 md:px-8 py-6 max-w-5xl">
+            <Button
+              asChild
+              variant="link"
+              // The one `variant="link"` in the app, and it is not an inline
+              // target: it sits alone on its row above the page title, in no
+              // sentence, so WCAG's inline exception does not reach it. At 36px
+              // it cleared the 24px AA floor and missed the 44px AAA one this
+              // product holds. It was `p-0 h-auto mb-6`; `h-auto` never defeated
+              // the height floor anyway, since `cn` merges and heights and
+              // minimums are different conflict groups.
+              //
+              // `px-2` with `-ml-2` gives the hit box real width while leaving
+              // the text optically aligned with the title below it. `mb-4` is the
+              // exact absorb: the control gained 8px (36 to 44) and the margin
+              // gives up the same 8 (24 to 16), so the header block keeps its
+              // height and the link keeps symmetric space above and below.
+              //
+              // `active:underline` because the tint does not reach here. The
+              // `link` variant opts out of the press overlay by zeroing the
+              // elevate tokens, which was right while this was a 36px inline
+              // link and is wrong now that it is a thumb-sized target: its only
+              // other state is `hover:underline`, which never fires on a phone.
+              className="text-primary-foreground/70 hover:text-primary-foreground active:underline px-2 -ml-2 font-mono text-xs uppercase mb-4 flex items-center w-fit"
+            >
+              <Link href="/">
+                <ArrowLeft className="w-3 h-3 mr-1" /> Back to Dashboard
+              </Link>
+            </Button>
 
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
-            <div>
-              <div className="flex items-center gap-3 mb-3">
-                <span className="font-mono text-xs bg-primary-foreground/20 px-2 py-1">
-                  ID: {String(report.id).padStart(5, "0")}
-                </span>
-                <StatusBadge
-                  status={report.overall_status}
-                  className="border-transparent"
-                />
-              </div>
-              {/* min-w-0 + break-words because a jobsite name is PM-typed and
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
+              <div>
+                <div className="flex items-center gap-3 mb-3">
+                  <span className="font-mono text-xs bg-primary-foreground/20 px-2 py-1">
+                    ID: {String(report.id).padStart(5, "0")}
+                  </span>
+                  <StatusBadge
+                    status={report.overall_status}
+                    className="border-transparent"
+                  />
+                </div>
+                {/* min-w-0 + break-words because a jobsite name is PM-typed and
                   unbounded ("Perry's - Cypress Wood - Bldg 2"), and this is the
                   page heading on a 390px phone. */}
-              <h1
-                ref={titleRef}
-                // Focusable only programmatically: a destination for the focus
-                // move above, never a stop in the tab order. Same treatment as
-                // the findings heading and the error panel's own h1.
-                tabIndex={-1}
-                className="text-3xl md:text-4xl font-black tracking-tight uppercase min-w-0 break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-              >
-                {report.project_name}
-              </h1>
-            </div>
+                <h1
+                  ref={titleRef}
+                  // Focusable only programmatically: a destination for the focus
+                  // move above, never a stop in the tab order. Same treatment as
+                  // the findings heading and the error panel's own h1.
+                  tabIndex={-1}
+                  className="text-3xl md:text-4xl font-black tracking-tight uppercase min-w-0 break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                >
+                  {report.project_name}
+                </h1>
+              </div>
 
-            <div className="flex items-center gap-3">
-              {/* Unconditional since 0.5.0. pdf_url used to be null whenever no
+              <div className="flex items-center gap-3">
+                {/* Unconditional since 0.5.0. pdf_url used to be null whenever no
                   file had been written, which hid this control on exactly the
                   reports whose PDF the download route can now build on demand,
                   so they could never recover. */}
-              <Button
-                asChild
-                className="bg-primary-foreground text-primary hover:bg-primary-foreground/90 rounded-none font-bold uppercase tracking-widest"
-                size="lg"
-              >
-                <a
-                  href={report.pdf_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <Button
+                  asChild
+                  className="bg-primary-foreground text-primary hover:bg-primary-foreground/90 rounded-none font-bold uppercase tracking-widest"
+                  size="lg"
                 >
-                  <Download className="w-4 h-4 mr-2" />
-                  Download PDF
-                </a>
-              </Button>
+                  <a
+                    href={report.pdf_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <Download className="w-4 h-4 mr-2" />
+                    Download PDF
+                  </a>
+                </Button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
 
-      <div className="container mx-auto px-4 md:px-8 py-8 max-w-5xl space-y-12">
-        {refreshFailed && (
-          // Amber, not destructive red. This file's neighbour report-editors.tsx
-          // already draws that line: amber for something the PM can carry on
-          // through and put right, red for a stop. Nothing here is lost and the
-          // report is still readable, so this is the first kind.
-          //
-          // role="status" rather than role="alert": polite, because this
-          // arrives unprompted while the PM is reading, and an assertive region
-          // interrupts a screen reader mid-sentence to deliver a caveat.
-          //
-          // Placed at the top of the content rather than beside the thing that
-          // failed, because nothing in particular failed: the caveat is about
-          // the whole page. On a 390px phone that also means it is the first
-          // thing under the header instead of a scroll away.
-          <div
-            role="status"
-            // A handle for scripts/mobile-gate.mjs, which measures this panel's
-            // contrast against the pixels actually painted. `[role=status]` is
-            // not unique on this page, and a selector that matches more than
-            // one element makes the measurement throw rather than pick, which
-            // reads in the gate's output as "not measured" and not as a fail.
-            // Not a Tailwind class, so nothing here reaches the stylesheet.
-            data-stale-refresh-notice=""
-            className="border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 text-sm font-medium flex flex-wrap items-center justify-between gap-3"
-          >
-            <p className="min-w-0 break-words">
-              Could not refresh this report. Check your signal. What you see was
-              loaded earlier and may be out of date.
-            </p>
-            {/* A diagnosis with no next step is the milder version of advice
+        <div className="container mx-auto px-4 md:px-8 py-8 max-w-5xl space-y-12">
+          {refreshFailed && (
+            // Amber, not destructive red. This file's neighbour report-editors.tsx
+            // already draws that line: amber for something the PM can carry on
+            // through and put right, red for a stop. Nothing here is lost and the
+            // report is still readable, so this is the first kind.
+            //
+            // role="status" rather than role="alert": polite, because this
+            // arrives unprompted while the PM is reading, and an assertive region
+            // interrupts a screen reader mid-sentence to deliver a caveat.
+            //
+            // Placed at the top of the content rather than beside the thing that
+            // failed, because nothing in particular failed: the caveat is about
+            // the whole page. On a 390px phone that also means it is the first
+            // thing under the header instead of a scroll away.
+            <div
+              role="status"
+              // A handle for scripts/mobile-gate.mjs, which measures this panel's
+              // contrast against the pixels actually painted. `[role=status]` is
+              // not unique on this page, and a selector that matches more than
+              // one element makes the measurement throw rather than pick, which
+              // reads in the gate's output as "not measured" and not as a fail.
+              // Not a Tailwind class, so nothing here reaches the stylesheet.
+              data-stale-refresh-notice=""
+              className="border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 text-sm font-medium flex flex-wrap items-center justify-between gap-3"
+            >
+              <p className="min-w-0 break-words">
+                Could not refresh this report. Check your signal. What you see
+                was loaded earlier and may be out of date.
+              </p>
+              {/* A diagnosis with no next step is the milder version of advice
                 that cannot work, which this codebase has already been caught
                 giving. The label changes while the request is in flight: a
                 Retry that looks identical whether or not it is working reads as
                 a dead button and gets pressed again. */}
-            <RetryButton
-              // The filled default rather than variant="outline", and the
-              // honest reason is consistency, not a rescue. This fork's outline
-              // variant has a border and NO fill, so its label sits on whatever
-              // panel encloses it; that is what card 86bbetba6 fixed on the two
-              // error screens, where the label measured 4.00 against a 4.50
-              // floor on a red-tinted ground. Measured here before writing
-              // this: on the pale amber panel the outline variant comes out at
-              // 15.959 and would have passed perfectly well. It is filled
-              // because a control whose legibility depends on the colour of the
-              // box around it is one restyle away from that defect, and the
-              // filled variant does not have that dependency. 17.176 measured.
-              //
-              // Passed explicitly because RetryButton REQUIRES it and supplies
-              // no default, precisely so a shared component cannot silently
-              // re-decide the measurement above.
-              variant="default"
-              size="sm"
-              isRetrying={isFetching}
-              label="Retry"
-              retryingLabel="Retrying…"
-              onRetry={() => void refetch()}
-              // Not onClick: the question is whether this control holds focus
-              // when the notice goes, and a keyboard user can arrive here by
-              // tabbing without ever pressing it. The shared control forwards
-              // these rather than owning them, because where focus LANDS after
-              // the notice unmounts is a question only this page can answer.
-              onFocus={() => {
-                retryHadFocus.current = true;
-              }}
-              onBlur={() => {
-                retryHadFocus.current = false;
-              }}
-              // touch-manipulation for the same reason every other target in
-              // this product carries it: without it a phone waits ~300ms for a
-              // possible double-tap before dispatching the click.
-              className="rounded-none min-h-11 shrink-0 touch-manipulation"
-              // Stays on THIS button alone. `scripts/mobile-gate.mjs` finds the
-              // control by this attribute, and a selector matching more than
-              // one element throws there, which reads as "not measured" rather
-              // than as a failure. Five buttons sharing one handle would
-              // quietly disarm the measurement, which is why RetryButton bakes
-              // in no data attribute of its own.
-              data-stale-refresh-retry=""
-            />
-          </div>
-        )}
+              <RetryButton
+                // The filled default rather than variant="outline", and the
+                // honest reason is consistency, not a rescue. This fork's outline
+                // variant has a border and NO fill, so its label sits on whatever
+                // panel encloses it; that is what card 86bbetba6 fixed on the two
+                // error screens, where the label measured 4.00 against a 4.50
+                // floor on a red-tinted ground. Measured here before writing
+                // this: on the pale amber panel the outline variant comes out at
+                // 15.959 and would have passed perfectly well. It is filled
+                // because a control whose legibility depends on the colour of the
+                // box around it is one restyle away from that defect, and the
+                // filled variant does not have that dependency. 17.176 measured.
+                //
+                // Passed explicitly because RetryButton REQUIRES it and supplies
+                // no default, precisely so a shared component cannot silently
+                // re-decide the measurement above.
+                variant="default"
+                size="sm"
+                isRetrying={isFetching}
+                label="Retry"
+                retryingLabel="Retrying…"
+                onRetry={() => void refetch()}
+                // Not onClick: the question is whether this control holds focus
+                // when the notice goes, and a keyboard user can arrive here by
+                // tabbing without ever pressing it. The shared control forwards
+                // these rather than owning them, because where focus LANDS after
+                // the notice unmounts is a question only this page can answer.
+                onFocus={() => {
+                  retryHadFocus.current = true;
+                }}
+                onBlur={() => {
+                  retryHadFocus.current = false;
+                }}
+                // touch-manipulation for the same reason every other target in
+                // this product carries it: without it a phone waits ~300ms for a
+                // possible double-tap before dispatching the click.
+                className="rounded-none min-h-11 shrink-0 touch-manipulation"
+                // Stays on THIS button alone. `scripts/mobile-gate.mjs` finds the
+                // control by this attribute, and a selector matching more than
+                // one element throws there, which reads as "not measured" rather
+                // than as a failure. Five buttons sharing one handle would
+                // quietly disarm the measurement, which is why RetryButton bakes
+                // in no data attribute of its own.
+                data-stale-refresh-retry=""
+              />
+            </div>
+          )}
 
-        {/* Summary Info */}
-        <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div className="md:col-span-2 space-y-6">
-            <Card className="rounded-none border-2 shadow-none bg-card">
-              <CardHeader className="border-b border-border bg-secondary/30 pb-4">
-                <CardTitle className="text-sm font-black tracking-widest uppercase flex items-center">
-                  <FileText className="w-4 h-4 mr-2" />
-                  Executive Summary
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="p-6">
-                <SummaryEditor report={report} />
-              </CardContent>
-            </Card>
+          {/* Summary Info */}
+          <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <div className="md:col-span-2 space-y-6">
+              <Card className="rounded-none border-2 shadow-none bg-card">
+                <CardHeader className="border-b border-border bg-secondary/30 pb-4">
+                  <CardTitle className="text-sm font-black tracking-widest uppercase flex items-center">
+                    <FileText className="w-4 h-4 mr-2" />
+                    Executive Summary
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="p-6">
+                  <SummaryEditor report={report} />
+                </CardContent>
+              </Card>
 
-            {/* Rendered whether or not there are any items, which the read-only
+              {/* Rendered whether or not there are any items, which the read-only
                 version did not do. A report the model gave no action items is
                 exactly the one a PM needs to be able to add some to. */}
-            <Card className="rounded-none border-2 border-primary shadow-none bg-card">
-              <CardHeader className="border-b border-border bg-primary text-primary-foreground pb-4">
-                <CardTitle className="text-sm font-black tracking-widest uppercase flex items-center">
-                  <CheckSquare className="w-4 h-4 mr-2" />
-                  Action Items for General Contractor
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="p-6">
-                <ActionItemsEditor report={report} />
-              </CardContent>
-            </Card>
-          </div>
+              <Card className="rounded-none border-2 border-primary shadow-none bg-card">
+                <CardHeader className="border-b border-border bg-primary text-primary-foreground pb-4">
+                  <CardTitle className="text-sm font-black tracking-widest uppercase flex items-center">
+                    <CheckSquare className="w-4 h-4 mr-2" />
+                    Action Items for General Contractor
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="p-6">
+                  <ActionItemsEditor report={report} />
+                </CardContent>
+              </Card>
+            </div>
 
-          <div className="space-y-4">
-            {/* Above the metadata rather than below it. This is the only thing
+            <div className="space-y-4">
+              {/* Above the metadata rather than below it. This is the only thing
                 on the page that says whether the general contractor actually
                 has the document, which outranks when it was generated and by
                 whom, and on a phone this column stacks under the summary so
                 anything below the fold here is a scroll away. */}
-            <DropboxDelivery report={report} />
+              <DropboxDelivery report={report} />
 
-            <div className="bg-secondary/30 border border-border p-4 font-mono text-sm space-y-4">
-              <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">
-                  Generated On
-                </span>
-                <div className="flex items-center font-bold">
-                  <Calendar className="w-4 h-4 mr-2 text-primary" />
-                  {format(new Date(report.created_at), "PPP 'at' p")}
+              <div className="bg-secondary/30 border border-border p-4 font-mono text-sm space-y-4">
+                <div>
+                  <span className="text-muted-foreground uppercase text-xs block mb-1">
+                    Generated On
+                  </span>
+                  <div className="flex items-center font-bold">
+                    <Calendar className="w-4 h-4 mr-2 text-primary" />
+                    {format(new Date(report.created_at), "PPP 'at' p")}
+                  </div>
                 </div>
-              </div>
-              <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">
-                  Generated By
-                </span>
-                <div className="flex items-center font-bold">
-                  <User
-                    className="w-4 h-4 mr-2 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  {/* Always rendered, even when unowned: silently dropping the
+                <div>
+                  <span className="text-muted-foreground uppercase text-xs block mb-1">
+                    Generated By
+                  </span>
+                  <div className="flex items-center font-bold">
+                    <User
+                      className="w-4 h-4 mr-2 shrink-0 text-primary"
+                      aria-hidden="true"
+                    />
+                    {/* Always rendered, even when unowned: silently dropping the
                       row would leave the reader unsure whether the report has no
                       owner or the field simply failed to load. */}
-                  {/* min-w-0 for the same reason as the report list: this is a
+                    {/* min-w-0 for the same reason as the report list: this is a
                       flex item, and break-words alone will not let it shrink
                       below its min-content width, so a long name pushes the
                       metadata panel wide instead of wrapping inside it. */}
-                  <span className="min-w-0 break-words">
-                    {report.created_by_name ?? "No owner recorded"}
-                  </span>
+                    <span className="min-w-0 break-words">
+                      {report.created_by_name ?? "No owner recorded"}
+                    </span>
+                  </div>
                 </div>
-              </div>
-              {/* Always rendered now, including when there is no date. The
+                {/* Always rendered now, including when there is no date. The
                   read-only page dropped the row entirely, which is fine to
                   read and impossible to edit: a PM correcting a date the model
                   missed had nothing to click. */}
-              {/* Above the rest of the metadata, because the jobsite name is
+                {/* Above the rest of the metadata, because the jobsite name is
                   the thing a PM checks first when a report looks wrong, and
                   because it is the only value in this panel that belongs to
                   something other than this report. */}
-              <RenameProjectSection report={report} />
-              <MoveReportSection report={report} />
-              <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">
-                  Walkthrough Date
-                </span>
-                <div className="flex items-center font-bold">
-                  <Clock
-                    className="w-4 h-4 mr-2 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  <span
-                    className={
-                      report.walkthrough_date
-                        ? undefined
-                        : "text-muted-foreground font-normal"
-                    }
-                  >
-                    {report.walkthrough_date ?? "Not recorded"}
+                <RenameProjectSection report={report} />
+                <MoveReportSection report={report} />
+                <div>
+                  <span className="text-muted-foreground uppercase text-xs block mb-1">
+                    Walkthrough Date
                   </span>
+                  <div className="flex items-center font-bold">
+                    <Clock
+                      className="w-4 h-4 mr-2 shrink-0 text-primary"
+                      aria-hidden="true"
+                    />
+                    <span
+                      className={
+                        report.walkthrough_date
+                          ? undefined
+                          : "text-muted-foreground font-normal"
+                      }
+                    >
+                      {report.walkthrough_date ?? "Not recorded"}
+                    </span>
+                  </div>
                 </div>
-              </div>
-              <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">
-                  Total Findings
-                </span>
-                <div className="flex items-center font-bold">
-                  {/* Deliberately NOT the brand mark. This labels a finding
+                <div>
+                  <span className="text-muted-foreground uppercase text-xs block mb-1">
+                    Total Findings
+                  </span>
+                  <div className="flex items-center font-bold">
+                    {/* Deliberately NOT the brand mark. This labels a finding
                       count, and a logo here would read as a claim about the
                       defect tally rather than a label for it. The hard hat that
                       used to sit here was not a good icon for a count either. */}
-                  <ClipboardList
-                    className="w-4 h-4 mr-2 text-primary"
-                    aria-hidden="true"
-                  />
-                  {report.findings.length} Issues Documented
+                    <ClipboardList
+                      className="w-4 h-4 mr-2 text-primary"
+                      aria-hidden="true"
+                    />
+                    {report.findings.length} Issues Documented
+                  </div>
                 </div>
-              </div>
-              {/* What the downloaded PDF prints in its header. Shown so a PM who
+                {/* What the downloaded PDF prints in its header. Shown so a PM who
                   has already sent a copy to a general contractor knows that the
                   next download is a different revision, and can say which. */}
-              <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">
-                  Revision
-                </span>
-                <div className="flex items-center font-bold">
-                  <History
-                    className="w-4 h-4 mr-2 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  {report.revision === 1
-                    ? "1 (original)"
-                    : `${report.revision}, edited ${format(new Date(report.updated_at), "PPP")}${
-                        // Named when we know who, silent when we do not. "edited
-                        // by unknown" would be noise on every report edited
-                        // before attribution existed.
-                        report.updated_by_name
-                          ? ` by ${report.updated_by_name}`
-                          : ""
-                      }`}
+                <div>
+                  <span className="text-muted-foreground uppercase text-xs block mb-1">
+                    Revision
+                  </span>
+                  <div className="flex items-center font-bold">
+                    <History
+                      className="w-4 h-4 mr-2 shrink-0 text-primary"
+                      aria-hidden="true"
+                    />
+                    {report.revision === 1
+                      ? "1 (original)"
+                      : `${report.revision}, edited ${format(new Date(report.updated_at), "PPP")}${
+                          // Named when we know who, silent when we do not. "edited
+                          // by unknown" would be noise on every report edited
+                          // before attribution existed.
+                          report.updated_by_name
+                            ? ` by ${report.updated_by_name}`
+                            : ""
+                        }`}
+                  </div>
                 </div>
+                <ReportDetailsEditor report={report} />
               </div>
-              <ReportDetailsEditor report={report} />
-            </div>
 
-            {/* Last thing in the column, below the metadata rather than beside
+              {/* Last thing in the column, below the metadata rather than beside
                 the download. Removing a report is the only action on this page
                 with no undo, and putting it next to the controls a PM uses on
                 every visit is how a mis-tap happens. It is also the only one
                 that is not about this report's contents, so it reads as a
                 different kind of thing where it sits. */}
-            <DeleteReportSection report={report} />
-          </div>
-        </section>
+              <DeleteReportSection report={report} />
+            </div>
+          </section>
 
-        {/* Findings Log */}
-        <section>
-          <div className="flex items-center mb-6 border-b-2 border-primary pb-2">
-            {/* tabIndex -1 so a delete can hand focus here. Not reachable by
+          {/* Findings Log */}
+          <section>
+            <div className="flex items-center mb-6 border-b-2 border-primary pb-2">
+              {/* tabIndex -1 so a delete can hand focus here. Not reachable by
               tabbing, which is what -1 buys: it is a focus TARGET, not a stop
               on the way through the page. */}
-            <h2
-              ref={findingsHeadingRef}
-              tabIndex={-1}
-              className="text-xl font-bold tracking-tight uppercase flex items-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <Wrench className="w-5 h-5 mr-3" />
-              Inspection Log & Findings
-            </h2>
-          </div>
+              <h2
+                ref={findingsHeadingRef}
+                tabIndex={-1}
+                className="text-xl font-bold tracking-tight uppercase flex items-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <Wrench className="w-5 h-5 mr-3" />
+                Inspection Log & Findings
+              </h2>
+            </div>
 
-          {/* Above the list, not below it. On a 390px phone a control at the
+            {/* Above the list, not below it. On a 390px phone a control at the
             bottom of eleven findings is several screens down, and the moment a
             PM wants it is right after they have looked at what is already
             there. It also stays reachable when the list is empty, which is the
             case where adding one by hand matters most. */}
-          <AddFindingSection report={report} />
+            <AddFindingSection report={report} />
 
-          {/* Announcements for changes a screen reader would otherwise miss
+            {/* Announcements for changes a screen reader would otherwise miss
             entirely: a card disappearing, and the list shrinking under a filter.
             polite rather than assertive, because neither interrupts anything the
             PM is in the middle of. */}
-          {/* data-live names WHICH announcement this is. There are two polite
+            {/* data-live names WHICH announcement this is. There are two polite
             regions on this page now that a jobsite can be renamed from the
             sidebar, and a positional query for the first one silently reads the
             wrong region. Named rather than ordered. */}
-          <p data-live="finding-deleted" aria-live="polite" className="sr-only">
-            {deletedNote}
-          </p>
+            <p
+              data-live="finding-deleted"
+              aria-live="polite"
+              className="sr-only"
+            >
+              {deletedNote}
+            </p>
 
-          {/* Mounted always, contents toggled. A live region inserted at the
+            {/* Mounted always, contents toggled. A live region inserted at the
               same moment as its text is frequently not announced, because the
               reader has nothing to compare against; the region has to be there
               first. Same shape as the one above it. */}
-          <p
-            data-live="report-refreshed"
-            aria-live="polite"
-            className="sr-only"
-          >
-            {refreshedNote}
-          </p>
+            <p
+              data-live="report-refreshed"
+              aria-live="polite"
+              className="sr-only"
+            >
+              {refreshedNote}
+            </p>
 
-          {report.findings.length > 0 && (
-            <div className="mb-6 flex flex-col gap-2">
-              <div
-                role="group"
-                aria-label="Filter findings by readiness"
-                className="flex flex-wrap gap-2"
-              >
-                {FILTER_OPTIONS.map((option) => {
-                  const active = statusFilter === option.value;
-                  return (
-                    <Button
-                      key={option.value}
-                      type="button"
-                      variant={active ? "default" : "outline"}
-                      // aria-pressed, not aria-selected: these are toggle
-                      // buttons in a group, not tabs and not listbox options,
-                      // and a screen reader has no other way to tell which one
-                      // is on. The visual answer is a filled background, which
-                      // announces nothing.
-                      aria-pressed={active}
-                      onClick={() => setStatusFilter(option.value)}
-                      className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
-                    >
-                      {option.label}
-                    </Button>
-                  );
-                })}
-              </div>
-              {/* Always mounted, with the TEXT conditional rather than the
+            {report.findings.length > 0 && (
+              <div className="mb-6 flex flex-col gap-2">
+                <div
+                  role="group"
+                  aria-label="Filter findings by readiness"
+                  className="flex flex-wrap gap-2"
+                >
+                  {FILTER_OPTIONS.map((option) => {
+                    const active = statusFilter === option.value;
+                    return (
+                      <Button
+                        key={option.value}
+                        type="button"
+                        variant={active ? "default" : "outline"}
+                        // aria-pressed, not aria-selected: these are toggle
+                        // buttons in a group, not tabs and not listbox options,
+                        // and a screen reader has no other way to tell which one
+                        // is on. The visual answer is a filled background, which
+                        // announces nothing.
+                        aria-pressed={active}
+                        onClick={() => setStatusFilter(option.value)}
+                        className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
+                      >
+                        {option.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+                {/* Always mounted, with the TEXT conditional rather than the
                 element. A live region is registered when it enters the
                 accessibility tree and only announces later mutations, so a
                 region that appears already populated announces nothing on the
@@ -843,18 +859,18 @@ export function ReportDetail() {
                 Switching back to All would likewise remove the region instead
                 of saying the filter cleared. The deletedNote region above gets
                 this right and this one did not. Found by the design specialist. */}
-              <p
-                aria-live="polite"
-                className="font-mono text-xs uppercase text-muted-foreground min-h-4"
-              >
-                {hiddenCount > 0
-                  ? `Showing ${shownFromReport.length} of ${report.findings.length}. ${hiddenCount} hidden by this filter.`
-                  : ""}
-              </p>
-            </div>
-          )}
+                <p
+                  aria-live="polite"
+                  className="font-mono text-xs uppercase text-muted-foreground min-h-4"
+                >
+                  {hiddenCount > 0
+                    ? `Showing ${shownFromReport.length} of ${report.findings.length}. ${hiddenCount} hidden by this filter.`
+                    : ""}
+                </p>
+              </div>
+            )}
 
-          {/* BOTH empty states ask `rendered`, not `report.findings`, and this
+            {/* BOTH empty states ask `rendered`, not `report.findings`, and this
               is where the whole feature was reachable only by accident before.
               Two people on a report with ONE finding, the other person deletes
               the one this PM has open: `report.findings.length` falls to zero,
@@ -866,58 +882,58 @@ export function ReportDetail() {
               it picks the WORDS rather than the branch: a report that genuinely
               has no findings says so, and a report whose findings are all
               filtered away says that instead. */}
-          {rendered.length === 0 && report.findings.length === 0 ? (
-            <div className="text-center p-12 border border-dashed border-border bg-secondary/10">
-              <p className="font-mono uppercase text-muted-foreground">
-                No specific findings documented.
-              </p>
-            </div>
-          ) : rendered.length === 0 ? (
-            // A different sentence from the one above, deliberately. This report
-            // HAS findings; the filter is hiding all of them. Reusing "no
-            // findings documented" here reads as data loss, and it is the state
-            // a PM lands in by deleting the last finding matching an active
-            // filter.
-            <div className="text-center p-12 border border-dashed border-border bg-secondary/10 space-y-4">
-              {/* Phrased around the filter rather than the predicate. The
+            {rendered.length === 0 && report.findings.length === 0 ? (
+              <div className="text-center p-12 border border-dashed border-border bg-secondary/10">
+                <p className="font-mono uppercase text-muted-foreground">
+                  No specific findings documented.
+                </p>
+              </div>
+            ) : rendered.length === 0 ? (
+              // A different sentence from the one above, deliberately. This report
+              // HAS findings; the filter is hiding all of them. Reusing "no
+              // findings documented" here reads as data loss, and it is the state
+              // a PM lands in by deleting the last finding matching an active
+              // filter.
+              <div className="text-center p-12 border border-dashed border-border bg-secondary/10 space-y-4">
+                {/* Phrased around the filter rather than the predicate. The
                 obvious wording, "No findings are {status}", reads as "No
                 findings are not ready" for the most-used filter of the three,
                 which is a double negative a PM has to read twice. Using the
                 control's own label also keeps the server's enum casing out of
                 the copy. */}
-              <p className="font-mono uppercase text-muted-foreground">
-                No findings match the{" "}
-                {FILTER_OPTIONS.find((o) => o.value === statusFilter)?.label}{" "}
-                filter.
-              </p>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setStatusFilter("ALL")}
-                className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
-              >
-                Show all {report.findings.length}{" "}
-                {report.findings.length === 1 ? "finding" : "findings"}
-              </Button>
-            </div>
-          ) : (
-            <div className="space-y-6">
-              {rendered.map((finding) => (
-                // key on finding.id, which is now the database row id rather
-                // than the position. Keying on a position meant every finding
-                // below an edited one got a new key whenever the list shifted.
-                <Card
-                  key={finding.id}
-                  // The chrome carries the state too, so a card with no work
-                  // left in it is distinguishable from a scroll rather than
-                  // only by reading. Colour is never the only signal: the
-                  // label above says it in words.
-                  className={cn(
-                    "rounded-none border-2 shadow-none overflow-hidden group",
-                    !presentIds.has(finding.id) && "border-destructive",
-                  )}
+                <p className="font-mono uppercase text-muted-foreground">
+                  No findings match the{" "}
+                  {FILTER_OPTIONS.find((o) => o.value === statusFilter)?.label}{" "}
+                  filter.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setStatusFilter("ALL")}
+                  className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
                 >
-                  {/* A LABEL at the top of the card, not an explanation.
+                  Show all {report.findings.length}{" "}
+                  {report.findings.length === 1 ? "finding" : "findings"}
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-6">
+                {rendered.map((finding) => (
+                  // key on finding.id, which is now the database row id rather
+                  // than the position. Keying on a position meant every finding
+                  // below an edited one got a new key whenever the list shifted.
+                  <Card
+                    key={finding.id}
+                    // The chrome carries the state too, so a card with no work
+                    // left in it is distinguishable from a scroll rather than
+                    // only by reading. Colour is never the only signal: the
+                    // label above says it in words.
+                    className={cn(
+                      "rounded-none border-2 shadow-none overflow-hidden group",
+                      !presentIds.has(finding.id) && "border-destructive",
+                    )}
+                  >
+                    {/* A LABEL at the top of the card, not an explanation.
                       One line, two mutually exclusive branches, so a card can
                       never carry both.
 
@@ -932,50 +948,51 @@ export function ReportDetail() {
                       carries a glanceable tag and loses a sentence: capitals
                       remove word shape and mono widens every glyph, which is
                       exactly wrong for prose read in daylight. */}
-                  {!presentIds.has(finding.id) ? (
-                    <p className="px-5 md:px-6 pt-4 font-mono text-xs uppercase tracking-wider text-destructive">
-                      No longer in the report
-                    </p>
-                  ) : (
-                    !matchingIds.has(finding.id) && (
-                      <p className="px-5 md:px-6 pt-4 font-mono text-xs uppercase tracking-wider text-muted-foreground">
-                        Editing ·{" "}
-                        {FILTER_OPTIONS.find((o) => o.value === finding.status)
-                          ?.label ?? finding.status}
+                    {!presentIds.has(finding.id) ? (
+                      <p className="px-5 md:px-6 pt-4 font-mono text-xs uppercase tracking-wider text-destructive">
+                        No longer in the report
                       </p>
-                    )
-                  )}
-                  <FindingEditor
-                    report={report}
-                    finding={finding}
-                    missingFromReport={!presentIds.has(finding.id)}
-                    onEditingChange={(open) =>
-                      setEditorOpen(report.id, finding.id, open)
-                    }
-                    onDeleted={(removed) => {
-                      // The counter is not decoration. display_order is
-                      // renumbered after every delete and model-written titles
-                      // repeat, so two deletions can produce the exact same
-                      // sentence. React does not touch the text node when the
-                      // string is unchanged, no mutation is observed, and the
-                      // second deletion announces nothing. The count is
-                      // sr-only-adjacent noise that nobody reads visually and
-                      // makes each announcement a real change.
-                      deletedCount.current += 1;
-                      setDeletedNote(
-                        `Deleted finding ${removed.display_order}, ${removed.title}. (${deletedCount.current})`,
-                      );
-                      findingsHeadingRef.current?.focus();
-                    }}
-                  >
-                    <div className="flex flex-col md:flex-row">
-                      {/* Image Area */}
-                      {finding.screenshot_url ? (
-                        <div className="md:w-1/3 bg-black relative min-h-[200px] border-b md:border-b-0 md:border-r border-border">
-                          <img
-                            src={finding.screenshot_url}
-                            alt={finding.title}
-                            /* A turned picture is FITTED, not cropped, and
+                    ) : (
+                      !matchingIds.has(finding.id) && (
+                        <p className="px-5 md:px-6 pt-4 font-mono text-xs uppercase tracking-wider text-muted-foreground">
+                          Editing ·{" "}
+                          {FILTER_OPTIONS.find(
+                            (o) => o.value === finding.status,
+                          )?.label ?? finding.status}
+                        </p>
+                      )
+                    )}
+                    <FindingEditor
+                      report={report}
+                      finding={finding}
+                      missingFromReport={!presentIds.has(finding.id)}
+                      onEditingChange={(open) =>
+                        setEditorOpen(report.id, finding.id, open)
+                      }
+                      onDeleted={(removed) => {
+                        // The counter is not decoration. display_order is
+                        // renumbered after every delete and model-written titles
+                        // repeat, so two deletions can produce the exact same
+                        // sentence. React does not touch the text node when the
+                        // string is unchanged, no mutation is observed, and the
+                        // second deletion announces nothing. The count is
+                        // sr-only-adjacent noise that nobody reads visually and
+                        // makes each announcement a real change.
+                        deletedCount.current += 1;
+                        setDeletedNote(
+                          `Deleted finding ${removed.display_order}, ${removed.title}. (${deletedCount.current})`,
+                        );
+                        findingsHeadingRef.current?.focus();
+                      }}
+                    >
+                      <div className="flex flex-col md:flex-row">
+                        {/* Image Area */}
+                        {finding.screenshot_url ? (
+                          <div className="md:w-1/3 bg-black relative min-h-[200px] border-b md:border-b-0 md:border-r border-border">
+                            <img
+                              src={finding.screenshot_url}
+                              alt={finding.title}
+                              /* A turned picture is FITTED, not cropped, and
                                that is the difference between showing the
                                defect and showing a band of wall. This box is
                                about 1.75 times as wide as it is tall, so a
@@ -985,14 +1002,14 @@ export function ReportDetail() {
                                which is exactly where the thing a PM turned it
                                to see usually is not. 180 is left cropping
                                because it does not change the proportions. */
-                            className={
-                              finding.screenshot_rotation === 90 ||
-                              finding.screenshot_rotation === 270
-                                ? "absolute inset-0 w-full h-full object-contain object-center opacity-90 group-hover:opacity-100 transition-opacity"
-                                : "absolute inset-0 w-full h-full object-cover object-center opacity-90 group-hover:opacity-100 transition-opacity"
-                            }
-                          />
-                          {/* The whole badge is conditional, not just the text
+                              className={
+                                finding.screenshot_rotation === 90 ||
+                                finding.screenshot_rotation === 270
+                                  ? "absolute inset-0 w-full h-full object-contain object-center opacity-90 group-hover:opacity-100 transition-opacity"
+                                  : "absolute inset-0 w-full h-full object-cover object-center opacity-90 group-hover:opacity-100 transition-opacity"
+                              }
+                            />
+                            {/* The whole badge is conditional, not just the text
                             inside it. A finding a PM added by hand has no
                             timestamp, and rendering `{null}` here is legal
                             TypeScript that produces a black box with a clock
@@ -1000,67 +1017,67 @@ export function ReportDetail() {
                             photo. React drops the null, the compiler is happy,
                             and only a person looking at the screen can tell
                             anything is wrong. */}
-                          {finding.timestamp && (
-                            <div className="absolute top-2 left-2 bg-black/80 text-white font-mono text-xs px-2 py-1 flex items-center">
-                              <Clock className="w-3 h-3 mr-1.5" />
-                              {finding.timestamp}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="md:w-1/3 bg-secondary flex items-center justify-center min-h-[200px] border-b md:border-b-0 md:border-r border-border">
-                          <div className="text-center text-muted-foreground font-mono">
-                            {/* Clock and timestamp travel together. The icon is
+                            {finding.timestamp && (
+                              <div className="absolute top-2 left-2 bg-black/80 text-white font-mono text-xs px-2 py-1 flex items-center">
+                                <Clock className="w-3 h-3 mr-1.5" />
+                                {finding.timestamp}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="md:w-1/3 bg-secondary flex items-center justify-center min-h-[200px] border-b md:border-b-0 md:border-r border-border">
+                            <div className="text-center text-muted-foreground font-mono">
+                              {/* Clock and timestamp travel together. The icon is
                               there to say "this is a moment in the video", so
                               on a finding that has no such moment it is not a
                               neutral decoration, it is a claim about where the
                               finding came from. */}
-                            {finding.timestamp && (
-                              <>
-                                <Clock className="w-4 h-4 mx-auto mb-2" />
-                                <span className="text-xs">
-                                  {finding.timestamp}
-                                </span>
-                              </>
-                            )}
-                            <span className="block mt-1 text-[10px] uppercase">
-                              No Image Available
-                            </span>
+                              {finding.timestamp && (
+                                <>
+                                  <Clock className="w-4 h-4 mx-auto mb-2" />
+                                  <span className="text-xs">
+                                    {finding.timestamp}
+                                  </span>
+                                </>
+                              )}
+                              <span className="block mt-1 text-[10px] uppercase">
+                                No Image Available
+                              </span>
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        )}
 
-                      {/* Content Area */}
-                      <div className="md:w-2/3 p-5 md:p-6 flex flex-col justify-between">
-                        <div>
-                          <div className="flex justify-between items-start mb-3 gap-4">
-                            {/* min-w-0 + break-words: the title is model-generated
+                        {/* Content Area */}
+                        <div className="md:w-2/3 p-5 md:p-6 flex flex-col justify-between">
+                          <div>
+                            <div className="flex justify-between items-start mb-3 gap-4">
+                              {/* min-w-0 + break-words: the title is model-generated
                               and now PM-editable, so it is unbounded text in a
                               flex row on a 390px screen. */}
-                            <h3 className="font-bold text-lg uppercase leading-tight min-w-0 break-words">
-                              {finding.title}
-                            </h3>
-                            <StatusBadge
-                              status={finding.status}
-                              className="flex-shrink-0"
-                            />
-                          </div>
-
-                          <div className="flex flex-wrap gap-3 mb-4">
-                            <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
-                              <MapPin className="w-3 h-3 mr-1.5" />
-                              {finding.location}
+                              <h3 className="font-bold text-lg uppercase leading-tight min-w-0 break-words">
+                                {finding.title}
+                              </h3>
+                              <StatusBadge
+                                status={finding.status}
+                                className="flex-shrink-0"
+                              />
                             </div>
-                            {finding.trade && (
+
+                            <div className="flex flex-wrap gap-3 mb-4">
                               <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
-                                <HardHat
-                                  className="w-3 h-3 mr-1.5"
-                                  aria-hidden="true"
-                                />
-                                {finding.trade}
+                                <MapPin className="w-3 h-3 mr-1.5" />
+                                {finding.location}
                               </div>
-                            )}
-                            {/*
+                              {finding.trade && (
+                                <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
+                                  <HardHat
+                                    className="w-3 h-3 mr-1.5"
+                                    aria-hidden="true"
+                                  />
+                                  {finding.trade}
+                                </div>
+                              )}
+                              {/*
                               The day this finding entered the report, so a GC
                               re-reading an updated copy can see which items are
                               new. Card 86bb8wxbu.
@@ -1071,38 +1088,42 @@ export function ReportDetail() {
                               being read as a time of day. The label is what
                               keeps the two apart.
                             */}
-                            <AddedOnChip added_on={finding.added_on} />
-                          </div>
+                              <AddedOnChip added_on={finding.added_on} />
+                            </div>
 
-                          <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
-                            {finding.description}
-                          </p>
+                            <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
+                              {finding.description}
+                            </p>
 
-                          {/* On the READ-ONLY card, not inside the editor.
+                            {/* On the READ-ONLY card, not inside the editor.
                               Choosing a frame bumps the report revision, and
                               every open editor froze its own copy of that
                               revision when it opened, so a trigger inside the
                               editor would refuse the PM's next save and blame a
                               change they made themselves. */}
-                          <FramePicker report={report} finding={finding} />
-                          <RestoreOriginalFrame
-                            report={report}
-                            finding={finding}
-                          />
-                          {/* Alongside the picker and for the same reason: on
+                            <FramePicker report={report} finding={finding} />
+                            <RestoreOriginalFrame
+                              report={report}
+                              finding={finding}
+                            />
+                            {/* Alongside the picker and for the same reason: on
                               the read-only card, never inside the editor, whose
                               frozen revision a turn would invalidate. */}
-                          <RotateScreenshot report={report} finding={finding} />
+                            <RotateScreenshot
+                              report={report}
+                              finding={finding}
+                            />
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  </FindingEditor>
-                </Card>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
-    </Layout>
+                    </FindingEditor>
+                  </Card>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </Layout>
+    </OwnWriteProvider>
   );
 }

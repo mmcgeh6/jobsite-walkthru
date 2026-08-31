@@ -284,6 +284,20 @@ the long entries were 65% of it when the split was made.
   "Retry refetches" assertion against a mocked hook only proves a stub was
   called. Stubbing fetch keeps it honest: a real second request has to arrive.
 
+- **Every write of the report detail cache goes through `useCommitOwnWrite`, and
+  the report page must keep its `OwnWriteProvider`.** An open editor freezes the
+  report's revision, so any write refuses its next save, including one the same
+  project manager just made elsewhere on the page. The commit helper announces
+  the write so open editors can advance; `advanceOnOwnWrite` then refuses unless
+  the gap between the frozen report and the arriving one is exactly that one
+  write. Seeding the cache directly instead compiles, passes its own tests, and
+  silently restores the refusal, so `own-write-sites.test.ts` asserts the
+  population in BOTH directions: nothing else may call `setQueryData` on that
+  key, and the number of call sites is pinned so deleting one is a failure. The
+  hook THROWS without a provider, which is why the provider belongs in each test
+  file's own harness and never in `src/test/utils.tsx`: putting it there would
+  make a tree that forgot it pass every component test.
+
 - **Anything that renders a report editor uses the signed-in render helper, not
   the bare one.** The draft stash keys on the signed-in person, and these
   components are rendered without the auth gate above them, so with no session

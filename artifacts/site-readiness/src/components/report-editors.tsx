@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -61,6 +62,7 @@ import {
   applyEdits,
   proofreadableText,
   reanchorTo,
+  advanceOnOwnWrite,
   UNKNOWN_ANCHOR,
   type FindingDraft,
   type NewFindingDraft,
@@ -68,6 +70,11 @@ import {
   type ReportDetailsDraft,
   type SaveState,
 } from "@/lib/report-editing";
+import {
+  bodyOrNull,
+  useCommitOwnWrite,
+  useOwnWriteListener,
+} from "@/lib/own-write";
 import { confirmedTabUser, useCurrentUser } from "@/lib/auth";
 import {
   clearDraft,
@@ -1283,11 +1290,20 @@ function EditButton({
 }
 
 /**
- * Write the edited report into the cache, and mark everything it also changed.
+ * Announce this page's write, then mark everything it also changed.
  *
- * The response body is the whole report, so the detail query is SET rather than
- * invalidated: invalidating would refetch and, for the length of that request,
- * show the PM the value they just replaced.
+ * The announcement comes first and is the reason this exists in its current
+ * shape: without it an editor the PM left open elsewhere refuses their next
+ * save. Whether the detail query is seeded or refetched is no longer decided
+ * here; `useCommitOwnWrite` owns that branch and documents it.
+ *
+ * **The two invalidations below are deliberately NOT awaited.** Anything
+ * awaited inside a mutation's `onSuccess` is paid for in the Save button's
+ * pending state, because query-core dispatches success only after the callback
+ * resolves. The cache seed belongs behind the await, since the PM must not see
+ * the page without it. A refetch of two queries that are not even on this
+ * screen does not, and awaiting them would hold "Saving…" through a GET for
+ * work that is already finished.
  *
  * The list and the stats header are a different matter. Editing overall_status
  * changes a row on the dashboard and one of the counters at the top of every
@@ -1298,22 +1314,39 @@ function EditButton({
  * (job-status-panel.tsx) and the edit path was quietly diverging from it. Found
  * by the frontend review.
  */
-function applyReportUpdate(
-  queryClient: ReturnType<typeof useQueryClient>,
-  reportId: number,
-  updated: Report,
-) {
-  queryClient.setQueryData(getGetReportQueryKey(reportId), updated);
-  queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
-  queryClient.invalidateQueries({ queryKey: getGetReportStatsQueryKey() });
+function useApplyReportUpdate() {
+  const queryClient = useQueryClient();
+  const commit = useCommitOwnWrite();
+  return useCallback(
+    async (reportId: number, fromRevision: number, updated: Report) => {
+      await commit(reportId, fromRevision, updated);
+      queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+      queryClient.invalidateQueries({ queryKey: getGetReportStatsQueryKey() });
+    },
+    [commit, queryClient],
+  );
 }
 
 function useReportEdit(reportId: number, onSaved: () => void) {
   const queryClient = useQueryClient();
+  const applyUpdate = useApplyReportUpdate();
   const mutation = usePatchReport({
     mutation: {
-      onSuccess: (updated: Report) => {
-        applyReportUpdate(queryClient, reportId, updated);
+      // `variables`, not `report.revision`. The token that matters is the one
+      // this request CARRIED: reading a live value at success time would read
+      // whatever the cache holds by then, which is the tap-time baseline this
+      // whole file rejects, arriving through the one door that looks like
+      // bookkeeping.
+      // AWAITED, so the cache is seeded before the editor collapses. Firing it
+      // and calling `onSaved` immediately would close the panel over the report
+      // as it was before the save, for however long the cancel takes to settle,
+      // and the PM would watch their own edit appear to vanish and come back.
+      onSuccess: async (updated: Report, variables) => {
+        await applyUpdate(
+          variables.reportId,
+          variables.data.expected_revision,
+          updated,
+        );
         onSaved();
       },
     },
@@ -1584,9 +1617,79 @@ function reloadReport(
  * refetch. Nothing else may write it. `generation` below is what stops a reload
  * the PM abandoned from landing on a later editing session.
  */
-function useSectionBaseline(key: string, revision: number): SectionBaseline {
+/**
+ * @param key       what this section stores RIGHT NOW, already computed. Every
+ *                  call site memoises it because it is read twice per render.
+ * @param revision  the report's revision right now.
+ * @param reportId  which report this editor belongs to. Compared against the
+ *                  id on an announced write, so it must be the EDITOR's, never
+ *                  the event's.
+ * @param sectionKey how to read this section out of a report. The FUNCTION as
+ *                  well as the string above, because a write is judged against
+ *                  the report the server just returned, which this render has
+ *                  never seen.
+ * @param editing   whether this editor is OPEN. See `useOwnWriteListener`.
+ *
+ * ONE OBJECT rather than five positional parameters. `revision` and `reportId`
+ * are adjacent bare numbers, and transposing them compiles clean and produces
+ * an editor that silently never advances or advances against the wrong report.
+ */
+function useSectionBaseline({
+  key,
+  revision,
+  reportId,
+  sectionKey,
+  editing,
+}: {
+  key: string;
+  revision: number;
+  reportId: number;
+  sectionKey: (report: Report) => string;
+  editing: boolean;
+}): SectionBaseline {
   const baseline = useRef<OpenedAt>({ key, revision });
   const generation = useRef(0);
+  /**
+   * WHICH REPORT the frozen pair above belongs to, frozen with it.
+   *
+   * Not `reportId` from the current render, and the difference is the whole
+   * point. Everything an editor holds across a report change survives it:
+   * `baseline` is a ref, `editing` and `draft` are state, and this page renders
+   * `/reports/:id` through ONE route instance, so moving between two reports
+   * that are both cached re-renders rather than remounts. An editor left open
+   * would then judge the new report's writes against the old report's frozen
+   * key and revision, and section keys collide across reports trivially: two
+   * reports with no action items both key as "[]". Once the old frozen revision
+   * matched the new report's live one, the pair would advance and track the new
+   * report forward, and the next save would write the old report's draft into
+   * it with a revision the server accepts.
+   *
+   * Not reachable from today's screens, which route every report-to-report move
+   * through the dashboard and so do unmount. Pinned anyway, because the same
+   * page already carries its report id alongside its pinned-finding state for
+   * this exact reason. Raised by the security review.
+   */
+  const frozenReportId = useRef(reportId);
+
+  // THE PAGE'S OWN WRITES, and nothing else.
+  //
+  // This is the one path other than an explicit reload that may move the frozen
+  // pair, and the rule it applies is deliberately not "the report moved". A
+  // background refetch never reaches here, because nothing but `commitOwnWrite`
+  // publishes. The population that calls it is pinned in `own-write-sites`,
+  // which is where a count can be kept honest; repeating one here is how the
+  // two disagree. What DOES reach here is still refused unless
+  // `advanceOnOwnWrite` can prove the gap between the frozen report and the
+  // arriving one is exactly this one write; see the guards on that function for
+  // why each refusal exists.
+  useOwnWriteListener((event) => {
+    const advanced = advanceOnOwnWrite(baseline.current, event, {
+      reportId: frozenReportId.current,
+      sectionKey,
+    });
+    if (advanced) baseline.current = advanced;
+  }, editing);
+
   return {
     /** What this section stored, and the report's revision, at editor open. */
     ref: baseline,
@@ -1606,6 +1709,9 @@ function useSectionBaseline(key: string, revision: number): SectionBaseline {
     capture: (openedAt: OpenedAt) => {
       generation.current += 1;
       baseline.current = openedAt;
+      // Both halves of "what this editor froze" move together, for the same
+      // reason the key and the revision do.
+      frozenReportId.current = reportId;
     },
   };
 }
@@ -1664,7 +1770,20 @@ export function SummaryEditor({ report }: { report: Report }) {
     setEditing(true);
   };
 
-  const baseline = useSectionBaseline(summaryKey(report), report.revision);
+  // Memoised, and read twice per render: once by the baseline hook, which keeps
+  // it in a ref, and once as `currentKey` on the actions row. `FindingEditor`
+  // already did this and its comment carries the measurement; the three section
+  // editors were left out of that fix, so a full-length summary was stringified
+  // twice on every render of a page that re-renders on every background
+  // refetch. Found by the performance review.
+  const currentKey = useMemo(() => summaryKey(report), [report]);
+  const baseline = useSectionBaseline({
+    key: currentKey,
+    revision: report.revision,
+    reportId: report.id,
+    sectionKey: summaryKey,
+    editing,
+  });
   const save = summarySaveState(report, draft, baseline.ref.current);
   const dirty = summaryIsDirty(report, draft);
   const stash = useDraftStash(
@@ -1721,7 +1840,7 @@ export function SummaryEditor({ report }: { report: Report }) {
           setEditing(false);
         }}
         onReload={() => reload(baseline, summaryKey)}
-        currentKey={summaryKey(report)}
+        currentKey={currentKey}
         theirVersion={
           <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
             {report.summary}
@@ -1775,7 +1894,20 @@ export function ActionItemsEditor({ report }: { report: Report }) {
     setEditing(true);
   };
 
-  const baseline = useSectionBaseline(actionItemsKey(report), report.revision);
+  // Memoised, and read twice per render: once by the baseline hook, which keeps
+  // it in a ref, and once as `currentKey` on the actions row. `FindingEditor`
+  // already did this and its comment carries the measurement; the three section
+  // editors were left out of that fix, so a full-length summary was stringified
+  // twice on every render of a page that re-renders on every background
+  // refetch. Found by the performance review.
+  const currentKey = useMemo(() => actionItemsKey(report), [report]);
+  const baseline = useSectionBaseline({
+    key: currentKey,
+    revision: report.revision,
+    reportId: report.id,
+    sectionKey: actionItemsKey,
+    editing,
+  });
   const save = actionItemsSaveState(report, draft, baseline.ref.current);
   const dirty = actionItemsAreDirty(report, draft);
   const stash = useDraftStash(
@@ -1892,7 +2024,7 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           setEditing(false);
         }}
         onReload={() => reload(baseline, actionItemsKey)}
-        currentKey={actionItemsKey(report)}
+        currentKey={currentKey}
         theirVersion={
           report.action_items_for_gc.length === 0 ? (
             <p className="text-sm italic">No action items.</p>
@@ -1951,10 +2083,20 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
     setEditing(true);
   };
 
-  const baseline = useSectionBaseline(
-    reportDetailsKey(report),
-    report.revision,
-  );
+  // Memoised, and read twice per render: once by the baseline hook, which keeps
+  // it in a ref, and once as `currentKey` on the actions row. `FindingEditor`
+  // already did this and its comment carries the measurement; the three section
+  // editors were left out of that fix, so a full-length summary was stringified
+  // twice on every render of a page that re-renders on every background
+  // refetch. Found by the performance review.
+  const currentKey = useMemo(() => reportDetailsKey(report), [report]);
+  const baseline = useSectionBaseline({
+    key: currentKey,
+    revision: report.revision,
+    reportId: report.id,
+    sectionKey: reportDetailsKey,
+    editing,
+  });
   const save = reportDetailsSaveState(report, draft, baseline.ref.current);
   const dirty = reportDetailsIsDirty(report, draft);
   const stash = useDraftStash(
@@ -2042,7 +2184,7 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
           setEditing(false);
         }}
         onReload={() => reload(baseline, reportDetailsKey)}
-        currentKey={reportDetailsKey(report)}
+        currentKey={currentKey}
         theirVersion={
           <dl className="text-sm space-y-1">
             <div>
@@ -2101,6 +2243,7 @@ function DeleteFindingButton({
   const confirmRef = useRef<HTMLButtonElement>(null);
   const deleteRef = useRef<HTMLButtonElement>(null);
   const queryClient = useQueryClient();
+  const commitOwnWrite = useCommitOwnWrite();
   const messageId = useId();
 
   const { mutate, isPending, isError, error, reset } = useDeleteFinding({
@@ -2109,24 +2252,24 @@ function DeleteFindingButton({
       // contract: deleteFinding declares a 204 for the case where the delete
       // committed but the report could not be read back, so orval widens the
       // success type. The compiler now forces the branch below to exist.
-      onSuccess: (updated: Report | void) => {
+      onSuccess: async (updated: Report | void, variables) => {
         // Announce through the parent, not from here: this component is about
         // to unmount with the card it lives in, so anything it rendered as
         // feedback would disappear in the same commit. A sighted PM sees the
         // card go; without this a screen reader user gets nothing at all.
         onDeleted?.(finding);
-        // A 200 can arrive with no body. The server commits the delete before
-        // it reads the report back, so a read that fails afterwards still
-        // answers 200 rather than lying about a destructive write, and there is
-        // nothing to put in the cache. Refetch instead of writing null, which
-        // would blank the page. Documented on the 200 of deleteFinding.
-        if (updated) {
-          queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
-        } else {
-          queryClient.invalidateQueries({
-            queryKey: getGetReportQueryKey(report.id),
-          });
-        }
+        // The success can arrive with no body: the server commits the delete
+        // before it reads the report back, so a read that fails afterwards
+        // answers 204 rather than lying about a destructive write, and there is
+        // nothing to put in the cache. `commitOwnWrite` refetches in that case
+        // instead of writing null, which would blank the page, and publishes an
+        // event whose body is null, which no editor will advance on because the
+        // section cannot be checked without one.
+        await commitOwnWrite(
+          variables.reportId,
+          variables.data.expected_revision,
+          bodyOrNull(updated),
+        );
         // The report now has one finding fewer, so the counts on the list and
         // the dashboard are stale. Neither is on screen, which is exactly why
         // this is easy to forget.
@@ -2431,6 +2574,7 @@ export function FindingEditor({
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
   const queryClient = useQueryClient();
+  const commitOwnWrite = useCommitOwnWrite();
   const sectionKey = useMemo(() => findingKey(finding.id), [finding.id]);
   // Memoized because it is read twice per render (once by the baseline hook,
   // whose ref throws the value away after the first, and once as currentKey),
@@ -2439,7 +2583,13 @@ export function FindingEditor({
   // background refetch and every save of any other section, on the low-end
   // phones this product runs on.
   const currentKey = useMemo(() => sectionKey(report), [sectionKey, report]);
-  const baseline = useSectionBaseline(currentKey, report.revision);
+  const baseline = useSectionBaseline({
+    key: currentKey,
+    revision: report.revision,
+    reportId: report.id,
+    sectionKey,
+    editing,
+  });
   const reload = () =>
     reloadReport(queryClient, report.id, baseline, sectionKey);
   /**
@@ -2457,9 +2607,9 @@ export function FindingEditor({
   const { mutate, isPending, isError, isSuccess, error, reset } =
     usePatchFinding({
       mutation: {
-        onSuccess: (updated: Report) => {
+        onSuccess: async (updated: Report, variables) => {
           // Read the move BEFORE writing the cache. `finding` is still the
-          // pre-save prop here; after setQueryData re-renders the parent it is
+          // pre-save prop here; after the seed re-renders the parent it is
           // the new one, and the comparison would always find them equal.
           const moved = updated.findings.find((f) => f.id === finding.id);
           setMoveNote(
@@ -2467,7 +2617,11 @@ export function FindingEditor({
               ? `Saved. Moved to ${moved.status}, now #${moved.display_order}`
               : null,
           );
-          queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
+          await commitOwnWrite(
+            variables.reportId,
+            variables.data.expected_revision,
+            updated,
+          );
           // Same rule as the three section editors: a save that landed clears
           // the stash, a save that failed keeps it. This editor saves through a
           // different hook, which is why the call is here rather than shared.
@@ -3094,10 +3248,15 @@ export function AddFindingSection({ report }: { report: Report }) {
     focusNoticeOnDone.current = false;
   }, [refreshed]);
 
+  const applyUpdate = useApplyReportUpdate();
   const { mutate, isPending, isError, error, reset } = useCreateFinding({
     mutation: {
-      onSuccess: (updated: Report) => {
-        applyReportUpdate(queryClient, report.id, updated);
+      onSuccess: async (updated: Report, variables) => {
+        await applyUpdate(
+          variables.reportId,
+          variables.data.expected_revision,
+          updated,
+        );
         stash.forget();
         setDraft(emptyNewFindingDraft());
         // Deliberately NOT proof.reset(). The form collapses on success, and

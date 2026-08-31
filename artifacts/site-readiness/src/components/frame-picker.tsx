@@ -10,6 +10,7 @@ import {
   type Report,
 } from "@workspace/api-client-react";
 import { statusOf } from "@/lib/api-errors";
+import { bodyOrNull, useCommitOwnWrite } from "@/lib/own-write";
 import { Button } from "@/components/ui/button";
 import { Images, Loader2, WifiOff } from "lucide-react";
 
@@ -187,6 +188,7 @@ export function FramePicker({
   const [choseAt, setChoseAt] = useState<number | null>(null);
   const railId = useId();
   const queryClient = useQueryClient();
+  const commitOwnWrite = useCommitOwnWrite();
 
   // OPTIONAL CHAINING ON A REQUIRED FIELD, which normally would be papering
   // over a contract violation and here is proportionality. `frames` has been
@@ -217,20 +219,21 @@ export function FramePicker({
 
   const choose = useChooseFindingFrame({
     mutation: {
-      onSuccess: (updated) => {
+      onSuccess: async (updated, variables) => {
         // SEED, do not merely invalidate. The response IS the new report, which
         // is the whole reason this operation answers with one, and waiting for
         // a second GET on a jobsite connection leaves the PM looking at the old
         // picture with no confirmation after an irreversible tap. A 204 means
         // the write landed and could not be read back, so there is nothing to
-        // seed and the refetch below is the recovery.
-        if (updated && typeof updated === "object" && "revision" in updated) {
-          queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
-        } else {
-          queryClient.invalidateQueries({
-            queryKey: getGetReportQueryKey(report.id),
-          });
-        }
+        // seed and the refetch is the recovery. `commitOwnWrite` carries both
+        // branches, and announces the write so that an editor open elsewhere on
+        // this page does not refuse its next save over a revision the PM moved
+        // themselves by choosing a frame.
+        await commitOwnWrite(
+          variables.reportId,
+          variables.data.expected_revision,
+          bodyOrNull(updated),
+        );
         // REMOVED, not invalidated. Those rows were reclaimed in the same
         // commit, so a refetch can only 404, and an invalidate fires it while
         // the query is still mounted.
@@ -825,13 +828,33 @@ export function RestoreOriginalFrame({
   // change.
   const [restoredAt, setRestoredAt] = useState<number | null>(null);
   const outcomeRef = useRef<HTMLParagraphElement>(null);
-  const queryClient = useQueryClient();
+  const commitOwnWrite = useCommitOwnWrite();
   const restore = useChooseFindingFrame({
     mutation: {
-      onSuccess: () => {
-        queryClient.invalidateQueries({
-          queryKey: getGetReportQueryKey(report.id),
-        });
+      // THE SAME PATH AS THE OTHER TWO PICTURE CONTROLS, and it has to be.
+      // Putting the original back bumps the report's revision exactly as
+      // choosing a frame or turning one does, so an editor the PM left open
+      // elsewhere on the page was refused for a change they had just made
+      // themselves. With the picker and the rotate control both announcing and
+      // this one not, a PM would learn that their own edits no longer block
+      // their save and then meet the one control where that was still false.
+      // One-in-three is worse than uniform.
+      //
+      // It also gains the cancel it never had: a GET that read the report
+      // before this write committed could otherwise land afterwards and put the
+      // cache back a revision.
+      //
+      // The outcome line below is unaffected, and this was checked rather than
+      // assumed. It renders while `report.revision <= restoredAt + 1`, and
+      // `restoredAt` is the revision BEFORE the write, so seeding lands the
+      // report exactly on that bound: the line appears sooner than it did
+      // waiting on a refetch, and still appears.
+      onSuccess: async (updated, variables) => {
+        await commitOwnWrite(
+          variables.reportId,
+          variables.data.expected_revision,
+          bodyOrNull(updated),
+        );
       },
     },
   });

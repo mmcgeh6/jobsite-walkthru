@@ -238,6 +238,167 @@ export function reanchorTo(
 }
 
 /**
+ * One write this page made, announced to every editor open on the same report.
+ *
+ * `fromRevision` is the `expected_revision` the request CARRIED, not the
+ * revision that came back. The two are the same number only when nothing else
+ * landed, and telling them apart is the whole of `advanceOnOwnWrite` below.
+ *
+ * `updated` is null when the write answered 204: it committed, and the report
+ * could not be read back.
+ */
+export interface OwnWriteEvent {
+  readonly reportId: number;
+  readonly fromRevision: number;
+  readonly updated: Report | null;
+}
+
+/**
+ * The editor being asked whether it may advance: which report it belongs to,
+ * and how to read its own section out of a report.
+ *
+ * One object rather than two positional parameters, because the whole of guard
+ * 1 is that THIS id and the EVENT's id are different values that must be
+ * compared. Two bare numbers side by side invite exactly the call that erases
+ * the comparison.
+ */
+export interface ListeningEditor {
+  readonly reportId: number;
+  readonly sectionKey: (report: Report) => string;
+}
+
+/**
+ * Whether a frozen pair is the sentinel for a draft restored with no anchor.
+ *
+ * Beside the constant rather than spelled `pair.key === UNKNOWN_ANCHOR.key` at
+ * each call site, because that spelling had already reached two places and the
+ * definition of "is this the unknown anchor" belongs with the thing it defines.
+ *
+ * **It compares the KEY only, and that rests on a constraint worth stating
+ * where a new key helper's author will read it: no `*Key` function may ever
+ * return the empty string.** All four are `JSON.stringify` output today, which
+ * is never `""`. A future helper returning a raw field would produce `""` for
+ * an empty summary and silently turn both this check and the reload's
+ * `anchorUnknown` into "always true" for that section.
+ */
+export function isUnknownAnchor(pair: OpenedAt): boolean {
+  return pair.key === UNKNOWN_ANCHOR.key;
+}
+
+/**
+ * Whether an open editor may move its frozen pair forward because THIS PAGE
+ * just wrote, and to what. `null` means leave the pair alone.
+ *
+ * The rule in one sentence: advance only when the difference between what this
+ * editor froze and what the server just returned is EXACTLY ONE write, and that
+ * write is one this page made.
+ *
+ * ## Why this is about revisions and not about section keys
+ *
+ * The first version of this compared section keys alone: advance when the
+ * report moved and this editor's section reads the same. That is unsafe, and
+ * the reason is worth keeping because it is not the obvious direction. An
+ * INCOMPLETE key is one that stays UNCHANGED when the section actually moved,
+ * and unchanged is exactly the condition that fires the advance. So:
+ *
+ *   1. A finding editor opens at revision 4.
+ *   2. A colleague edits a field the key omits. Revision 5, key unchanged.
+ *   3. This page writes anything else. Revision 6.
+ *   4. Key still compares equal, so the editor advances to 6.
+ *   5. `findingSaveState` builds its patch by diffing the draft against the
+ *      LIVE finding, so the PM's stale value for that field goes in.
+ *   6. `expected_revision: 6` is current, the server ACCEPTS, and the
+ *      colleague's edit is gone with no 409 and no notice.
+ *
+ * Without the advance, step 6 is a 409 and the work survives. The four
+ * `*Key`/`*SaveState` pairs are complete today and a test pins each one, but
+ * `86bbfn52v` shipped one that was not, so a mechanism whose SAFETY rests on
+ * them is resting on the wrong thing.
+ *
+ * Guards 4 and 5 are what carry the safety instead. Together they say the only
+ * difference between the frozen report and the arriving one is a single write
+ * whose whole body is in hand, so a colleague's edit cannot hide inside the gap
+ * whatever the keys do or do not cover. Guard 6 then handles the one remaining
+ * case, which is this page's own write landing in this editor's own section.
+ *
+ * They also make two separate guards unnecessary, which is worth saying so that
+ * neither gets added back as an apparent omission. The pair can never move
+ * BACKWARDS, because a stale or out-of-order response fails guard 4. And no
+ * `generation` check belongs here: an editor closed and reopened between the
+ * tap and the response holds a fresh revision, which fails guard 4 as well.
+ *
+ * **The invariant every future call site has to preserve:** the pair only ever
+ * advances to a revision whose full report body was inspected. The server stays
+ * the sole authority on what is accepted; this only stops asking it a question
+ * whose answer is already known.
+ */
+export function advanceOnOwnWrite(
+  current: OpenedAt,
+  event: OwnWriteEvent,
+  listener: ListeningEditor,
+): OpenedAt | null {
+  // 1. A write to a DIFFERENT report. The page is reused across report ids
+  //    without remounting, so a save on report 4 can resolve after the PM has
+  //    opened report 9. Two reports collide on a section key trivially:
+  //    `actionItemsKey` is "[]" for both when neither has action items.
+  //
+  //    The two ids come from different places on purpose, and an earlier
+  //    signature made that easy to lose: with `reportId` as a bare positional
+  //    parameter beside an `event` that already carries one, a call site could
+  //    pass `event.reportId` as an apparent simplification, compile cleanly,
+  //    and make this guard vacuously true. `ListeningEditor` cannot be filled
+  //    from the event by accident.
+  if (event.reportId !== listener.reportId) return null;
+
+  // 2. A draft restored from session storage with no pair recorded. Nothing
+  //    knows what those words were written against, so advancing them is the
+  //    silent overwrite UNKNOWN_ANCHOR exists to prevent.
+  if (isUnknownAnchor(current)) return null;
+
+  // 3. A 204: the write committed and the report could not be read back. With
+  //    no body guard 6 cannot be evaluated at all, and this rule is only sound
+  //    while BOTH conditions hold. Advancing on a proof of one is the half
+  //    guarantee the design exists to avoid. The cost is that a write which
+  //    answers 204 still leaves a needless refusal, which is a tap.
+  //
+  //    It is also what makes guards 5 and 6 safe to write as plain member
+  //    reads. Measured by mutation: deleting this line does not produce a wrong
+  //    ADVANCE, it produces a TypeError one line down. Spelled null-safely
+  //    instead, this guard would be fully subsumed by guard 5 and could be
+  //    deleted with nothing noticing, so read it as the null check it is rather
+  //    than as an independent rule.
+  if (event.updated === null) return null;
+
+  // 3b. The body belongs to a DIFFERENT report than the label says.
+  //
+  //     Identity is taken from the payload rather than only from the event's
+  //     own `reportId`, which is a label the publisher supplies. The publisher
+  //     nulls a mismatched body today, so the label cannot lie; but this
+  //     function is exported, unit-tested on its own, and documented as the
+  //     safety boundary, so a second publisher or a refactor that moves that
+  //     check would otherwise produce an event passing all six guards while
+  //     carrying another report's body. That is exactly the collision guard 1
+  //     exists to stop, arriving past it. Raised by the security review.
+  if (event.updated.id !== listener.reportId) return null;
+
+  // 4. Something landed between this editor opening and this write, so the
+  //    report coming back may carry a change this editor has never seen.
+  if (current.revision !== event.fromRevision) return null;
+
+  // 5. The response carries MORE than this write. The route performs the
+  //    guarded write and then separately builds the response body, so another
+  //    write can land in between and the body can be more than one revision
+  //    ahead of what was sent. Every write increments by `revision + 1` in SQL,
+  //    so `+ 1` is the exact test rather than a tolerance.
+  if (event.updated.revision !== event.fromRevision + 1) return null;
+
+  // 6. This page's own write changed THIS editor's section.
+  if (listener.sectionKey(event.updated) !== current.key) return null;
+
+  return reanchorTo(event.updated, listener.sectionKey);
+}
+
+/**
  * A section's STORED values, as one string, so a reload can tell whether the
  * other person's edit landed in this section or somewhere else in the report.
  *

@@ -18,6 +18,28 @@ import {
   TEST_USER,
   type FetchStub,
 } from "@/test/utils";
+import { OwnWriteProvider } from "@/lib/own-write";
+import type { ReactElement } from "react";
+import type { QueryClient } from "@tanstack/react-query";
+import type { AuthUser } from "@workspace/api-client-react";
+
+/**
+ * The report page's own-write broadcast, around the components under test.
+ *
+ * LOCAL to this file, and deliberately NOT added to `renderSignedIn` in
+ * `@/test/utils`. `useCommitOwnWrite` throws without a provider precisely so
+ * that a tree which forgot one fails loudly; putting the provider in the shared
+ * render helper would make every component test pass without it and turn that
+ * throw into decoration. `own-write.test.tsx` keeps the positive control that
+ * the throw still fires.
+ */
+const renderInPage = (
+  ui: ReactElement,
+  queryClient?: QueryClient,
+  user?: AuthUser,
+) =>
+  renderSignedIn(<OwnWriteProvider>{ui}</OwnWriteProvider>, queryClient, user);
+
 import { draftKey } from "@/lib/draft-stash";
 
 // The draft stash is sessionStorage, keyed by report id and section, and it is
@@ -94,7 +116,7 @@ const arrange = (
 
 const openForm = async () => {
   const user = userEvent.setup();
-  renderSignedIn(<AddFindingSection report={report} />);
+  renderInPage(<AddFindingSection report={report} />);
   await user.click(screen.getByRole("button", { name: /add finding/i }));
   return user;
 };
@@ -142,7 +164,7 @@ const describedMessage = (control: HTMLElement): HTMLElement => {
 describe("AddFindingSection", () => {
   it("starts collapsed, so it does not push the findings off a phone screen", () => {
     arrange();
-    renderSignedIn(<AddFindingSection report={report} />);
+    renderInPage(<AddFindingSection report={report} />);
     expect(
       screen.getByRole("button", { name: /add finding/i }),
     ).toBeInTheDocument();
@@ -267,7 +289,7 @@ describe("AddFindingSection", () => {
     it("keeps the photo through the refresh, and the retry saves it", async () => {
       const fetchStub = conflictThenAccept();
       const user = userEvent.setup();
-      renderSignedIn(<LiveAdd />);
+      renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       const file = photoFile("east-stair.jpg", "image/jpeg", 4096);
@@ -330,7 +352,7 @@ describe("AddFindingSection", () => {
         return creates === 0 ? jsonResponse(report) : pendingForever();
       });
       const user = userEvent.setup();
-      renderSignedIn(<LiveAdd />);
+      renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -404,7 +426,7 @@ describe("AddFindingSection", () => {
           : jsonResponse({ ...report, revision: 8 });
       });
       const user = userEvent.setup();
-      renderSignedIn(<LiveAdd />);
+      renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -469,7 +491,7 @@ describe("AddFindingSection", () => {
           : jsonResponse({ ...report, revision: 8 });
       });
       const user = userEvent.setup();
-      renderSignedIn(<LiveAdd />);
+      renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -515,7 +537,7 @@ describe("AddFindingSection", () => {
           : errorResponse(500, "upstream");
       });
       const user = userEvent.setup();
-      renderSignedIn(<LiveAdd />);
+      renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -568,7 +590,7 @@ describe("AddFindingSection", () => {
         return creates > 0 && gets > 1 ? held : jsonResponse(report);
       });
       const user = userEvent.setup();
-      renderSignedIn(<LiveAdd />);
+      renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -623,7 +645,7 @@ describe("AddFindingSection", () => {
           : errorResponse(500, "upstream");
       });
       const user = userEvent.setup();
-      renderSignedIn(<LiveAdd />);
+      renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -678,7 +700,7 @@ describe("AddFindingSection", () => {
       });
 
       const user = userEvent.setup();
-      const { queryClient } = renderSignedIn(<LiveAdd />);
+      const { queryClient } = renderInPage(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -1080,7 +1102,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
     };
     arrange();
     const user = userEvent.setup();
-    renderSignedIn(
+    renderInPage(
       <FindingEditor
         report={{ ...report, findings: [manual] }}
         finding={manual}
@@ -1119,7 +1141,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
     };
     arrange();
     const user = userEvent.setup();
-    renderSignedIn(
+    renderInPage(
       <FindingEditor
         report={{ ...report, findings: [fromVideo] }}
         finding={fromVideo}
@@ -1822,7 +1844,7 @@ describe("AddFindingSection, a save that simply failed", () => {
       JSON.stringify({ title: "Half typed", location: "", description: "" }),
     );
 
-    renderSignedIn(<AddFindingSection report={report} />);
+    renderInPage(<AddFindingSection report={report} />);
 
     expect(
       await screen.findByRole("button", {
@@ -1836,7 +1858,7 @@ describe("AddFindingSection, a save that simply failed", () => {
 
   it("names the button plainly when nothing is waiting", async () => {
     stubFetch(() => jsonResponse(report));
-    renderSignedIn(<AddFindingSection report={report} />);
+    renderInPage(<AddFindingSection report={report} />);
 
     expect(
       await screen.findByRole("button", { name: "Add finding" }),
