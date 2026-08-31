@@ -342,8 +342,16 @@ describe("this file still describes the route", () => {
     // in a thirty minute backoff is told to try again in a minute.
     [
       "the backoff discriminator",
-      "make_interval(secs => ${SYNC_LEASE_SECONDS})",
+      // The RUNNING lease, not the constant. Reading the constant is correct
+      // only while nothing configures a lease; raise the configured one and
+      // every live lease reads as a backoff, so the refusal that protects an
+      // in-flight upload stops firing.
+      "make_interval(secs => ${activeDropboxLeaseSeconds()})",
     ],
+    // The give-up check that makes both waits skippable. Without it a report
+    // the sweeper has abandoned is refused with a promise of a retry that will
+    // never happen, and re-filing is the intervention that revives it.
+    ["the give-up check", "sync.undeliverable"],
   ])("still ships %s", (_label, fragment) => {
     expect(route).toContain(fragment);
   });

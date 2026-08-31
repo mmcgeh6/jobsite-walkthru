@@ -14,6 +14,7 @@ import {
   reportJobsTable,
   reportDropboxSyncsTable,
   reportAbandonedDeliveriesTable,
+  MAX_PERMANENT_SYNC_FAILURES,
 } from "@workspace/db";
 import {
   eq,
@@ -62,7 +63,7 @@ import {
   isDropboxDeliveryRunning,
   activeDropboxFolderLink,
   DropboxSyncError,
-  SYNC_LEASE_SECONDS,
+  activeDropboxLeaseSeconds,
 } from "../lib/dropbox-sync-runner";
 import { folderLinkResolver } from "../lib/dropbox-folder-link";
 import {
@@ -1447,7 +1448,22 @@ router.patch(
               // database wrote, and routing it through this process's clock
               // puts skew between two machines into a decision about whether an
               // upload is running.
-              backingOff: sql<boolean>`coalesce(${reportDropboxSyncsTable.retryAfter}, '-infinity'::timestamp) > ${DB_NOW_NAIVE} + make_interval(secs => ${SYNC_LEASE_SECONDS})`,
+              backingOff: sql<boolean>`coalesce(${reportDropboxSyncsTable.retryAfter}, '-infinity'::timestamp) > ${DB_NOW_NAIVE} + make_interval(secs => ${activeDropboxLeaseSeconds()})`,
+              // GIVEN UP ON, which makes both waits above meaningless.
+              //
+              // At the cap, `recordPermanentFailure` writes the counter AND a
+              // twenty five minute `retry_after` in one statement, while
+              // `sweeperMayServe` excludes the row for good on the counter
+              // alone. So for those twenty five minutes `backingOff` is true
+              // about a report that has stopped delivering permanently, and
+              // refusing the move would tell a PM to wait for something that
+              // is never going to happen.
+              //
+              // Worse than a wrong sentence: the delete below zeroes that
+              // counter, which is to say re-filing is precisely the
+              // intervention that revives an abandoned report. Refusing it
+              // here would be the product blocking its own recovery.
+              undeliverable: sql<boolean>`coalesce(${reportDropboxSyncsTable.permanentFailures}, 0) >= ${MAX_PERMANENT_SYNC_FAILURES}`,
             })
             .from(reportDropboxSyncsTable)
             .where(eq(reportDropboxSyncsTable.reportId, reportId))
@@ -1473,11 +1489,15 @@ router.patch(
             // stronger statement of the two: a row more than a whole lease out
             // is provably not a live lease, so answering "a delivery is working
             // on this" would be false. Both are 409 and neither writes.
-            if (sync.backingOff) {
-              throw new MoveRefusal("delivery_backing_off");
-            }
-            if (sync.leaseHeld) {
-              throw new MoveRefusal("delivery_in_progress");
+            // BOTH WAITS ARE SKIPPED for a report the sweeper has given up on.
+            // Neither sentence is true of it, and the move is what revives it.
+            if (!sync.undeliverable) {
+              if (sync.backingOff) {
+                throw new MoveRefusal("delivery_backing_off");
+              }
+              if (sync.leaseHeld) {
+                throw new MoveRefusal("delivery_in_progress");
+              }
             }
 
             // THE COPY LEFT BEHIND, recorded before the row that names it goes.
@@ -1600,7 +1620,12 @@ router.patch(
 
           return {
             previousProjectId: before.projectId,
-            abandonedDropboxPath: sync?.dropboxPath ?? null,
+            // CONDITIONAL ON `synced_at`, matching the insert above rather
+            // than merely resembling it. `dropbox_path` is frozen when the
+            // path is COMPUTED, so a report whose upload never landed carries
+            // one and no file. Naming it here made the operation's only
+            // forensic record assert exactly what the insert refuses to.
+            abandonedDropboxPath: sync?.syncedAt ? sync.dropboxPath : null,
           };
         })
         .catch((err: unknown) => {

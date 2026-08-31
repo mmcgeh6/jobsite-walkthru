@@ -2055,8 +2055,15 @@ async function syncOne(
       // THE BYTES ARE IN A FOLDER THIS REPORT HAS LEFT.
       //
       // The only way to get here is the sync row disappearing between `claim`
-      // and now, and exactly one thing deletes it: the re-filing route, which
-      // does so when the report moves to another jobsite. `claim` fences a
+      // and now, and TWO things delete it. The re-filing route does, when the
+      // report moves to another jobsite. So does deleting the report, through
+      // the schema's cascade, and that one is worth naming separately: the
+      // report is gone by the time this runs, so the foreign key refuses the
+      // record below and the catch around it is what keeps the path in the
+      // log. An earlier version of this comment said "exactly one thing",
+      // which made the second case read as impossible rather than as handled.
+      //
+      // `claim` fences a
       // stale candidate against the report's CURRENT project, but that fence is
       // taken at claim time; the work after it is not bounded by the lease,
       // because only the upload leg carries a deadline and the render ahead of
@@ -2813,6 +2820,34 @@ export function isDropboxDeliveryRunning(): boolean {
  * Taken from the running poller rather than re-read from the environment,
  * because a second read is a second source that can disagree with the first.
  */
+/**
+ * The LONGEST lease any running sweeper takes, for readers that have to tell a
+ * live lease from a backoff on the one column that carries both.
+ *
+ * The re-filing route asks that question. It used to answer it with the
+ * `SYNC_LEASE_SECONDS` constant, which is right only while nothing configures
+ * a lease: raise the configured one and every live lease starts reading as a
+ * backoff, so a report mid-upload is refused with the wrong sentence and, worse,
+ * the refusal that exists to protect the upload stops firing.
+ *
+ * The LONGEST, not the shortest, and the asymmetry matters the same way
+ * `activeDropboxSyncEpoch`'s does. Over-reporting the lease classifies a
+ * borderline backoff as a live lease, which costs a PM one wrong sentence.
+ * Under-reporting it classifies a live lease as a backoff, which lets a move
+ * proceed while an upload is in flight to the destination it froze.
+ *
+ * Falls back to the constant when nothing is running, which is what a
+ * deployment with delivery switched off looks like.
+ */
+export function activeDropboxLeaseSeconds(): number {
+  let longest = SYNC_LEASE_SECONDS;
+  for (const config of activeConfigs.values()) {
+    const lease = config.leaseSeconds ?? SYNC_LEASE_SECONDS;
+    if (lease > longest) longest = lease;
+  }
+  return longest;
+}
+
 export function activeDropboxSyncEpoch(): Date | null {
   // The EARLIEST cutoff among running sweepers, which is the widest scope any
   // of them will actually sweep. With one poller, which is the supported and

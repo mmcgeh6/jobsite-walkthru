@@ -119,11 +119,10 @@ const UNKNOWN_REFUSAL =
  * so the operation is available for every report and the confirm step carries
  * what it costs.
  *
- * `delivered` and `state` are still read, but only to describe what happens
- * NEXT, never to switch the control off. The distinction matters because the
- * neighbouring controls branch on a shared unsettled predicate that answers a
- * different question: a report delivered and then edited is `pending` WITH
- * `synced_at` set.
+ * `state` is still read, but only to describe what happens NEXT, never to
+ * switch the control off. `synced_at` is not read at all any more, and that is
+ * the whole change: a report delivered and then edited is `pending` WITH
+ * `synced_at` set, and it is offered the move like every other report.
  */
 export function MoveReportSection({ report }: { report: Report }) {
   const [open, setOpen] = useState(false);
@@ -221,7 +220,6 @@ export function MoveReportSection({ report }: { report: Report }) {
     wasConfirming.current = confirming;
   }, [confirming, isPending]);
 
-  const delivered = report.dropbox_sync?.synced_at ?? null;
   const state = report.dropbox_sync?.state ?? null;
 
   // NO LONGER GATED ON DELIVERY. A report Dropbox already holds can be re-filed

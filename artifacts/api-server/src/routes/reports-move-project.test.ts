@@ -352,15 +352,29 @@ function queueMove(
      * case that distinguishes them: a live lease is held AND not backing off.
      */
     backingOff?: boolean;
+    /**
+     * Whether the sweeper has given up on this report. Also the database's
+     * answer, and independent of the two above: at the cap a row carries a
+     * live-looking `retry_after` AND a counter that excludes it for ever.
+     */
+    undeliverable?: boolean;
     dropboxPath: string | null;
   } | null,
 ) {
-  const row = sync ? { ...sync, backingOff: sync.backingOff ?? false } : null;
+  const row = sync
+    ? {
+        ...sync,
+        backingOff: sync.backingOff ?? false,
+        undeliverable: sync.undeliverable ?? false,
+      }
+    : null;
   // An abandoned copy is recorded only when Dropbox actually HAS one, which is
   // `synced_at` and not `dropbox_path`: the path is frozen when it is computed,
   // so a report whose upload never landed carries a path and no file.
   const recordsAbandoned = Boolean(row && row.syncedAt && row.dropboxPath);
-  const refused = Boolean(row && (row.backingOff || row.leaseHeld));
+  const refused = Boolean(
+    row && !row.undeliverable && (row.backingOff || row.leaseHeld),
+  );
   queryResults = [
     [{ projectId: 4 }], // the report, locked
     [{ id: 9 }], // the destination jobsite, locked
@@ -482,9 +496,9 @@ describe("PATCH /reports/:reportId/project", () => {
     ).toBe(false);
   });
 
-  it("logs the abandoned Dropbox path, which the delete just orphaned", async () => {
+  it("logs the abandoned Dropbox path when a file was really left behind", async () => {
     queueMove({
-      syncedAt: null,
+      syncedAt: new Date("2026-02-02T00:00:00Z"),
       leaseHeld: false,
       dropboxPath: "perrys-4/perrys-report-5.pdf",
     });
@@ -499,6 +513,32 @@ describe("PATCH /reports/:reportId/project", () => {
       newProjectId: 9,
       abandonedDropboxPath: "perrys-4/perrys-report-5.pdf",
     });
+  });
+
+  it("logs a NULL path when the frozen destination never received a file", async () => {
+    // The inverse, and it is a correction rather than an addition. This used to
+    // log the path whenever one was frozen, on no condition at all, while the
+    // insert eight lines above it deliberately requires `synced_at`. So the
+    // one forensic record of the operation asserted exactly what the table
+    // refuses to: that a file sits at a path nothing ever uploaded to.
+    //
+    // `dropbox_path` is written when the path is COMPUTED, before the folder
+    // exists, so this state is the ordinary one for any report the sweeper has
+    // looked at and not yet delivered.
+    queueMove({
+      syncedAt: null,
+      leaseHeld: false,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+    });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    const line = logged.find((l) => "abandonedDropboxPath" in l);
+    // The KEY is still present, so the line's shape does not change with the
+    // case; only its value does.
+    expect(line).toBeDefined();
+    expect(line).toMatchObject({ abandonedDropboxPath: null });
   });
 
   it("moves a report Dropbox already has, and records the copy left behind", async () => {
@@ -804,6 +844,35 @@ describe("PATCH /reports/:reportId/project", () => {
     expect(
       builderCalls.some((c) => c.includes("tx:delete:report_dropbox_syncs")),
     ).toBe(false);
+  });
+
+  it("moves a report the sweeper has GIVEN UP on, rather than naming a wait", async () => {
+    // At the permanent-failure cap the row carries a twenty five minute
+    // `retry_after` AND a counter that excludes it from every future tick. So
+    // the wait looks live and is not: nothing will pick this report up again.
+    //
+    // Refusing here would be worse than a wrong sentence. Deleting the row
+    // zeroes the give-up counter, so re-filing IS the recovery, and the refusal
+    // would be the product blocking its own way out.
+    queueMove({
+      syncedAt: new Date("2026-02-02T00:00:00Z"),
+      leaseHeld: true,
+      backingOff: true,
+      undeliverable: true,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+    });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(200);
+    // And it still records what it stranded. A report that was delivered once
+    // and then failed repeatedly has a real file in the old folder.
+    expect(
+      builderCalls.some((c) =>
+        c.includes("tx:insert:report_abandoned_deliveries"),
+      ),
+    ).toBe(true);
   });
 
   it("names the BACKOFF rather than promising a minute, when the wait is not a lease", async () => {
