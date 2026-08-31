@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { reportPass, startWalkthroughPurge } from "./walkthrough-purge-boot";
+import {
+  announceState,
+  reportPass,
+  startWalkthroughPurge,
+} from "./walkthrough-purge-boot";
 import { PURGE_INTERVAL_MS, type PurgeResult } from "./walkthrough-purge";
 
 function result(over: Partial<PurgeResult> = {}): PurgeResult {
@@ -258,5 +262,111 @@ describe("reportPass", () => {
     expect(said).toContain("Dropbox refused");
     expect(said).toContain("by hand");
     expect(said).not.toContain("removed archived walkthroughs past");
+  });
+});
+
+/**
+ * THE BOOT LINE, added after reading a real production boot log.
+ *
+ * Every sibling announced itself there and this one printed nothing, so an
+ * operator could not tell whether retention had started, was disarmed, or had
+ * thrown. All three states are asserted, and each asserts what the OTHER two
+ * would have said is absent, because a single line that always fires would
+ * satisfy any one of them alone.
+ */
+describe("announcing what retention will do", () => {
+  const configured = { videoFolder: "/Site Visit Videos", hasPurger: true };
+
+  it("says it is off when nothing is configured", () => {
+    const log = spyLog();
+    announceState(log, { videoFolder: null, hasPurger: false }, {});
+    expect(messages(log.info).join(" ")).toContain("retention is off");
+    // INFO, not WARN: unconfigured is the shipped default, not a fault.
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  // A destination with no registered client is a half-configured deployment,
+  // and the pass would return an idle result. It must not read as running.
+  it("says it is off when the client was never registered", () => {
+    const log = spyLog();
+    announceState(
+      log,
+      { videoFolder: "/Site Visit Videos", hasPurger: false },
+      {},
+    );
+    expect(messages(log.info).join(" ")).toContain("retention is off");
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("says it is rehearsing when configured but disarmed", () => {
+    const log = spyLog();
+    announceState(log, configured, { WALKTHROUGH_RETENTION_DAYS: "90" });
+    const said = messages(log.warn).join(" ");
+    expect(said).toContain("REHEARSING");
+    expect(said).toContain("WALKTHROUGH_PURGE_DELETE=true");
+    // It must not claim anything will be removed.
+    expect(said).not.toContain("ARMED");
+    expect(log.warn.mock.calls[0]![0]).toMatchObject({
+      videoFolder: "/Site Visit Videos",
+      retentionDays: 90,
+    });
+  });
+
+  /**
+   * WARN rather than INFO for both configured states, matching the delivery
+   * sweeper and the archiver, so the line survives a production log level.
+   * "Will anything be removed from the client's Dropbox, and from where" is
+   * what somebody reads first when a file goes missing.
+   */
+  it("says it is armed, and names the folder and the retention", () => {
+    const log = spyLog();
+    announceState(log, configured, {
+      WALKTHROUGH_PURGE_DELETE: "true",
+      WALKTHROUGH_RETENTION_DAYS: "365",
+    });
+    const said = messages(log.warn).join(" ");
+    expect(said).toContain("ARMED");
+    expect(said).toContain("REMOVED from the client's Dropbox");
+    expect(said).not.toContain("REHEARSING");
+    expect(log.warn.mock.calls[0]![0]).toMatchObject({
+      videoFolder: "/Site Visit Videos",
+      retentionDays: 365,
+    });
+  });
+
+  // The three states are exclusive: exactly one line, every time.
+  it.each([
+    ["unconfigured", { videoFolder: null, hasPurger: false }, {}],
+    ["rehearsing", configured, {}],
+    ["armed", configured, { WALKTHROUGH_PURGE_DELETE: "true" }],
+  ])("prints exactly one line when %s", (_why, state, env) => {
+    const log = spyLog();
+    announceState(log, state, env);
+    const total =
+      log.info.mock.calls.length +
+      log.warn.mock.calls.length +
+      log.error.mock.calls.length;
+    expect(total).toBe(1);
+  });
+
+  it("fires at boot, before any pass runs", () => {
+    const order: string[] = [];
+    const log = {
+      info: () => order.push("announced"),
+      warn: () => order.push("announced"),
+      error: () => {},
+    } as unknown as ReturnType<typeof spyLog>;
+    startWalkthroughPurge({
+      run: async () => {
+        order.push("ran");
+        return result();
+      },
+      setIntervalFn: fakeTimer().setIntervalFn,
+      log,
+      env: {},
+      readState: () => ({ videoFolder: null, hasPurger: false }),
+    });
+    expect(order).toEqual(["announced", "ran"]);
   });
 });
