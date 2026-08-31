@@ -1023,14 +1023,25 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // against that contract being broken by a later edit, and it deliberately
     // does not change the unlink that follows.
     //
-    // ON `job.reportId` BEING NULL: a run that recorded `succeeded` has a
-    // report by construction, because `writeTerminalState` only promotes a row
-    // that already carries one. The guard is here anyway because the type says
-    // it can be null and a reader should not have to reconstruct that argument.
-    if (job.reportId !== null && isWalkthroughArchiveRunning()) {
+    // THE REPORT ID COMES FROM THE OUTCOME, NEVER FROM `job.reportId`, and a
+    // test caught this being the other way round. `job` is the row as it was
+    // CLAIMED; the pipeline stamps `report_id` on the database row inside its
+    // own transaction and never writes it back to this object, so
+    // `job.reportId` is null here for every ordinary success. Reading it would
+    // have made the archive dead code that shipped green.
+    //
+    // The one success this misses is the promotion: a run that committed its
+    // report and then threw asks for `failed` and is recorded `succeeded` by
+    // the guard in `writeTerminalState`, which returns the state without the
+    // id. That walkthrough is not archived. It is left rather than chased
+    // because widening the terminal write's return value to carry an id would
+    // reshape the state machine ninety tests are pinned to, for a run that has
+    // already thrown once.
+    const archivableReportId = "reportId" in outcome ? outcome.reportId : null;
+    if (archivableReportId !== null && isWalkthroughArchiveRunning()) {
       await archiveWalkthrough({
         jobId: job.id,
-        reportId: job.reportId,
+        reportId: archivableReportId,
         videoPath: job.videoPath,
         originalFilename: job.originalFilename,
       }).catch((err: unknown) => {

@@ -188,6 +188,31 @@ const enforceFailedVideoRetention = vi.hoisted(() =>
 );
 vi.mock("./failed-video-retention", () => ({ enforceFailedVideoRetention }));
 
+/**
+ * The archive step, stubbed so its ORDER against the unlink can be pinned here.
+ *
+ * `isWalkthroughArchiveRunning` is deliberately the REAL one, imported through
+ * `importActual`. If it were stubbed too, the runner's branch would be driven
+ * entirely by this file and nothing would prove the runner consults the signal
+ * the boot maintains: a mutation replacing that call with a bare `true` would
+ * archive on every deploy where the feature is off, and no assertion anywhere
+ * would go red.
+ *
+ * What the stub records is whether the walkthrough was STILL ON DISK when it
+ * ran. That is the ordering assertion in its honest form: "was called" is true
+ * for an archive that runs after the unlink, which is the arrangement that
+ * uploads nothing and reports success.
+ */
+const archiveWalkthrough = vi.hoisted(() =>
+  vi.fn(async (_subject: { videoPath: string }) => "archived" as const),
+);
+vi.mock("./walkthrough-archive", async () => ({
+  ...(await vi.importActual<typeof import("./walkthrough-archive")>(
+    "./walkthrough-archive",
+  )),
+  archiveWalkthrough,
+}));
+
 let tempDir: string;
 const priorDataDir = process.env.DATA_DIR;
 tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "job-runner-test-"));
@@ -215,6 +240,8 @@ const {
 } = await import("@workspace/db");
 // The REAL class, not a stand-in. See the note in the deadline block below.
 const { GeminiDeadlineError } = await import("./gemini");
+const { setWalkthroughArchiveDestination } =
+  await import("./walkthrough-archive");
 
 afterAll(() => {
   fs.rmSync(tempDir, { recursive: true, force: true });
@@ -3174,5 +3201,157 @@ describe("a reclaim pass that hits trouble on one row", () => {
 
     expect(result.requeued).toBe(1);
     expect(logger.error).toHaveBeenCalled();
+  });
+});
+
+/**
+ * THE ARCHIVE, AND THE UNLINK THAT HAS ALWAYS FOLLOWED IT.
+ *
+ * The walkthrough is deleted the moment a job records `succeeded`, and that is
+ * the last moment the footage exists. Filing it in the client's Dropbox is
+ * therefore not an addition to the success path so much as a statement wedged
+ * into the only gap where the file is both finished and still present, and the
+ * whole feature is that one ordering.
+ *
+ * Every test here drives the REAL running signal through
+ * `setWalkthroughArchiveDestination`, so the branch is exercised the way the
+ * boot arms it rather than through a stub of the predicate itself.
+ */
+describe("filing a finished walkthrough before the video is discarded", () => {
+  const destination = {
+    videoFolder: "/Site Visit Videos",
+    upload: {
+      ensureFolder: async () => {},
+      uploadLargeFile: async () => 1,
+    },
+  };
+
+  beforeEach(() => {
+    // The harness resets its mocks by name rather than globally, so this spy
+    // keeps its call history across tests unless it is cleared here. Without
+    // it the "nothing is configured" control below reads calls made by the
+    // tests above it and passes for the wrong reason.
+    archiveWalkthrough.mockReset();
+    archiveWalkthrough.mockResolvedValue("archived" as const);
+  });
+
+  afterEach(() => setWalkthroughArchiveDestination(null));
+
+  /** Drive one job all the way to a recorded `succeeded`. */
+  async function runOneToSuccess(id: number) {
+    const queued = job({ id });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockResolvedValue({ reportId: 7, projectName: "P" });
+    kickJobRunner();
+    await settleRetries();
+    return claimed;
+  }
+
+  it("archives the walkthrough while it is still on disk, then discards it", async () => {
+    setWalkthroughArchiveDestination(destination);
+    // THE FILE'S EXISTENCE AT CALL TIME, not the fact of the call. A "was
+    // called" assertion is satisfied by an archive that runs after the unlink,
+    // which uploads nothing and records success anyway.
+    let presentWhenArchived: boolean | null = null;
+    archiveWalkthrough.mockImplementation(async (subject) => {
+      presentWhenArchived = fs.existsSync(subject.videoPath);
+      return "archived" as const;
+    });
+
+    const claimed = await runOneToSuccess(60);
+
+    expect(updates.some((u) => u.values.status === "succeeded")).toBe(true);
+    expect(presentWhenArchived).toBe(true);
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+
+  it("passes the job's own report and file, not a guess at them", async () => {
+    setWalkthroughArchiveDestination(destination);
+    const claimed = await runOneToSuccess(61);
+
+    expect(archiveWalkthrough).toHaveBeenCalledWith(
+      expect.objectContaining({
+        jobId: 61,
+        reportId: 7,
+        videoPath: claimed.videoPath,
+        originalFilename: claimed.originalFilename,
+      }),
+    );
+  });
+
+  /**
+   * THE POSITIVE CONTROL, and the one this block would be worthless without.
+   *
+   * Every assertion above passes for a runner that archives unconditionally.
+   * That mutation is invisible in every other way: with no destination
+   * configured the upload would fail, be swallowed, and the video would be
+   * discarded exactly as expected, so the only symptom in production is a
+   * failed Dropbox call per report that nobody is looking for.
+   */
+  it("does not reach the archiver at all when nothing is configured", async () => {
+    setWalkthroughArchiveDestination(null);
+    const claimed = await runOneToSuccess(62);
+
+    expect(archiveWalkthrough).not.toHaveBeenCalled();
+    // AND the video is still discarded. A change that kept files whenever
+    // archiving was off would show up only as a full disk a fortnight later.
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+
+  it("discards the video even when the archive failed", async () => {
+    setWalkthroughArchiveDestination(destination);
+    archiveWalkthrough.mockResolvedValue("failed" as const);
+    const claimed = await runOneToSuccess(63);
+
+    expect(archiveWalkthrough).toHaveBeenCalled();
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+
+  /**
+   * The archiver is contracted not to throw, because a rejection from here
+   * reaches `drain`'s catch and stops the queue for `DRAIN_RETRY_MS`, which
+   * costs every other project manager their report. This proves the runner
+   * survives that contract being broken by a later edit rather than trusting it.
+   */
+  it("survives an archiver that breaks its contract and throws", async () => {
+    setWalkthroughArchiveDestination(destination);
+    archiveWalkthrough.mockRejectedValue(new Error("contract broken"));
+    const claimed = await runOneToSuccess(64);
+
+    expect(updates.some((u) => u.values.status === "succeeded")).toBe(true);
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+
+  /**
+   * A FAILED run is not archived, and this is the assertion that keeps the
+   * retention module's population intact: a failed walkthrough is a project
+   * manager's Retry button, it is kept on disk under the byte budget, and
+   * uploading it would file half-finished footage in the client's account.
+   */
+  it("does not archive a job that did not succeed", async () => {
+    setWalkthroughArchiveDestination(destination);
+    const queued = job({ id: 65, attempts: MAX_REPORT_JOB_ATTEMPTS });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    const driver = new Error("violates foreign key") as Error & {
+      code: string;
+    };
+    driver.code = "23503";
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(
+      new Error("Failed query: insert into findings", { cause: driver }),
+    );
+
+    kickJobRunner();
+    await settleRetries();
+
+    expect(updates.some((u) => u.values.status === "failed")).toBe(true);
+    expect(archiveWalkthrough).not.toHaveBeenCalled();
   });
 });

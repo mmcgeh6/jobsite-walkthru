@@ -126,7 +126,10 @@ export function describeFolderCollision(
   videoFolder: string,
 ): string | null {
   const normalise = (value: string): string =>
-    value.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+    value
+      .trim()
+      .replace(/^\/+|\/+$/g, "")
+      .toLowerCase();
   const reports = normalise(reportFolder);
   const videos = normalise(videoFolder);
 
@@ -259,7 +262,8 @@ export async function archiveWalkthrough(
   subject: ArchiveSubject,
   deps: WalkthroughArchiveDeps = {},
 ): Promise<"archived" | "skipped" | "failed"> {
-  const target = deps.destination !== undefined ? deps.destination : destination;
+  const target =
+    deps.destination !== undefined ? deps.destination : destination;
   const log = deps.log ?? logger;
   if (target === null) return "skipped";
 
