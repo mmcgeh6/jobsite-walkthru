@@ -10,7 +10,34 @@ import {
   errorResponse,
   pendingForever,
 } from "@/test/utils";
+import { OwnWriteProvider } from "@/lib/own-write";
+import type { ReactElement } from "react";
+import type { QueryClient } from "@tanstack/react-query";
+import type { AuthUser } from "@workspace/api-client-react";
+
+/**
+ * The report page's own-write broadcast, around the components under test.
+ *
+ * LOCAL to this file, and deliberately NOT added to `renderSignedIn` in
+ * `@/test/utils`. `useCommitOwnWrite` throws without a provider precisely so
+ * that a tree which forgot one fails loudly; putting the provider in the shared
+ * render helper would make every component test pass without it and turn that
+ * throw into decoration. `own-write.test.tsx` keeps the positive control that
+ * the throw still fires.
+ */
+const renderInPage = (
+  ui: ReactElement,
+  queryClient?: QueryClient,
+  user?: AuthUser,
+) =>
+  renderSignedIn(<OwnWriteProvider>{ui}</OwnWriteProvider>, queryClient, user);
+
 import { FramePicker, RestoreOriginalFrame } from "./frame-picker";
+import { SummaryEditor } from "./report-editors";
+import {
+  useGetReport,
+  getGetReportQueryKey,
+} from "@workspace/api-client-react";
 import type { Finding, Report } from "@workspace/api-client-react";
 
 /**
@@ -115,7 +142,7 @@ describe("the control on a finding with nothing to offer", () => {
     ["chosen", /this picture was already replaced/i],
   ])("renders %s as visible, reachable text", async (reason, copy) => {
     stubFetch(() => jsonResponse({}));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({
@@ -133,7 +160,7 @@ describe("the control on a finding with nothing to offer", () => {
 
   it("asks the server for nothing", async () => {
     const fetchStub = stubFetch(() => jsonResponse({}));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({
@@ -148,7 +175,7 @@ describe("the control on a finding with nothing to offer", () => {
 describe("opening the strip", () => {
   it("does not fetch until it is opened", async () => {
     const fetchStub = stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+    renderInPage(<FramePicker report={REPORT} finding={finding()} />);
 
     expect(fetchStub.callsTo(FRAMES_URL)).toHaveLength(0);
 
@@ -162,7 +189,7 @@ describe("opening the strip", () => {
 
   it("draws a loading state while the strip is in flight", async () => {
     stubFetch(() => pendingForever());
-    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+    renderInPage(<FramePicker report={REPORT} finding={finding()} />);
 
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
     expect(await screen.findByText(/loading frames/i)).toBeInTheDocument();
@@ -174,7 +201,7 @@ describe("opening the strip", () => {
       attempts += 1;
       return errorResponse(500);
     });
-    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+    renderInPage(<FramePicker report={REPORT} finding={finding()} />);
 
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
     const retry = await screen.findByRole("button", { name: /try again/i });
@@ -194,7 +221,7 @@ describe("opening the strip", () => {
   it("says it is offline rather than spinning for ever", async () => {
     stubFetch(() => pendingForever());
     onlineManager.setOnline(false);
-    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+    renderInPage(<FramePicker report={REPORT} finding={finding()} />);
 
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
 
@@ -208,7 +235,7 @@ describe("the strip itself", () => {
     const fetchStub = stubFetch((url) =>
       url === FRAMES_URL ? jsonResponse(STRIP) : jsonResponse({}),
     );
-    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+    renderInPage(<FramePicker report={REPORT} finding={finding()} />);
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
     await screen.findByRole("radiogroup");
     return fetchStub;
@@ -341,7 +368,7 @@ describe("committing a choice", () => {
         ((url) =>
           url === FRAMES_URL ? jsonResponse(STRIP) : jsonResponse(REPORT)),
     );
-    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+    renderInPage(<FramePicker report={REPORT} finding={finding()} />);
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
     await screen.findByRole("radiogroup");
     await userEvent.click(screen.getAllByRole("radio")[2]);
@@ -511,7 +538,7 @@ describe("after the choice lands", () => {
         </>
       );
     }
-    renderSignedIn(<Harness />);
+    renderInPage(<Harness />);
 
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
     await screen.findByRole("radiogroup");
@@ -551,7 +578,7 @@ describe("putting the original back", () => {
     "renders nothing for %s, which has nothing to put back",
     (reason) => {
       stubFetch(() => jsonResponse({}));
-      const { container } = renderSignedIn(
+      const { container } = renderInPage(
         <RestoreOriginalFrame
           report={REPORT}
           finding={finding({
@@ -567,7 +594,7 @@ describe("putting the original back", () => {
   // because the finding never had a screenshot to begin with.
   it("renders nothing on a chosen finding with no original recorded", () => {
     stubFetch(() => jsonResponse({}));
-    const { container } = renderSignedIn(
+    const { container } = renderInPage(
       <RestoreOriginalFrame
         report={REPORT}
         finding={finding({
@@ -591,7 +618,7 @@ describe("putting the original back", () => {
   it("does not send while offline, and says why", async () => {
     const fetchStub = stubFetch(() => jsonResponse(REPORT));
     onlineManager.setOnline(false);
-    renderSignedIn(
+    renderInPage(
       <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
     );
 
@@ -610,7 +637,7 @@ describe("putting the original back", () => {
 
   it("explains a conflict rather than telling the PM to try again", async () => {
     stubFetch(() => errorResponse(409));
-    renderSignedIn(
+    renderInPage(
       <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
     );
 
@@ -635,7 +662,7 @@ describe("putting the original back", () => {
 
   it("switches the control off while the write is in flight", async () => {
     stubFetch(() => pendingForever());
-    renderSignedIn(
+    renderInPage(
       <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
     );
 
@@ -687,7 +714,7 @@ describe("putting the original back", () => {
         </>
       );
     }
-    renderSignedIn(<Harness />);
+    renderInPage(<Harness />);
 
     await userEvent.click(
       screen.getByRole("button", { name: /put the original picture back/i }),
@@ -721,7 +748,7 @@ describe("putting the original back", () => {
   // restore done and nothing said.
   it("announces before the report has refetched", async () => {
     const fetchStub = stubFetch(() => jsonResponse(REPORT));
-    renderSignedIn(
+    renderInPage(
       <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
     );
 
@@ -762,7 +789,7 @@ describe("putting the original back", () => {
         </>
       );
     }
-    renderSignedIn(<Harness />);
+    renderInPage(<Harness />);
 
     await userEvent.click(
       screen.getByRole("button", { name: /put the original picture back/i }),
@@ -789,7 +816,7 @@ describe("putting the original back", () => {
 
   it("renders nothing on a finding that was never changed", () => {
     stubFetch(() => jsonResponse({}));
-    const { container } = renderSignedIn(
+    const { container } = renderInPage(
       <RestoreOriginalFrame report={REPORT} finding={finding()} />,
     );
     expect(container).toBeEmptyDOMElement();
@@ -797,7 +824,7 @@ describe("putting the original back", () => {
 
   it("offers a two-step restore on a chosen finding", async () => {
     const fetchStub = stubFetch(() => jsonResponse(REPORT));
-    renderSignedIn(
+    renderInPage(
       <RestoreOriginalFrame
         report={REPORT}
         finding={finding({
@@ -835,7 +862,7 @@ describe("showing alternates at the angle the PM already chose", () => {
   // to an upright current picture, and picking one used to undo the turn.
   it("turns a rail thumbnail to the finding's angle", async () => {
     stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
@@ -859,7 +886,7 @@ describe("showing alternates at the angle the PM already chose", () => {
   // written; this is what keeps it found.
   it("never turns the picture the finding already shows", async () => {
     stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
@@ -881,7 +908,7 @@ describe("showing alternates at the angle the PM already chose", () => {
   // that double-turns the PM's own picture if it is dropped.
   it("still never turns it after a frame is picked and Compare is pressed", async () => {
     stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
@@ -929,7 +956,7 @@ describe("showing alternates at the angle the PM already chose", () => {
     [180, false],
   ])("bounds a %i turn on both axes: %s", async (angle, bounded) => {
     stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({
@@ -965,7 +992,7 @@ describe("showing alternates at the angle the PM already chose", () => {
   // stops describing the box the picture has to fit inside.
   it("declares the containment the bound is measured against", async () => {
     stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({
@@ -987,7 +1014,7 @@ describe("showing alternates at the angle the PM already chose", () => {
   // underneath or just crops it at the edge of the black box.
   it("clips the preview box", async () => {
     stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(
+    renderInPage(
       <FramePicker
         report={REPORT}
         finding={finding({
@@ -1012,7 +1039,7 @@ describe("showing alternates at the angle the PM already chose", () => {
   // product to no purpose.
   it("leaves an unturned finding's frames alone", async () => {
     stubFetch(() => jsonResponse(STRIP));
-    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+    renderInPage(<FramePicker report={REPORT} finding={finding()} />);
 
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
 
@@ -1021,5 +1048,98 @@ describe("showing alternates at the angle the PM already chose", () => {
     // duplicate description would be announced twice.
     const thumb = await screen.findByTestId("rail-thumb-1");
     expect(thumb.style.transform).toBe("");
+  });
+});
+
+/**
+ * Choosing a frame, then editing text on the same report.
+ *
+ * The frame chooser bumps the report's revision from the report page, exactly
+ * as the section editors do, so before the own-write announcement it refused
+ * the PM's next save in any editor they had left open. It has the source rule
+ * keeping it on the announcing helper, and this is the behavioural half:
+ * measured, the rule alone was the ONLY thing that failed when this call site
+ * was reverted, and a rule with nothing behind it is one careless edit from
+ * silence.
+ */
+describe("choosing a frame and then editing the summary", () => {
+  it("does not refuse the text edit after the frame is chosen", async () => {
+    let stored: Report = REPORT;
+    const stub = stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === FRAMES_URL) return jsonResponse(STRIP);
+      if (method === "GET") return jsonResponse(stored);
+      const sent = JSON.parse(String(init?.body ?? "{}")) as {
+        expected_revision?: number;
+        summary?: string;
+      };
+      // The real server's rule. A stub that always accepts cannot measure this:
+      // what is being removed is a REFUSAL.
+      if (sent.expected_revision !== stored.revision) {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      stored = {
+        ...stored,
+        revision: stored.revision + 1,
+        ...(sent.summary !== undefined ? { summary: sent.summary } : {}),
+      } as Report;
+      return jsonResponse(stored);
+    });
+
+    function Page() {
+      const { data } = useGetReport(REPORT.id, {
+        query: {
+          queryKey: getGetReportQueryKey(REPORT.id),
+          initialData: REPORT,
+        },
+      });
+      const report = (data ?? REPORT) as Report;
+      return (
+        <>
+          <SummaryEditor report={report} />
+          <FramePicker report={report} finding={finding()} />
+        </>
+      );
+    }
+
+    renderInPage(<Page />);
+
+    // Open the summary FIRST, so its pair freezes at revision 5.
+    await userEvent.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    await screen.findByRole("radiogroup");
+    await userEvent.click(screen.getAllByRole("radio")[2]);
+    await userEvent.click(
+      screen.getByRole("button", { name: /use this frame/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: /tap again to replace/i }),
+    );
+    await waitFor(() => expect(stored.revision).toBe(6));
+
+    const box = screen.getByRole("textbox");
+    await userEvent.clear(box);
+    await userEvent.type(box, "The east bay slab is cured.");
+    await userEvent.click(
+      screen.getByRole("button", { name: /save summary/i }),
+    );
+
+    // A GETTER, not a snapshot. `stub.calls.filter(...)` taken before the wait
+    // freezes the array, so the `waitFor` re-evaluates a value that can never
+    // change: it is a no-op when the call already landed and a full 20 second
+    // timeout when it had not, reported as a hang rather than as the one extra
+    // tick it needed.
+    const patches = () => stub.calls.filter((c) => c.method === "PATCH");
+    await waitFor(() => expect(patches().length).toBeGreaterThan(0));
+    // The EXACT revision the frame choice produced, not the one the editor
+    // opened on.
+    const last = patches()[patches().length - 1];
+    expect(JSON.parse(String(last.body ?? "{}"))).toMatchObject({
+      expected_revision: 6,
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

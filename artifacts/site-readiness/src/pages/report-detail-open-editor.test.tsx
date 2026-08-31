@@ -10,6 +10,7 @@ import {
   errorResponse,
   type FetchStub,
 } from "@/test/utils";
+import { OwnWriteProvider } from "@/lib/own-write";
 import { ReportDetail } from "./report-detail";
 
 /**
@@ -1062,13 +1063,18 @@ describe("the registration an editor leaves behind", () => {
     });
 
     const { unmount } = renderSignedIn(
-      <FindingEditor
-        report={REPORT}
-        finding={SLAB}
-        onEditingChange={onEditingChange}
-      >
-        <p>Slab undercut</p>
-      </FindingEditor>,
+      // The provider is local to this one bare render. Every other test in
+      // this file renders the real page, which brings its own, and that is
+      // what makes them the proof that the page actually has it.
+      <OwnWriteProvider>
+        <FindingEditor
+          report={REPORT}
+          finding={SLAB}
+          onEditingChange={onEditingChange}
+        >
+          <p>Slab undercut</p>
+        </FindingEditor>
+      </OwnWriteProvider>,
     );
 
     await user.click(screen.getByRole("button", { name: /edit finding 12/i }));

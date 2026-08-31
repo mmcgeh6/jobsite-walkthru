@@ -79,6 +79,13 @@ plans/
 # without one.
 artifacts/api-server/src/lib/__fixtures__/*.heic
 
+# Working copies an assistant creates to run a check in isolation. They are
+# whole clones of this repository, so `git add -A` stages each one as a gitlink
+# and the commit then carries a path naming a scratch directory that exists on
+# one machine. Measured: two of them reached a commit here that way. An ignored
+# name cannot be staged.
+.claude/worktrees/
+
 # Local stack state (scripts/local-stack.mjs): database, uploads, screenshots.
 # Never commit: it holds generated fixtures and, if pointed at real media, client data.
 .local-stack/

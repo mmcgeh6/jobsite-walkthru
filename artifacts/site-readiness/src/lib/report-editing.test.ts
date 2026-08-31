@@ -20,8 +20,11 @@ import {
   reportDetailsSaveState,
   summaryKey,
   reanchorTo,
+  advanceOnOwnWrite,
+  UNKNOWN_ANCHOR,
   summarySaveState,
   type OpenedAt,
+  type OwnWriteEvent,
   type NewFindingDraft,
 } from "./report-editing";
 
@@ -1065,6 +1068,239 @@ describe("reanchorTo", () => {
     // appearing here without a matching assertion is how the pair quietly stops
     // being a pair.
     expect(Object.keys(pair).sort()).toEqual(["key", "revision"]);
+  });
+});
+
+describe("advanceOnOwnWrite", () => {
+  // The editor opened when the report was at 4, and this page then wrote,
+  // carrying 4, and got 5 back. That is the ONLY shape that may advance.
+  const frozen: OpenedAt = { key: summaryKey(report), revision: 4 };
+  const returned: Report = {
+    ...report,
+    revision: 5,
+    action_items_for_gc: ["Cure the slab"],
+  };
+  const ownWrite: OwnWriteEvent = {
+    reportId: report.id,
+    fromRevision: 4,
+    updated: returned,
+  };
+
+  it("advances to the report that came back, when this page wrote exactly once", () => {
+    // The EXACT pair, not "some newer revision". A membership assertion passes
+    // on the wrong value, which is the failure UNKNOWN_ANCHOR's own test
+    // already recorded once in this file.
+    expect(
+      advanceOnOwnWrite(frozen, ownWrite, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toEqual({
+      key: summaryKey(returned),
+      revision: 5,
+    });
+  });
+
+  it("refuses a write to a DIFFERENT report", () => {
+    // The page is reused across report ids without remounting, so a save on one
+    // report can resolve after the PM has opened another. The keys collide
+    // trivially: two reports with no action items both key as "[]".
+    const elsewhere: OwnWriteEvent = { ...ownWrite, reportId: report.id + 4 };
+    expect(
+      advanceOnOwnWrite(frozen, elsewhere, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses a draft restored with no anchor, on the ANCHOR and nothing else", () => {
+    // ISOLATED, and the first version of this test was not. It handed the real
+    // `summaryKey`, which returns `JSON.stringify(...)` and so can never equal
+    // the empty-string sentinel, meaning the LAST guard refused it and this
+    // test passed without the anchor check existing at all. Measured: deleting
+    // the anchor check left it green.
+    //
+    // The stub returns the sentinel key, so every other guard is satisfied and
+    // only the anchor check can produce the refusal.
+    const unanchored: OpenedAt = { key: UNKNOWN_ANCHOR.key, revision: 4 };
+    const sentinelKey = () => UNKNOWN_ANCHOR.key;
+    expect(
+      advanceOnOwnWrite(unanchored, ownWrite, {
+        reportId: report.id,
+        sectionKey: sentinelKey,
+      }),
+    ).toBeNull();
+    // The control: the same stub with a REAL anchor does advance, so the
+    // refusal above is the anchor and not the stub.
+    expect(
+      advanceOnOwnWrite({ key: "anchored", revision: 4 }, ownWrite, {
+        reportId: report.id,
+        sectionKey: () => "anchored",
+      }),
+    ).toEqual({ key: "anchored", revision: 5 });
+  });
+
+  it("refuses a body belonging to another report, however the event is LABELLED", () => {
+    // Guard 3b, and nothing else reaches it. The "different report" case above
+    // moves `event.reportId`, which is guard 1: this one keeps the label
+    // correct and puts another report in the BODY, which is what a second
+    // publisher, or a refactor moving the publisher's own id check, would
+    // produce. Identity is taken from the payload rather than from a label the
+    // caller supplies, and this function is exported and documented as the
+    // safety boundary, so the guard has to hold on its own.
+    const mislabelled: OwnWriteEvent = {
+      reportId: report.id,
+      fromRevision: 4,
+      updated: { ...returned, id: report.id + 4 },
+    };
+    expect(
+      advanceOnOwnWrite(frozen, mislabelled, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses a write that answered 204, because the section cannot be checked", () => {
+    const noBody: OwnWriteEvent = { ...ownWrite, updated: null };
+    expect(
+      advanceOnOwnWrite(frozen, noBody, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses when something landed between the editor opening and this write", () => {
+    // A colleague's edit took the report to 5 before this page wrote from 5 to
+    // 6. The editor is still frozen at 4, so the report coming back carries a
+    // change it has never seen.
+    const later: OwnWriteEvent = {
+      reportId: report.id,
+      fromRevision: 5,
+      updated: { ...returned, revision: 6 },
+    };
+    expect(
+      advanceOnOwnWrite(frozen, later, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses a response that is more than one revision ahead of what was sent", () => {
+    // The route writes, then separately builds the body, so another write can
+    // land in between. This is the guard that makes safety independent of
+    // whether the section keys are complete, and it is the one a tolerant
+    // comparison silently removes.
+    const jumped: OwnWriteEvent = {
+      ...ownWrite,
+      updated: { ...returned, revision: 6 },
+    };
+    expect(
+      advanceOnOwnWrite(frozen, jumped, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses a response BEHIND what was sent, so the pair never moves backwards", () => {
+    // An out-of-order or stale response. Pinned separately from the case above
+    // because `!==` becoming `<` would let this one through.
+    const behind: OwnWriteEvent = {
+      ...ownWrite,
+      updated: { ...returned, revision: 3 },
+    };
+    expect(
+      advanceOnOwnWrite(frozen, behind, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses when this page's own write changed THIS editor's section", () => {
+    const summaryMoved: OwnWriteEvent = {
+      ...ownWrite,
+      updated: { ...returned, summary: "Somebody rewrote the summary." },
+    };
+    expect(
+      advanceOnOwnWrite(frozen, summaryMoved, {
+        reportId: report.id,
+        sectionKey: summaryKey,
+      }),
+    ).toBeNull();
+  });
+
+  it("advances a finding editor when the write landed in another section", () => {
+    // The wiring, not the arithmetic: the guards must be evaluated against the
+    // section this editor holds, not against the summary for everyone.
+    const withFinding: Report = { ...report, findings: [finding] };
+    const frozenFinding: OpenedAt = {
+      key: findingKey(finding.id)(withFinding),
+      revision: 4,
+    };
+    const arrived: Report = {
+      ...withFinding,
+      revision: 5,
+      summary: "The PM rewrote the summary.",
+    };
+    expect(
+      advanceOnOwnWrite(
+        frozenFinding,
+        { reportId: report.id, fromRevision: 4, updated: arrived },
+        { reportId: report.id, sectionKey: findingKey(finding.id) },
+      ),
+    ).toEqual({ key: findingKey(finding.id)(arrived), revision: 5 });
+  });
+
+  it("refuses an editor whose finding this write DELETED", () => {
+    // `findingKey` answers the string "null" for a finding that is gone, which
+    // cannot equal a five-field tuple, so guard 6 catches it. Load-bearing and
+    // invisible: the editor for a deleted finding stays on screen holding the
+    // PM's text.
+    const withFinding: Report = { ...report, findings: [finding] };
+    const frozenFinding: OpenedAt = {
+      key: findingKey(finding.id)(withFinding),
+      revision: 4,
+    };
+    const deleted: Report = { ...withFinding, revision: 5, findings: [] };
+    expect(
+      advanceOnOwnWrite(
+        frozenFinding,
+        { reportId: report.id, fromRevision: 4, updated: deleted },
+        { reportId: report.id, sectionKey: findingKey(finding.id) },
+      ),
+    ).toBeNull();
+  });
+
+  it("advances a SURVIVING finding's editor when another finding was deleted", () => {
+    // The other half of the same rule, and the reason `findingKey` deliberately
+    // excludes display_order: a delete renumbers every finding after it, so a
+    // key that included the number would refuse every surviving editor here.
+    const other: Finding = { ...finding, id: 92, display_order: 2 };
+    const withBoth: Report = { ...report, findings: [finding, other] };
+    const frozenFinding: OpenedAt = {
+      key: findingKey(finding.id)(withBoth),
+      revision: 4,
+    };
+    const afterDelete: Report = {
+      ...withBoth,
+      revision: 5,
+      findings: [{ ...finding, display_order: 1 }],
+    };
+    expect(
+      advanceOnOwnWrite(
+        frozenFinding,
+        { reportId: report.id, fromRevision: 4, updated: afterDelete },
+        { reportId: report.id, sectionKey: findingKey(finding.id) },
+      ),
+    ).toEqual({
+      key: findingKey(finding.id)(afterDelete),
+      revision: 5,
+    });
   });
 });
 
