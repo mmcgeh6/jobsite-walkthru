@@ -9,7 +9,7 @@ import {
   MAX_WALKTHROUGH_BYTES,
   videoExtensionOf,
 } from "@workspace/video-upload";
-import { slugifyProjectName } from "./report-filenames";
+import { MAX_SLUG_SEGMENT, slugifyProjectName } from "./report-filenames";
 import { containedIn } from "./report-artifacts";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
@@ -125,8 +125,15 @@ export function describeFolderCollision(
   reportFolder: string,
   videoFolder: string,
 ): string | null {
+  // NFC BEFORE ANYTHING ELSE. Dropbox normalises paths to NFC, so "/Réports"
+  // typed with a precomposed e-acute and "/Réports/Videos" typed with a
+  // combining accent are the SAME folder to Dropbox and two different strings
+  // here. Without this the guard returns null on that pair, the boot arms, and
+  // walkthroughs are filed inside the folder a general contractor reads, which
+  // is the exact outcome this function exists to prevent.
   const normalise = (value: string): string =>
     value
+      .normalize("NFC")
       .trim()
       .replace(/^\/+|\/+$/g, "")
       .toLowerCase();
@@ -176,14 +183,6 @@ export function walkthroughRelativePath(
   const extension = videoExtensionOf(originalFilename);
   return `${folder}/${stem}${extension ? `.${extension}` : ""}`;
 }
-
-/**
- * The same bound `dropboxRelativePdfPath` applies, for the same reason: Dropbox
- * caps a path component at 255 characters and nothing upstream bounds a jobsite
- * name, so a pasted 600 character name would otherwise be a permanently invalid
- * path.
- */
-const MAX_SLUG_SEGMENT = 100;
 
 export function joinVideoPath(videoFolder: string, relative: string): string {
   const root = videoFolder.replace(/^\/+|\/+$/g, "");
@@ -254,9 +253,16 @@ async function readJobsiteFromDb(
  * THE RECORD IS WRITTEN AFTER THE UPLOAD AND BEFORE THE CALLER'S UNLINK, and the
  * order is the only thing standing between a file in the client's account and no
  * note of it. `mode: add` on the Dropbox side means a second attempt at the same
- * path is refused rather than silently overwriting the footage, so a crash
- * between the two leaves a file the purge cannot see; that is the accepted
- * residue, and it is one file rather than a class of them.
+ * path is refused rather than silently overwriting the footage.
+ *
+ * A CRASH OR A DATABASE FAULT BETWEEN THE TWO LEAVES A FILE THE PURGE CANNOT
+ * SEE, and an earlier version of this paragraph called that "one file rather
+ * than a class of them", which was wrong in the direction that matters. The
+ * realistic cause of the record failing is a Postgres blip or the pool's
+ * statement bound, and those are correlated: during one, every finished report
+ * uploads its walkthrough and fails to record it. So the residue is a class,
+ * and what makes it recoverable is that the failure logs the Dropbox path it
+ * could not record, under its own sentence, so somebody can find the files.
  */
 export async function archiveWalkthrough(
   subject: ArchiveSubject,
@@ -318,14 +324,28 @@ export async function archiveWalkthrough(
       signal,
     );
 
+    // THE RECORD FAILURE IS CAUGHT SEPARATELY FROM EVERYTHING ABOVE IT, and the
+    // separation is the whole recovery story. By this line the bytes are in the
+    // client's Dropbox: the general failure below would report "could not
+    // archive", which is the opposite of what happened, and would say nothing
+    // about the 500MB file now sitting there under a path nothing knows. This
+    // branch names the path, so the purge card's blind spot has a paper trail.
     const record = deps.record ?? recordArchiveInDb;
-    await record({
-      jobId: subject.jobId,
-      reportId: subject.reportId,
-      dropboxPath,
-      sizeBytes,
-      archivedAt: (deps.now ?? (() => new Date()))(),
-    });
+    try {
+      await record({
+        jobId: subject.jobId,
+        reportId: subject.reportId,
+        dropboxPath,
+        sizeBytes,
+        archivedAt: (deps.now ?? (() => new Date()))(),
+      });
+    } catch (err) {
+      log.warn(
+        { err, jobId: subject.jobId, reportId: subject.reportId, dropboxPath },
+        "a walkthrough reached the client's Dropbox but could not be recorded; the file is there and nothing else names it",
+      );
+      return "failed";
+    }
 
     log.info(
       { jobId: subject.jobId, reportId: subject.reportId, sizeBytes },

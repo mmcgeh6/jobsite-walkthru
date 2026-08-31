@@ -1227,7 +1227,10 @@ class DropboxRestUploader implements DropboxUploader {
       throw new DropboxSyncError(
         `${path.basename(localPath)} is not a readable regular file ` +
           `(${opened.reason}); refusing to upload it.`,
-        "transient",
+        // PERMANENT for the same reason as the two size refusals below: a
+        // walkthrough that is not there, or is not a regular file, does not
+        // become one on a second attempt.
+        "permanent",
       );
     }
 
@@ -1241,9 +1244,17 @@ class DropboxRestUploader implements DropboxUploader {
       // walkthrough is written once, but the record it produces is a lie either
       // way.
       if (size === 0) {
+        // PERMANENT, matching the ceiling below rather than `uploadPdf`'s
+        // transient. The argument that makes the ceiling permanent, that
+        // nothing about retrying changes the size of a file, is exactly as
+        // true of zero. `uploadPdf` differs on purpose: there an empty file is
+        // the reclamation sweep racing a render that will be redone, so a retry
+        // is the right answer. Here the walkthrough is about to be discarded
+        // either way, and a transient would retry for ever the moment anything
+        // upstream grows a retry.
         throw new DropboxSyncError(
           `${path.basename(localPath)} is empty; refusing to archive it as a walkthrough.`,
-          "transient",
+          "permanent",
         );
       }
       if (size > maxBytes) {
@@ -1279,6 +1290,13 @@ class DropboxRestUploader implements DropboxUploader {
       // directions, which is what `readBoundedPdf` buys with its `size + 1`
       // allocation and what a chunked upload does not get for free.
       for (;;) {
+        // THE DEADLINE IS CHECKED BETWEEN CHUNKS, not left entirely to `fetch`.
+        // `handle.read` takes no signal, so a stalled volume is otherwise
+        // unbounded, and an expired deadline would be noticed only whenever the
+        // next request happened to reach the network. Sixty-three iterations is
+        // sixty-three chances to stop rather than one.
+        signal.throwIfAborted();
+
         const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
         if (bytesRead === 0) break;
 
@@ -1412,7 +1430,15 @@ class DropboxRestUploader implements DropboxUploader {
         }),
       signal,
     );
-    if (res.ok) return;
+    if (res.ok) {
+      // DRAINED ON THE SUCCESS PATH, and this is the one call in the class that
+      // runs sixty-three times for a single file. `authed` drains its 401 for
+      // the same reason and says so: an unread body holds its socket out of the
+      // pool until the garbage collector reaches it, so a 500MB walkthrough
+      // would strand one per chunk.
+      await res.text().catch(() => "");
+      return;
+    }
 
     const raw = await res.text().catch(() => "");
     if (raw.includes("incorrect_offset")) {

@@ -42,12 +42,20 @@ export function startWalkthroughArchive(
   const log = deps.log ?? logger;
 
   const videoFolder = env.DROPBOX_VIDEO_FOLDER?.trim();
-  if (!videoFolder) {
+  // NORMALISED THE WAY `joinVideoPath` NORMALISES, so a value that is truthy
+  // here and empty there cannot get past. `"/"` and `"///"` are both truthy
+  // strings that strip to nothing: without this they arm the archiver, log
+  // "archiving is on", and then throw out of `joinVideoPath` on every single
+  // report for ever. A boot whose whole job is to hold the refusals must not
+  // arm a destination that can never succeed.
+  if (!videoFolder || videoFolder.replace(/^\/+|\/+$/g, "") === "") {
     // INFO, not error, and the asymmetry with the next two is deliberate. No
     // video folder is the shipped default and means "nobody has switched this
     // on yet". The refusals below mean somebody switched it on and got it
     // wrong, which is a different thing to read in a log.
-    const reason = "DROPBOX_VIDEO_FOLDER is not set";
+    const reason = videoFolder
+      ? "DROPBOX_VIDEO_FOLDER names the top level of the account rather than a folder"
+      : "DROPBOX_VIDEO_FOLDER is not set";
     log.info({ reason }, "walkthrough archiving is off");
     setWalkthroughArchiveDestination(null);
     return { started: false, reason };

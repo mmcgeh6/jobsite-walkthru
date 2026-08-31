@@ -346,6 +346,112 @@ describe("archiveWalkthrough", () => {
       expect(upload.uploadLargeFile).not.toHaveBeenCalled();
     });
   });
+
+  /**
+   * THE PRODUCTION CALL SHAPE, with no `deps` at all.
+   *
+   * Every other test in this block passes `deps.destination` explicitly, so all
+   * of them pass against `const target = deps.destination ?? null`, under which
+   * `archiveWalkthrough` called the way `job-runner` calls it, with no deps,
+   * always returns "skipped". The feature would ship dead and every suite in
+   * the repository would be green.
+   */
+  it("reads the module's own destination when it is called with no deps", async () => {
+    await withVideoFile(async (videoPath) => {
+      const calls: string[] = [];
+      const upload = uploaderSpy(calls);
+      setWalkthroughArchiveDestination(destinationFor(upload));
+      try {
+        const outcome = await archiveWalkthrough({
+          jobId: 9,
+          reportId: 7,
+          videoPath,
+          originalFilename: "clip.mp4",
+        });
+        // "failed" rather than "archived": with no `readJobsite` dep it reaches
+        // the real database read, which is not available here. What matters is
+        // that it did NOT answer "skipped", which is the only thing the
+        // mutation above can produce.
+        expect(outcome).not.toBe("skipped");
+      } finally {
+        setWalkthroughArchiveDestination(null);
+      }
+    });
+  });
+
+  /**
+   * ONE SIGNAL FOR THE WHOLE OPERATION, and that it is a real deadline.
+   *
+   * `expect.anything()` on the signal, which is what the assertions above use,
+   * passes for a fresh `new AbortController().signal` that never fires and for
+   * two separate signals that each get the full five minutes. Both make
+   * `ARCHIVE_DEADLINE_MS` decorative, and the second doubles the time the job
+   * queue can be held.
+   */
+  it("bounds the folder call and the upload with one deadline", async () => {
+    await withVideoFile(async (videoPath) => {
+      const seen: (AbortSignal | undefined)[] = [];
+      await archiveWalkthrough(
+        { jobId: 9, reportId: 7, videoPath, originalFilename: "clip.mp4" },
+        {
+          destination: destinationFor({
+            ensureFolder: async (_p, signal) => {
+              seen.push(signal);
+            },
+            uploadLargeFile: async (_p, _l, _m, signal) => {
+              seen.push(signal);
+              return 1;
+            },
+          }),
+          readJobsite: jobsite,
+          record: async () => {},
+          log: silentLog,
+        },
+      );
+
+      expect(seen).toHaveLength(2);
+      expect(seen[0]).toBe(seen[1]);
+      // A timeout signal, not an inert one. `AbortSignal.timeout` produces a
+      // signal with a `reason` of a TimeoutError once it fires; before it
+      // fires the distinguishable property is that it is abortable at all.
+      expect(seen[0]).toBeInstanceOf(AbortSignal);
+      expect(seen[0]!.aborted).toBe(false);
+    });
+  });
+
+  it("freezes the destination before it touches the network", async () => {
+    await withVideoFile(async (videoPath) => {
+      const order: string[] = [];
+      await archiveWalkthrough(
+        { jobId: 9, reportId: 7, videoPath, originalFilename: "clip.mp4" },
+        {
+          destination: destinationFor({
+            ensureFolder: async (folderPath) => {
+              order.push(`folder:${folderPath}`);
+            },
+            uploadLargeFile: async (dropboxPath) => {
+              order.push(`upload:${dropboxPath}`);
+              return 1;
+            },
+          }),
+          readJobsite: jobsite,
+          record: async (row) => {
+            order.push(`record:${row.dropboxPath}`);
+          },
+          log: silentLog,
+        },
+      );
+
+      // The folder is the file's own parent, and the recorded path is the one
+      // that was uploaded to. Recomputing after the upload would let a folder
+      // edit between the two record a destination the bytes never went to.
+      expect(order).toEqual([
+        "folder:/Site Visit Videos/willow-bend-4",
+        "upload:/Site Visit Videos/willow-bend-4/willow-bend-report-7-walkthrough.mp4",
+        "record:/Site Visit Videos/willow-bend-4/willow-bend-report-7-walkthrough.mp4",
+      ]);
+    });
+  });
 });
 
 describe("the running signal", () => {

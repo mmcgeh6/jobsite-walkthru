@@ -5,7 +5,7 @@ import type { EnsureFreshPdfOutcome } from "./ensure-fresh-pdf";
 // by this build. Never recorded as a `synced_*` value; see the store's import
 // note for the line between the two uses.
 import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
-import { slugifyProjectName } from "./report-filenames";
+import { MAX_SLUG_SEGMENT, slugifyProjectName } from "./report-filenames";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
 import { assertRecoveryBounds } from "./dropbox-sync-sql";
@@ -1019,7 +1019,8 @@ export type SyncTickResult =
  * name, because nothing recomputes. Bounding it here makes the guarantee local
  * rather than a property of a validator two layers away.
  */
-const MAX_SLUG_SEGMENT = 100;
+// Declared beside `slugifyProjectName`, because the walkthrough archive builds
+// the same folder name from the same slug and the two must not drift.
 
 /**
  * Where a report's PDF lives, RELATIVE to the configured root folder.

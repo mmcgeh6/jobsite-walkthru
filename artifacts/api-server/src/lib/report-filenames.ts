@@ -66,3 +66,22 @@ export function pdfDownloadFilename(
     ? `${slug}-site-readiness.pdf`
     : `report-${reportId}-site-readiness.pdf`;
 }
+
+/**
+ * The longest a jobsite name may contribute to one Dropbox path segment.
+ *
+ * Dropbox caps a path component at 255 characters and nothing upstream bounds
+ * the name: `new_project_name` in `openapi.yaml` is a bare string with no
+ * maxLength, the route does not check it, and `projects.name` is `text`. A PM
+ * pasting a 600 character name would otherwise freeze a permanently invalid
+ * path into a stored column, which stays broken even after somebody shortens
+ * the name, because nothing recomputes.
+ *
+ * IT LIVES BESIDE `slugifyProjectName` BECAUSE TWO CALLERS MUST AGREE. A
+ * report's PDF folder and its walkthrough's folder are both
+ * `<slug>-<projectId>`, built in different modules, and they are read side by
+ * side by whoever goes looking in the client's account for the footage behind a
+ * report. Two copies of this number would drift the first time either was
+ * tuned, and the drift is silent: the two folders simply stop matching.
+ */
+export const MAX_SLUG_SEGMENT = 100;

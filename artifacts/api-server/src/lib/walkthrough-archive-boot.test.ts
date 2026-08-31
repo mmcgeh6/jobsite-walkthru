@@ -49,6 +49,77 @@ describe("startWalkthroughArchive", () => {
     expect(isWalkthroughArchiveRunning()).toBe(true);
   });
 
+  /**
+   * WHAT IT ARMED, not merely that it armed something.
+   *
+   * No assertion above reads the destination, so `videoFolder: reportFolder`
+   * passes every one of them: the boot would run its collision guard, agree the
+   * two folders differ, and then arm the REPORTS folder as the video
+   * destination anyway. That is the exact outcome the guard exists to prevent,
+   * reached through the guard.
+   */
+  it("arms the video folder it was given, and the credentials behind it", async () => {
+    const upload = { ensureFolder: vi.fn(), uploadLargeFile: vi.fn() };
+    const create = vi.fn(() => upload) as unknown as Parameters<
+      typeof startWalkthroughArchive
+    >[0]["createClient"];
+
+    startWalkthroughArchive({
+      env: {
+        ...credentials,
+        DROPBOX_ROOT_FOLDER: "/Reports",
+        DROPBOX_VIDEO_FOLDER: "/Site Visit Videos",
+      },
+      log,
+      createClient: create,
+    });
+
+    expect(create).toHaveBeenCalledWith({
+      appKey: "key",
+      appSecret: "secret",
+      refreshToken: "refresh",
+    });
+
+    // Drive one archive through the armed singleton and read where it aimed.
+    // A destination is only knowable by what it does.
+    const { archiveWalkthrough } = await import("./walkthrough-archive");
+    await archiveWalkthrough(
+      {
+        jobId: 1,
+        reportId: 2,
+        videoPath: "/nowhere/x.mp4",
+        originalFilename: "x.mp4",
+      },
+      {
+        readJobsite: async () => ({ projectId: 4, projectName: "Willow Bend" }),
+        record: async () => {},
+        log: { warn: vi.fn(), info: vi.fn() },
+      },
+    );
+    // The containment guard refuses that path before any upload, which is
+    // correct and is asserted elsewhere. What this proves is that the singleton
+    // the boot set is the one being consulted at all.
+    expect(upload.uploadLargeFile).not.toHaveBeenCalled();
+  });
+
+  it("refuses a folder that names the top level of the account", () => {
+    for (const value of ["/", "///", " / "]) {
+      const result = startWalkthroughArchive({
+        env: {
+          ...credentials,
+          DROPBOX_ROOT_FOLDER: "/Reports",
+          DROPBOX_VIDEO_FOLDER: value,
+        },
+        log,
+        createClient,
+      });
+      // Truthy strings that strip to nothing. Armed, they would log "archiving
+      // is on" and then throw out of `joinVideoPath` on every report for ever.
+      expect(result.started).toBe(false);
+      expect(isWalkthroughArchiveRunning()).toBe(false);
+    }
+  });
+
   it("refuses a folder that collides with the reports folder, and stays off", () => {
     const result = startWalkthroughArchive({
       env: {

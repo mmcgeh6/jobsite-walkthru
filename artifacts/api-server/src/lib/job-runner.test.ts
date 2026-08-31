@@ -204,7 +204,16 @@ vi.mock("./failed-video-retention", () => ({ enforceFailedVideoRetention }));
  * uploads nothing and reports success.
  */
 const archiveWalkthrough = vi.hoisted(() =>
-  vi.fn(async (_subject: { videoPath: string }) => "archived" as const),
+  // TYPED AS THE PRODUCT'S OWN UNION, not inferred from the default return.
+  // Inferring gives the literal `"archived"`, which then refuses
+  // `mockResolvedValue("failed")` and, worse, makes the `"skipped"` arm
+  // impossible to write a test for at all. A mock narrower than the thing it
+  // stands in for is a hole in the shape of whatever it cannot express.
+  vi.fn<
+    (subject: {
+      videoPath: string;
+    }) => Promise<"archived" | "skipped" | "failed">
+  >(async () => "archived"),
 );
 vi.mock("./walkthrough-archive", async () => ({
   ...(await vi.importActual<typeof import("./walkthrough-archive")>(
@@ -3249,21 +3258,50 @@ describe("filing a finished walkthrough before the video is discarded", () => {
     return claimed;
   }
 
-  it("archives the walkthrough while it is still on disk, then discards it", async () => {
+  it("waits for the archive to finish before discarding the walkthrough", async () => {
     setWalkthroughArchiveDestination(destination);
-    // THE FILE'S EXISTENCE AT CALL TIME, not the fact of the call. A "was
-    // called" assertion is satisfied by an archive that runs after the unlink,
-    // which uploads nothing and records success anyway.
-    let presentWhenArchived: boolean | null = null;
-    archiveWalkthrough.mockImplementation(async (subject) => {
-      presentWhenArchived = fs.existsSync(subject.videoPath);
+
+    // A DEFERRED PROMISE, NOT A SYNCHRONOUS PROBE, and the difference is the
+    // whole assertion. A mock that reads `existsSync` on its first statement
+    // and resolves immediately runs during the call whether or not the caller
+    // awaits it, so `void archiveWalkthrough(...)` in place of `await` passes.
+    // That mutation is the one that matters: a real uploader would still be
+    // reading the file when `discardVideo` unlinks it.
+    //
+    // Holding the promise open lets the test assert the file is STILL THERE
+    // while the archive is in flight, which no arrangement without an await can
+    // satisfy.
+    let release!: () => void;
+    const inFlight = new Promise<void>((r) => {
+      release = r;
+    });
+    let archiveStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      archiveStarted = r;
+    });
+    archiveWalkthrough.mockImplementation(async () => {
+      archiveStarted();
+      await inFlight;
       return "archived" as const;
     });
 
-    const claimed = await runOneToSuccess(60);
+    const queued = job({ id: 60 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockResolvedValue({ reportId: 7, projectName: "P" });
+
+    kickJobRunner();
+    await started;
+
+    // Still on disk, with the archive unfinished. This is the line a missing
+    // `await` cannot satisfy.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+
+    release();
+    await settleRetries();
 
     expect(updates.some((u) => u.values.status === "succeeded")).toBe(true);
-    expect(presentWhenArchived).toBe(true);
     expect(fs.existsSync(claimed.videoPath)).toBe(false);
   });
 
