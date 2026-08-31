@@ -359,10 +359,7 @@ describe("this file still describes the route", () => {
     //
     // Dropping the report term lists EVERY report's abandoned copies on EVERY
     // report's panel.
-    [
-      "the abandoned read's report scoping",
-      "eq(reportAbandonedDeliveriesTable.reportId, reportId)",
-    ],
+
     // Dropping the tiebreak re-orders the list under the reader on every
     // refetch: two rows written in one transaction share a timestamp, so
     // `abandoned_at DESC` alone leaves their order to the planner.
@@ -372,6 +369,23 @@ describe("this file still describes the route", () => {
     ],
   ])("still ships %s", (_label, fragment) => {
     expect(route).toContain(fragment);
+  });
+
+  it("scopes BOTH abandoned reads to one report, counted rather than found", () => {
+    // PRESENCE IS NOT ENOUGH, and a mutation battery is what proved it. The
+    // same expression appears twice in this route: the detail read that builds
+    // the panel, and the delete route's read that captures the paths before
+    // the cascade destroys them. A `toContain` is satisfied by either, so
+    // deleting one survived, and deleting the panel read's scoping lists EVERY
+    // report's abandoned copies on EVERY report's panel.
+    //
+    // Counting is the whole fix. Same lesson as the other scanners in this
+    // repo: a guard written as a search for something good is satisfied by any
+    // input that merely contains it.
+    const scopings =
+      route.split("eq(reportAbandonedDeliveriesTable.reportId, reportId)")
+        .length - 1;
+    expect(scopings).toBe(2);
   });
 
   it("can tell that it is actually reading the route", () => {
