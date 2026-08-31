@@ -205,10 +205,12 @@ vi.mock("@workspace/db", async () => {
     // no test in this file asserts on abandoned copies, and the clearing rule
     // is a SQL predicate a recording fake cannot evaluate, so it is pinned in
     // the rendered-SQL test and the PGlite gate instead of being invented here.
-    reportAbandonedDeliveriesTable: fakeTable(
-      "report_abandoned_deliveries",
-      ["reportId", "dropboxPath", "deliveredAt", "abandonedAt"],
-    ),
+    reportAbandonedDeliveriesTable: fakeTable("report_abandoned_deliveries", [
+      "reportId",
+      "dropboxPath",
+      "deliveredAt",
+      "abandonedAt",
+    ]),
     db: {
       select: (...args: unknown[]) => c.select(...args),
       selectDistinct: (...args: unknown[]) => c.selectDistinct(...args),
@@ -527,9 +529,7 @@ describe("PATCH /reports/:reportId/project", () => {
         c.includes("insert:report_abandoned_deliveries"),
       ),
     ).toBeLessThan(
-      builderCalls.findIndex((c) =>
-        c.includes("delete:report_dropbox_syncs"),
-      ),
+      builderCalls.findIndex((c) => c.includes("delete:report_dropbox_syncs")),
     );
     // THE VALUES, because "an insert happened" is the assertion that survives
     // the row being built from the wrong columns. `delivered_at` is the

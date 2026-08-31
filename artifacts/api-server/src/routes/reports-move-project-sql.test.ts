@@ -264,10 +264,7 @@ describe("this file still describes the route", () => {
     ["the delivery record delete", "delete(reportDropboxSyncsTable)"],
     ["the guarded move", "eq(reportsTable.projectId, before.projectId)"],
     ["the upload row's own filter", "isNotNull(reportJobsTable.projectId)"],
-    [
-      "the abandoned-copy record",
-      "insert(reportAbandonedDeliveriesTable)",
-    ],
+    ["the abandoned-copy record", "insert(reportAbandonedDeliveriesTable)"],
     // THE CONFLICT TARGET, not just the upsert. A mutation battery removed the
     // whole `onConflictDoUpdate` and every test in the suite stayed green,
     // because the builder in this file is a COPY and the drift list did not
@@ -283,10 +280,16 @@ describe("this file still describes the route", () => {
     // The condition, not just the statement. Keying the insert off the frozen
     // path instead of `synced_at` files a row for a file that was never
     // uploaded, because the path is written when it is COMPUTED.
-    ["the delivered-only condition", "sync.syncedAt !== null && sync.dropboxPath !== null"],
+    [
+      "the delivered-only condition",
+      "sync.syncedAt !== null && sync.dropboxPath !== null",
+    ],
     // The discriminator that keeps the refusal copy honest. Without it a report
     // in a thirty minute backoff is told to try again in a minute.
-    ["the backoff discriminator", "make_interval(secs => ${SYNC_LEASE_SECONDS})"],
+    [
+      "the backoff discriminator",
+      "make_interval(secs => ${SYNC_LEASE_SECONDS})",
+    ],
   ])("still ships %s", (_label, fragment) => {
     expect(route).toContain(fragment);
   });
@@ -295,7 +298,7 @@ describe("this file still describes the route", () => {
     // The positive control. A path that resolved to nothing would make every
     // assertion above vacuous, which is the failure this whole file exists to
     // refuse in the product.
-    expect(route).toContain('router.patch(');
+    expect(route).toContain("router.patch(");
     expect(route).toContain('"/:reportId/project"');
     expect(route.length).toBeGreaterThan(20_000);
     // The comment stripper actually removed something, and did not remove

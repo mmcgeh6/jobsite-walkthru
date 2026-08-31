@@ -270,10 +270,12 @@ vi.mock("@workspace/db", async () => {
     // no test in this file asserts on abandoned copies, and the clearing rule
     // is a SQL predicate a recording fake cannot evaluate, so it is pinned in
     // the rendered-SQL test and the PGlite gate instead of being invented here.
-    reportAbandonedDeliveriesTable: fakeTable(
-      "report_abandoned_deliveries",
-      ["reportId", "dropboxPath", "deliveredAt", "abandonedAt"],
-    ),
+    reportAbandonedDeliveriesTable: fakeTable("report_abandoned_deliveries", [
+      "reportId",
+      "dropboxPath",
+      "deliveredAt",
+      "abandonedAt",
+    ]),
     db: {
       select: (...args: unknown[]) => c.select(...args),
       insert: (...args: unknown[]) => c.insert(...args),

@@ -809,8 +809,8 @@ export function DropboxDelivery({ report }: { report: Report }) {
               >
                 <span className="break-all">{copy.path}</span>
                 <span className="block">
-                  Sent {format(new Date(copy.delivered_at), "PPP 'at' p")},
-                  left behind{" "}
+                  Sent {format(new Date(copy.delivered_at), "PPP 'at' p")}, left
+                  behind{" "}
                   {formatDistanceToNow(new Date(copy.abandoned_at), {
                     addSuffix: true,
                   })}
