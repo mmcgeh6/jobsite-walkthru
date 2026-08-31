@@ -378,6 +378,36 @@ describe("purgeExpiredWalkthroughs", () => {
   });
 
   describe("disarmed", () => {
+    /**
+     * THE REHEARSAL IS A LIST, NOT A BUDGET. `MAX_DELETES_PER_PASS` bounds work
+     * against the client's account; printing a path is not work. Running
+     * disarmed exists so somebody can read the list against the walkthroughs
+     * they expect to still exist, and a list that silently stops at the delete
+     * limit reads as complete when it is not.
+     */
+    it("names every row it would take, past the delete limit", async () => {
+      const many = Array.from({ length: MAX_DELETES_PER_PASS + 25 }, (_, i) =>
+        row(i + 1, `clip-${i}`),
+      );
+      const d = deps({ env: {}, selectExpired: async () => many });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.wouldDelete).toHaveLength(MAX_DELETES_PER_PASS + 25);
+      expect(d.deleteFile).not.toHaveBeenCalled();
+    });
+
+    // The ARMED pass is still bounded, which is the half that touches the
+    // client's account. Without this the change above could have removed the
+    // cap entirely and no test would have noticed.
+    it("still bounds how many an armed pass deletes", async () => {
+      const many = Array.from({ length: MAX_DELETES_PER_PASS + 25 }, (_, i) =>
+        row(i + 1, `clip-${i}`),
+      );
+      const d = deps({ selectExpired: async () => many });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.deleted).toHaveLength(MAX_DELETES_PER_PASS);
+      expect(d.deleteFile).toHaveBeenCalledTimes(MAX_DELETES_PER_PASS);
+    });
+
     it("names what it would take and touches nothing", async () => {
       const d = deps({
         env: {},
@@ -646,6 +676,66 @@ describe("purgeExpiredWalkthroughs", () => {
       expect(result.deleted).toEqual([]);
       expect(d.markPurged).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("the namespace lookup failing", () => {
+  /**
+   * A Dropbox failure is an outcome wherever it happens. Leaving this call
+   * outside the try made a 429 here a FAULT and a 429 one line later an
+   * OUTCOME, which is a difference of position rather than of cause, and the
+   * boot wrapper reports a fault in the shape it uses for a bug in this pass.
+   */
+  it("reports a Dropbox failure resolving the namespace as an outcome", async () => {
+    const d = deps({
+      purger: {
+        currentPathRoot: async () => {
+          throw new DropboxSyncError("Dropbox 429", "transient");
+        },
+        deleteFile: async () => "deleted",
+      },
+      selectExpired: async () => [row(1)],
+    });
+    const result = await purgeExpiredWalkthroughs(d);
+    expect(result.stoppedEarly).toBe(true);
+    expect(result.deleted).toEqual([]);
+    // Nothing was read, so nothing can be reported as unreachable either.
+    expect(d.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it("reports the deadline firing there as an outcome too", async () => {
+    const d = deps({
+      deadlineMs: 5,
+      purger: {
+        currentPathRoot: async (signal: AbortSignal) => {
+          await new Promise((resolve, reject) => {
+            signal.addEventListener("abort", () =>
+              reject(signal.reason as Error),
+            );
+            setTimeout(resolve, 5_000);
+          });
+          return ROOT;
+        },
+        deleteFile: async () => "deleted",
+      },
+      selectExpired: async () => [row(1)],
+    });
+    const result = await purgeExpiredWalkthroughs(d);
+    expect(result.stoppedEarly).toBe(true);
+  });
+
+  // A POSITIVE CONTROL: a fault there is still a fault. Without it, wrapping
+  // the call in a catch that swallowed everything would pass both tests above.
+  it("still lets a programming error there out", async () => {
+    const d = deps({
+      purger: {
+        currentPathRoot: async () => {
+          throw new TypeError("cannot read properties of undefined");
+        },
+        deleteFile: async () => "deleted",
+      },
+    });
+    await expect(purgeExpiredWalkthroughs(d)).rejects.toThrow(TypeError);
   });
 });
 

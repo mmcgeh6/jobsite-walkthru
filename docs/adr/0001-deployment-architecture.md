@@ -336,4 +336,5 @@ production matches the file.
 2. ~~Final video-retention period.~~ **Settled 2026-07-28: one year**, superseding the
    six months floated here. The default and the standing-storage figure in R9 above
    were both updated when the retention pass was built.
-3. **Confirm TME's Dropbox plan** has room for ~60GB of retained video (R9).
+3. **Confirm TME's Dropbox plan** has room for ~120GB of retained video (R9,
+   at the one-year retention the client settled on).

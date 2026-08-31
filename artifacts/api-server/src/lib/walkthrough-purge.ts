@@ -357,7 +357,23 @@ export async function purgeExpiredWalkthroughs(
   // while every file sat untouched in the client's account. Rows written under
   // another root are excluded in SQL below, so this value is a filter rather
   // than an assertion.
-  const pathRoot = await deps.purger.currentPathRoot(deadline());
+  // WRAPPED, because a Dropbox failure is an outcome wherever it happens. The
+  // loop below classifies a 429 and the deadline as outcomes; leaving this call
+  // bare made the same two causes a FAULT purely because of where they landed,
+  // and the boot wrapper would report them in the shape it uses for a bug in
+  // this pass.
+  let pathRoot: string | null;
+  try {
+    pathRoot = await deps.purger.currentPathRoot(deadline());
+  } catch (err) {
+    if (!(err instanceof DropboxSyncError) && !isAbort(err)) throw err;
+    log.warn(
+      { err },
+      "could not resolve the Dropbox namespace; ending this pass before any row was read",
+    );
+    result.stoppedEarly = true;
+    return result;
+  }
 
   const now = (deps.now ?? (() => new Date()))();
   const cutoff = new Date(now.getTime() - days * MS_PER_DAY);
@@ -400,12 +416,18 @@ export async function purgeExpiredWalkthroughs(
     return result;
   }
 
-  for (const row of inside.slice(0, MAX_DELETES_PER_PASS)) {
-    if (!armed) {
-      result.wouldDelete.push(row.dropboxPath);
-      continue;
-    }
+  // THE REHEARSAL IS NOT CAPPED, and the delete is. `MAX_DELETES_PER_PASS`
+  // bounds work against the client's account; a printed list is not work. The
+  // whole point of running disarmed is for somebody to read the list against
+  // the walkthroughs they expect to still exist, and a list that stops at five
+  // hundred without saying so is worse than no list, because it reads as
+  // complete.
+  if (!armed) {
+    result.wouldDelete = inside.map((row) => row.dropboxPath);
+    return result;
+  }
 
+  for (const row of inside.slice(0, MAX_DELETES_PER_PASS)) {
     let outcome: "deleted" | "already-gone";
     try {
       outcome = await deps.purger.deleteFile(

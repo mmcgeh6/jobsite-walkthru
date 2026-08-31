@@ -382,7 +382,22 @@ export async function archiveWalkthrough(
       });
     } catch (err) {
       log.warn(
-        { err, jobId: subject.jobId, reportId: subject.reportId, dropboxPath },
+        {
+          err,
+          jobId: subject.jobId,
+          reportId: subject.reportId,
+          dropboxPath,
+          // THE FENCE, not only the path, and this is the one branch where that
+          // distinction is the whole recovery. By this line the bytes are in the
+          // client's Dropbox and no row names them, so nothing automated will
+          // ever remove that file: the purge addresses a file by its id and
+          // refuses a path outright. An operator cleaning up by hand needs the
+          // id and the namespace, and this log line is the only place either
+          // will ever exist.
+          dropboxId: uploaded.id,
+          dropboxRev: uploaded.rev,
+          dropboxPathRoot: uploaded.pathRoot,
+        },
         "a walkthrough reached the client's Dropbox but could not be recorded; the file is there and nothing else names it",
       );
       return "failed";

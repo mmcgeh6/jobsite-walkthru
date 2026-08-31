@@ -1000,7 +1000,7 @@ class DropboxRestUploader implements DropboxUploader {
     // By SHAPE, not by a list of tags. See `DropboxRowError`.
     if (tag.startsWith("path_lookup/") || tag.startsWith("path_write/")) {
       throw new DropboxRowError(
-        `Dropbox refused to remove the archived walkthrough id:${fileId}: ` +
+        `Dropbox refused to remove the archived walkthrough ${fileId}: ` +
           `${tag}. This is a property of that object, so the rest of the pass ` +
           `continues.`,
       );

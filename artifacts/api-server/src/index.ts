@@ -139,9 +139,9 @@ app.listen(port, (err) => {
   startOrphanSweep();
 
   // Retention on the walkthroughs already filed in the client's account. Its
-  // own start for the same reason as the three above, and it starts a timer
-  // without running a pass: see `startWalkthroughPurge`. Ships disarmed, so
-  // this deploys the code and removes nothing until somebody sets
+  // own start for the same reason as the three above. It schedules the timer
+  // and then runs one pass immediately: see `startWalkthroughPurge`. Ships
+  // disarmed, so that pass rehearses and removes nothing until somebody sets
   // WALKTHROUGH_PURGE_DELETE in the dashboard.
   startWalkthroughPurge();
 

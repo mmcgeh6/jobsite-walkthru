@@ -137,11 +137,12 @@ services:
         # the reports folder and has no business receiving raw footage.
         #
         # CHANGING THIS STOPS RETENTION. The purge compares each archive row's
-        # recorded path against this value and, on a mismatch, deletes nothing at
-        # all and logs an error rather than skipping rows one at a time. That is
-        # deliberate: rows skipped individually would fill the pass's window for
-        # ever. If this folder is moved, the walkthroughs filed under the old one
-        # need moving with it or removing by hand.
+        # recorded path against this value. If EVERY expired row sits outside
+        # this folder the pass deletes nothing and logs an error, because the
+        # configuration has moved rather than the rows being wrong. If only SOME
+        # do, those are skipped and named as strays and the rest are still
+        # purged. Either way the walkthroughs filed under the old folder need
+        # moving with it or removing by hand: nothing here will find them again.
         sync: false
       - key: WALKTHROUGH_PURGE_DELETE
         # THE SWITCH FOR REMOVING ARCHIVED WALKTHROUGHS, and unset is the shipped
