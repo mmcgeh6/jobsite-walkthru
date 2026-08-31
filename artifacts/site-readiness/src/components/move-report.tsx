@@ -43,6 +43,15 @@ const REFUSAL_COPY: Record<string, string> = {
   project_gone:
     "That jobsite no longer exists. Refresh to see the current list, then pick again.",
   same_project: "This report is already filed under that jobsite.",
+  // KEPT, though this build's server never sends it. The API dropped the value
+  // in 0.24.0, and during the changeover an OLD server is still answering a NEW
+  // bundle. Without an entry the reason falls through to UNKNOWN_REFUSAL, which
+  // says "we could not confirm whether the report moved" for a refusal that
+  // moved nothing and confirmed exactly that. The generic sentence is the right
+  // answer for a reason nobody has heard of; it is the wrong one for a reason
+  // this bundle is old enough to remember.
+  already_delivered:
+    "Dropbox already has this report, and this version of the app cannot re-file it. Nothing changed. Reload the page and try again.",
   delivery_backing_off:
     "This report's last delivery failed and it is waiting to try again. " +
     "Nothing changed. Re-file it once the delivery has settled.",
