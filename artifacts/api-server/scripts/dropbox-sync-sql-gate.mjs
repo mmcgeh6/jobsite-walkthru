@@ -352,7 +352,8 @@ const PURGE_EXPIRED = `
     from "walkthrough_archives"
    where ("walkthrough_archives"."archived_at" < $1
      and "walkthrough_archives"."purged_at" is null
-     and "walkthrough_archives"."dropbox_id" is not null
+     and "walkthrough_archives"."dropbox_id" like 'id:%'
+     and "walkthrough_archives"."dropbox_rev" is not null
      and "walkthrough_archives"."dropbox_path_root" is not distinct from $2)
    order by "walkthrough_archives"."archived_at"
    limit $3`;
@@ -363,6 +364,8 @@ const PURGE_UNFENCED = `
    where ("walkthrough_archives"."archived_at" < $1
      and "walkthrough_archives"."purged_at" is null
      and ("walkthrough_archives"."dropbox_id" is null
+       or "walkthrough_archives"."dropbox_id" not like 'id:%'
+       or "walkthrough_archives"."dropbox_rev" is null
        or "walkthrough_archives"."dropbox_path_root" is distinct from $2))`;
 
 const PURGE_MARK = `
@@ -370,6 +373,8 @@ const PURGE_MARK = `
    where ("walkthrough_archives"."id" = $2
      and "walkthrough_archives"."dropbox_path" = $3
      and "walkthrough_archives"."dropbox_id" = $4
+     and "walkthrough_archives"."dropbox_rev" = $5
+     and "walkthrough_archives"."dropbox_path_root" is not distinct from $6
      and "walkthrough_archives"."purged_at" is null)
    returning "id"`;
 
@@ -812,8 +817,8 @@ section("0. the statements here still match the ones the server runs");
   // test, it silently widens what gets deleted from the client's account.
   const purgeFragments = [
     [
-      "purge: the fence, so a row with no Dropbox file id is never addressed",
-      "isNotNull(walkthroughArchivesTable.dropboxId)",
+      "purge: the id SHAPE is in the WHERE, so a malformed one cannot wedge the window",
+      "dropboxId} like 'id:%'",
     ],
     [
       "purge: the namespace, so a file id is only used where it was created",
@@ -835,6 +840,14 @@ section("0. the statements here still match the ones the server runs");
     [
       "purge: the mark is fenced on the fence itself",
       "eq(walkthroughArchivesTable.dropboxId, row.dropboxId),",
+    ],
+    [
+      "purge: the revision is required, so a delete always sends parent_rev",
+      "isNotNull(walkthroughArchivesTable.dropboxRev)",
+    ],
+    [
+      "purge: the mark is fenced on the revision too",
+      "eq(walkthroughArchivesTable.dropboxRev, row.dropboxRev),",
     ],
     [
       "purge: the mark reports what it changed, so a lost mark is visible",
@@ -4262,25 +4275,38 @@ section(
   // exactly one of them. Naming them by what they ARE rather than by number,
   // because the assertions below read as sentences that way.
   const rows = [
-    // id, archived_at, dropbox_id, path_root, purged_at
-    ["expired-fenced-ours", "2026-01-01", "id:aaa", ROOT, null],
-    ["expired-fenced-ours-older", "2025-06-01", "id:bbb", ROOT, null],
-    ["inside-retention", "2026-08-30", "id:ccc", ROOT, null],
-    ["expired-unfenced", "2026-01-01", null, ROOT, null],
-    ["expired-other-namespace", "2026-01-01", "id:ddd", OTHER, null],
-    ["expired-already-purged", "2026-01-01", "id:eee", ROOT, "2026-02-01"],
-    ["expired-null-namespace", "2026-01-01", "id:fff", null, null],
+    // name, archived_at, dropbox_id, dropbox_rev, path_root, purged_at
+    ["expired-fenced-ours", "2026-01-01", "id:aaa", "rev1", ROOT, null],
+    ["expired-fenced-ours-older", "2025-06-01", "id:bbb", "rev2", ROOT, null],
+    ["inside-retention", "2026-08-30", "id:ccc", "rev3", ROOT, null],
+    ["expired-unfenced", "2026-01-01", null, null, ROOT, null],
+    // A malformed id is refused in SQL rather than by the client, because a row
+    // the client refuses returns at the head of the ordering on every tick.
+    ["expired-malformed-id", "2026-01-01", "/Videos/a.mov", "rev4", ROOT, null],
+    // An id with no revision would delete whatever is at that id now, and
+    // recursively if it names a folder.
+    ["expired-no-revision", "2026-01-01", "id:ggg", null, ROOT, null],
+    ["expired-other-namespace", "2026-01-01", "id:ddd", "rev5", OTHER, null],
+    [
+      "expired-already-purged",
+      "2026-01-01",
+      "id:eee",
+      "rev6",
+      ROOT,
+      "2026-02-01",
+    ],
+    ["expired-null-namespace", "2026-01-01", "id:fff", "rev7", null, null],
   ];
-  for (const [name, at, id, root, purged] of rows) {
+  for (const [name, at, id, rev, root, purged] of rows) {
     await q(
       `INSERT INTO walkthrough_archives
-         (job_id, report_id, dropbox_path, size_bytes, dropbox_id, dropbox_path_root, archived_at, purged_at)
-       VALUES (1, 1, $1, 100, $2, $3, $4::timestamp, $5::timestamp)`,
-      [`/Videos/${name}.mov`, id, root, at, purged],
+         (job_id, report_id, dropbox_path, size_bytes, dropbox_id, dropbox_rev, dropbox_path_root, archived_at, purged_at)
+       VALUES (1, 1, $1, 100, $2, $3, $4, $5::timestamp, $6::timestamp)`,
+      [`/Videos/${name}.mov`, id, rev, root, at, purged],
     );
   }
 
-  const selected = await q(PURGE_EXPIRED, [CUT, ROOT, 500]);
+  const selected = await q(PURGE_EXPIRED, [CUT, ROOT, 5000]);
   const names = selected.rows.map((r) =>
     String(r.dropbox_path).replace("/Videos/", "").replace(".mov", ""),
   );
@@ -4299,7 +4325,7 @@ section(
   // `IS NOT DISTINCT FROM $2` does with a null parameter, and `= NULL` would
   // match nothing at all, which reads as "no walkthrough has expired" rather
   // than as an error. Null is what the root resolves to on a personal account.
-  const nullRoot = await q(PURGE_EXPIRED, [CUT, null, 500]);
+  const nullRoot = await q(PURGE_EXPIRED, [CUT, null, 5000]);
   check(
     "purge: a null namespace matches the rows recorded with a null namespace",
     nullRoot.rows.length === 1 &&
@@ -4308,27 +4334,28 @@ section(
   );
 
   const unfenced = await q(PURGE_UNFENCED, [CUT, ROOT]);
+  // Unfenced, malformed id, no revision, foreign namespace, and the
+  // null-namespace row (which is a different namespace from ROOT). Five.
   check(
-    "purge: the unreachable count is the unfenced row plus the foreign-namespace ones",
-    Number(unfenced.rows[0].count) === 3,
+    "purge: the unreachable count is every expired row the window refuses",
+    Number(unfenced.rows[0].count) === 5,
     `got ${unfenced.rows[0].count}`,
   );
 
   const target = selected.rows[0];
-  const marked = await q(PURGE_MARK, [
+  const markArgs = (row, over = {}) => [
     "2026-08-31T00:00:00Z",
-    target.id,
-    target.dropbox_path,
-    target.dropbox_id,
-  ]);
+    over.id ?? row.id,
+    over.path ?? row.dropbox_path,
+    over.dropboxId ?? row.dropbox_id,
+    over.rev ?? row.dropbox_rev,
+    "root" in over ? over.root : row.dropbox_path_root,
+  ];
+
+  const marked = await q(PURGE_MARK, markArgs(target));
   check("purge: the mark stamps exactly one row", marked.rows.length === 1);
 
-  const again = await q(PURGE_MARK, [
-    "2026-08-31T00:00:00Z",
-    target.id,
-    target.dropbox_path,
-    target.dropbox_id,
-  ]);
+  const again = await q(PURGE_MARK, markArgs(target));
   check(
     "purge: a second mark of the same row changes nothing",
     again.rows.length === 0,
@@ -4338,23 +4365,19 @@ section(
   // delivery sweeper: an id alone does not prove this is the row the pass acted
   // on, because the row can change under a pass that already read it.
   const moved = selected.rows[1];
-  const wrongPath = await q(PURGE_MARK, [
-    "2026-08-31T00:00:00Z",
-    moved.id,
-    "/Videos/somebody-renamed-this.mov",
-    moved.dropbox_id,
-  ]);
+  const wrongPath = await q(
+    PURGE_MARK,
+    markArgs(moved, { path: "/Videos/somebody-renamed-this.mov" }),
+  );
   check(
     "purge: a row whose path changed since selection is not stamped",
     wrongPath.rows.length === 0,
   );
 
-  const wrongFence = await q(PURGE_MARK, [
-    "2026-08-31T00:00:00Z",
-    moved.id,
-    moved.dropbox_path,
-    "id:not-the-one-selected",
-  ]);
+  const wrongFence = await q(
+    PURGE_MARK,
+    markArgs(moved, { dropboxId: "id:not-the-one-selected" }),
+  );
   check(
     "purge: a row whose Dropbox id changed since selection is not stamped",
     wrongFence.rows.length === 0,
@@ -4363,18 +4386,25 @@ section(
   // A POSITIVE CONTROL on the two refusals above: the same row, with the values
   // it was actually selected with, does stamp. Without this a mark that refused
   // everything would pass both.
-  const rightValues = await q(PURGE_MARK, [
-    "2026-08-31T00:00:00Z",
-    moved.id,
-    moved.dropbox_path,
-    moved.dropbox_id,
-  ]);
+  const wrongRev = await q(PURGE_MARK, markArgs(moved, { rev: "rev-stale" }));
+  check(
+    "purge: a row whose revision changed since selection is not stamped",
+    wrongRev.rows.length === 0,
+  );
+
+  const wrongRoot = await q(PURGE_MARK, markArgs(moved, { root: OTHER }));
+  check(
+    "purge: a row whose namespace changed since selection is not stamped",
+    wrongRoot.rows.length === 0,
+  );
+
+  const rightValues = await q(PURGE_MARK, markArgs(moved));
   check(
     "purge: the row does stamp when both fences match",
     rightValues.rows.length === 1,
   );
 
-  const after = await q(PURGE_EXPIRED, [CUT, ROOT, 500]);
+  const after = await q(PURGE_EXPIRED, [CUT, ROOT, 5000]);
   check(
     "purge: a stamped row leaves the window",
     after.rows.length === 0,

@@ -10,6 +10,7 @@ function result(over: Partial<PurgeResult> = {}): PurgeResult {
     wouldDelete: [],
     unfenced: 0,
     rowFailures: [],
+    strays: [],
     folderMismatch: false,
     stoppedEarly: false,
     lostMarks: 0,

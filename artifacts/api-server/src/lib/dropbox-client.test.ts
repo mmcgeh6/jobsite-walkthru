@@ -2660,7 +2660,7 @@ describe("deleteFile", () => {
   // "omits the revision" case needs to pass exactly that.
   const call = (
     responses: Parameters<typeof fakeFetch>[0],
-    { rev }: { rev?: string } = { rev: "rev-1" },
+    { rev }: { rev: string } = { rev: "rev-1" },
   ) => {
     const { impl, calls } = fakeFetch(responses);
     const client = createDropboxClient(CREDS, { fetchImpl: impl });
@@ -2687,11 +2687,22 @@ describe("deleteFile", () => {
     });
   });
 
-  it("omits the revision when there is none", async () => {
-    const { calls, promise } = call([tokenOk(), accountOk(), deleted()], {});
+  /**
+   * THE REVISION IS REQUIRED. Without `parent_rev` the delete removes whatever
+   * is at that id now, and `delete_v2` is recursive on a folder, which a
+   * Dropbox id can name. An earlier version made it optional, which left both
+   * open for any archive row whose revision was null.
+   */
+  it("always sends parent_rev", async () => {
+    const { calls, promise } = call([tokenOk(), accountOk(), deleted()], {
+      rev: "rev-9",
+    });
     await promise;
     const del = calls.find((c) => c.url.includes("files/delete_v2"))!;
-    expect(JSON.parse(String(del.body))).toEqual({ path: "id:file7" });
+    expect(JSON.parse(String(del.body))).toEqual({
+      path: "id:file7",
+      parent_rev: "rev-9",
+    });
   });
 
   /**
@@ -2795,6 +2806,25 @@ describe("deleteFile", () => {
   ])("treats %s as a failure of that row alone", async (tag, status) => {
     const { promise } = call([tokenOk(), accountOk(), refusal(status, tag)]);
     await expect(promise).rejects.toThrow(DropboxRowError);
+  });
+
+  /**
+   * THE ONE CARVE-OUT IN THE SHAPE RULE, and it needs its own case because the
+   * nested spelling is the one Dropbox actually sends. `too_many_write_operations`
+   * lives under `path_write/` in Dropbox's own union but is documented as an
+   * account-level retry condition, so classifying it by shape alone would let
+   * the purge carry on and spend the rest of its window against an account that
+   * has just asked it to slow down.
+   */
+  it("treats a nested too_many_write_operations as an account failure", async () => {
+    const { promise } = call([
+      tokenOk(),
+      accountOk(),
+      refusal(409, "path_write/too_many_write_operations/..."),
+    ]);
+    const err = await promise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DropboxSyncError);
+    expect(err).not.toBeInstanceOf(DropboxRowError);
   });
 
   it.each([

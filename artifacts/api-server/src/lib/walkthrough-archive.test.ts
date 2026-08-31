@@ -194,7 +194,7 @@ describe("archiveWalkthrough", () => {
     await withVideoFile(async (videoPath) => {
       const calls: string[] = [];
       const upload = uploaderSpy(calls);
-      const record = vi.fn(async () => {
+      const record = vi.fn(async (_row: unknown) => {
         calls.push("record");
       });
 
@@ -213,6 +213,19 @@ describe("archiveWalkthrough", () => {
       // check passes for record-before-upload, which is the variant that
       // records footage the client does not have.
       expect(calls).toEqual(["ensureFolder", "uploadLargeFile", "record"]);
+
+      // THE FENCE IS RECORDED, and asserted field by field rather than trusted
+      // to a docblock. The retention purge deletes by `dropbox_id` and refuses
+      // a row without one, so swapping the id and the rev, or dropping the path
+      // root, produces a row that is unpurgeable or addressed in the wrong
+      // account. Every one of those mutations survived until this assertion
+      // existed, because the success check read only the job, report, path and
+      // size.
+      expect(record.mock.calls[0]![0]).toMatchObject({
+        dropboxId: "id:abc123",
+        dropboxRev: "0123456789ab",
+        dropboxPathRoot: '{".tag":"root","root":"3232789171"}',
+      });
       expect(record).toHaveBeenCalledWith(
         expect.objectContaining({
           jobId: 9,

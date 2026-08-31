@@ -28,9 +28,14 @@ import type { ExpiredArchive } from "./walkthrough-purge";
  *
  *   - `archived_at < cutoff`: the retention itself.
  *   - `purged_at IS NULL`: not already done.
- *   - `dropbox_id IS NOT NULL`: the fence. Rows written before the id column
- *     existed can never be addressed safely and are excluded rather than
- *     deleted by path.
+ *   - `dropbox_id LIKE 'id:%'` and `dropbox_rev IS NOT NULL`: the fence, BOTH
+ *     halves. Rows written before these columns existed can never be addressed
+ *     safely and are excluded rather than deleted by path. The SHAPE of the id
+ *     is checked here rather than only in the client: the client refuses a
+ *     malformed one as a failure of that row, and a row that fails after the
+ *     window is drawn comes back at the head of it on every tick for ever. The
+ *     revision is required because `delete_v2` without `parent_rev` will remove
+ *     whatever is at that id now, including a folder, recursively.
  *   - `dropbox_path_root IS NOT DISTINCT FROM $root`: written under the same
  *     Dropbox namespace this session resolves. A file id means nothing in
  *     another namespace, and an `id:` delete there answers `not_found`, which
@@ -52,13 +57,15 @@ export function expiredArchiveQuery(
       dropboxPath: walkthroughArchivesTable.dropboxPath,
       dropboxId: walkthroughArchivesTable.dropboxId,
       dropboxRev: walkthroughArchivesTable.dropboxRev,
+      dropboxPathRoot: walkthroughArchivesTable.dropboxPathRoot,
     })
     .from(walkthroughArchivesTable)
     .where(
       and(
         lt(walkthroughArchivesTable.archivedAt, cutoff),
         isNull(walkthroughArchivesTable.purgedAt),
-        isNotNull(walkthroughArchivesTable.dropboxId),
+        sql`${walkthroughArchivesTable.dropboxId} like 'id:%'`,
+        isNotNull(walkthroughArchivesTable.dropboxRev),
         sql`${walkthroughArchivesTable.dropboxPathRoot} is not distinct from ${pathRoot}`,
       ),
     )
@@ -98,7 +105,10 @@ export function unfencedArchiveCountQuery(
         // EITHER condition makes a row unreachable, so this is an OR. Anded, a
         // row with no id under the current namespace would be counted as fine
         // here and excluded by the select above, making it invisible both ways.
-        sql`(${walkthroughArchivesTable.dropboxId} is null or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from ${pathRoot})`,
+        sql`(${walkthroughArchivesTable.dropboxId} is null
+          or ${walkthroughArchivesTable.dropboxId} not like 'id:%'
+          or ${walkthroughArchivesTable.dropboxRev} is null
+          or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from ${pathRoot})`,
       ),
     );
 }
@@ -130,6 +140,14 @@ export function markPurgedQuery(row: ExpiredArchive, at: Date) {
         eq(walkthroughArchivesTable.id, row.id),
         eq(walkthroughArchivesTable.dropboxPath, row.dropboxPath),
         eq(walkthroughArchivesTable.dropboxId, row.dropboxId),
+        // THE REVISION AND THE NAMESPACE TOO, because both are inputs to the
+        // selection and to the delete. An earlier version fenced on the path
+        // and the id only, and the docblock still claimed "everything that
+        // selected it": a row whose namespace changed between the select and
+        // the mark would be stamped on the strength of a `not_found` that was
+        // answered about a different account.
+        eq(walkthroughArchivesTable.dropboxRev, row.dropboxRev),
+        sql`${walkthroughArchivesTable.dropboxPathRoot} is not distinct from ${row.dropboxPathRoot}`,
         isNull(walkthroughArchivesTable.purgedAt),
       ),
     )
@@ -147,9 +165,9 @@ export async function selectExpiredArchives(
   // a future edit that drops the clause fails here instead of handing
   // `id:null` to a delete.
   return rows.map((row) => {
-    if (row.dropboxId === null) {
+    if (row.dropboxId === null || row.dropboxRev === null) {
       throw new Error(
-        "the expired-archive window returned a row with no Dropbox id; its fence clause has been removed",
+        "the expired-archive window returned a row with no Dropbox id or revision; its fence clause has been removed",
       );
     }
     return {
@@ -157,6 +175,7 @@ export async function selectExpiredArchives(
       dropboxPath: row.dropboxPath,
       dropboxId: row.dropboxId,
       dropboxRev: row.dropboxRev,
+      dropboxPathRoot: row.dropboxPathRoot,
     };
   });
 }

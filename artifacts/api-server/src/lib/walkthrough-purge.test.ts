@@ -4,6 +4,7 @@ import { DropboxSyncError } from "./dropbox-sync-runner";
 import {
   DEFAULT_RETENTION_DAYS,
   MAX_DELETES_PER_PASS,
+  MAX_ROWS_READ_PER_PASS,
   MIN_ARMED_RETENTION_DAYS,
   PURGE_INTERVAL_MS,
   pathIsInsideVideoFolder,
@@ -29,6 +30,7 @@ function row(id: number, name = `clip-${id}`): ExpiredArchive {
     dropboxPath: `${VIDEO_FOLDER}/willow-bend-4/${name}.mov`,
     dropboxId: `id:file${id}`,
     dropboxRev: `rev${id}`,
+    dropboxPathRoot: ROOT,
   };
 }
 
@@ -255,7 +257,10 @@ describe("purgeExpiredWalkthroughs", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]!.cutoff.toISOString()).toBe("2026-08-01T12:00:00.000Z");
     expect(seen[0]!.root).toBe(ROOT);
-    expect(seen[0]!.limit).toBe(MAX_DELETES_PER_PASS);
+    // The READ limit, which is deliberately far wider than the delete limit so
+    // a refusal judged in JavaScript cannot fill the window.
+    expect(seen[0]!.limit).toBe(MAX_ROWS_READ_PER_PASS);
+    expect(MAX_ROWS_READ_PER_PASS).toBeGreaterThan(MAX_DELETES_PER_PASS);
   });
 
   /**
@@ -309,12 +314,17 @@ describe("purgeExpiredWalkthroughs", () => {
     expect(result.deleted).toEqual([row(7).dropboxPath]);
   });
 
-  it("sends no revision when the row has none", async () => {
-    const d = deps({
-      selectExpired: async () => [{ ...row(7), dropboxRev: null }],
-    });
+  /**
+   * The revision is not optional. Without `parent_rev` a delete removes
+   * whatever is at that id NOW, and `delete_v2` is recursive on a folder, which
+   * a Dropbox id can name. The window excludes a row with a null revision in
+   * SQL, so this asserts the value reaches the call rather than that a missing
+   * one is tolerated.
+   */
+  it("always sends the recorded revision", async () => {
+    const d = deps({ selectExpired: async () => [row(7)] });
     await purgeExpiredWalkthroughs(d);
-    expect(d.deleteFile.mock.calls[0]![1]).toBeUndefined();
+    expect(d.deleteFile.mock.calls[0]![1]).toBe("rev7");
   });
 
   it("marks a row purged only after the delete succeeded", async () => {
@@ -387,17 +397,67 @@ describe("purgeExpiredWalkthroughs", () => {
 
   describe("the folder moving", () => {
     /**
-     * A PASS-LEVEL STOP, not a per-row skip, and the distinction is the whole
-     * point. The pass reads a window ordered by age with a limit, so rows
-     * skipped one at a time would fill that window on every tick for ever and
-     * nothing behind them would ever run again.
+     * SOME rows outside the folder are bad ROWS, not a moved folder, and
+     * stopping on the first one let a single corrupt row hold retention up for
+     * ever. That is a worse wedge than the one the pass-level stop was added to
+     * avoid, so they are skipped, counted and named, and the valid rows behind
+     * them are still done in the same pass.
      */
-    it("deletes nothing when a row sits outside the configured folder", async () => {
+    it("skips a stray row and still purges the valid ones", async () => {
       const d = deps({
         selectExpired: async () => [
           { ...row(1), dropboxPath: "/Old Videos/willow-4/a.mov" },
           row(2),
           row(3),
+        ],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+
+      expect(result.folderMismatch).toBe(false);
+      expect(result.strays).toEqual(["/Old Videos/willow-4/a.mov"]);
+      expect(result.deleted).toEqual([row(2).dropboxPath, row(3).dropboxPath]);
+      expect(d.deleteFile).toHaveBeenCalledTimes(2);
+      // The stray is never stamped: nothing was deleted for it.
+      expect(
+        d.markPurged.mock.calls.map((call) => (call[0] as ExpiredArchive).id),
+      ).toEqual([2, 3]);
+    });
+
+    /**
+     * The read is deliberately far wider than the delete limit, so refusals
+     * judged in JavaScript cannot fill the window and starve the rows behind
+     * them. Asserted by driving more strays than the delete limit would allow
+     * through, and watching valid rows still get their turn.
+     */
+    it("does not let strays consume the delete budget", async () => {
+      const strays = Array.from({ length: 5 }, (_, i) => ({
+        ...row(100 + i),
+        dropboxPath: `/Old Videos/x-${i}.mov`,
+      }));
+      const d = deps({
+        selectExpired: async () => [...strays, row(1), row(2)],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.strays).toHaveLength(5);
+      expect(result.deleted).toEqual([row(1).dropboxPath, row(2).dropboxPath]);
+    });
+
+    /**
+     * A PASS-LEVEL STOP, not a per-row skip, and the distinction is the whole
+     * point. The pass reads a window ordered by age with a limit, so rows
+     * skipped one at a time would fill that window on every tick for ever and
+     * nothing behind them would ever run again.
+     */
+    /**
+     * EVERY row outside the folder is a moved configuration, not N bad rows,
+     * and the right response is to stop rather than to skip: whatever the new
+     * folder is, nothing in this population belongs to it.
+     */
+    it("deletes nothing when every row sits outside the configured folder", async () => {
+      const d = deps({
+        selectExpired: async () => [
+          { ...row(1), dropboxPath: "/Old Videos/willow-4/a.mov" },
+          { ...row(2), dropboxPath: "/Old Videos/willow-4/b.mov" },
         ],
       });
       const result = await purgeExpiredWalkthroughs(d);
@@ -407,9 +467,18 @@ describe("purgeExpiredWalkthroughs", () => {
       expect(result.deleted).toEqual([]);
     });
 
-    // The stray need not be first. A check that only looked at the head of the
-    // window would delete every row before it.
-    it("stops even when the stray row is not the oldest", async () => {
+    // An empty window is not a moved folder. Reporting one would fire the alarm
+    // on every quiet pass, which is how an alarm stops being read.
+    it("does not report a mismatch when there is nothing to purge", async () => {
+      const result = await purgeExpiredWalkthroughs(
+        deps({ selectExpired: async () => [] }),
+      );
+      expect(result.folderMismatch).toBe(false);
+    });
+
+    // A report PDF among the rows is a stray, never something to delete. The
+    // check must look at every row rather than the head of the window.
+    it("never deletes a row that names the reports folder", async () => {
       const d = deps({
         selectExpired: async () => [
           row(1),
@@ -417,8 +486,9 @@ describe("purgeExpiredWalkthroughs", () => {
         ],
       });
       const result = await purgeExpiredWalkthroughs(d);
-      expect(result.folderMismatch).toBe(true);
-      expect(d.deleteFile).not.toHaveBeenCalled();
+      expect(result.strays).toEqual(["/Site Visits/willow-4/report-7.pdf"]);
+      expect(d.deleteFile).toHaveBeenCalledTimes(1);
+      expect(d.deleteFile.mock.calls[0]![0]).toBe(row(1).dropboxId);
     });
 
     // A POSITIVE CONTROL: the same shape, in the folder, does get deleted. A
@@ -509,6 +579,43 @@ describe("purgeExpiredWalkthroughs", () => {
 
   describe("the deadline", () => {
     /**
+     * A DEADLINE PER DELETE, not one budget for the pass. An earlier version
+     * built one signal outside the loop, so the constant documented as "how
+     * long one delete may take" was really the whole pass's budget: a few slow
+     * successes exhausted it and the next row aborted instantly.
+     *
+     * Driven with THREE rows each taking most of the deadline. Under one shared
+     * signal the third would abort; under a signal each, all three finish. A
+     * single-row test cannot tell the two apart, which is why the earlier one
+     * did not.
+     */
+    it("gives every delete its own deadline", async () => {
+      const d = deps({
+        deadlineMs: 60,
+        purger: {
+          currentPathRoot: async () => ROOT,
+          deleteFile: async (
+            _id: string,
+            _rev: string,
+            signal: AbortSignal,
+          ) => {
+            await new Promise((resolve, reject) => {
+              signal.addEventListener("abort", () =>
+                reject(signal.reason as Error),
+              );
+              setTimeout(resolve, 40);
+            });
+            return "deleted";
+          },
+        },
+        selectExpired: async () => [row(1), row(2), row(3)],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.stoppedEarly).toBe(false);
+      expect(result.deleted).toHaveLength(3);
+    });
+
+    /**
      * THE BOUND IS DRIVEN, not inspected. Asserting the argument is an
      * AbortSignal that is not yet aborted is true of a fresh controller that
      * will never fire, which is exactly the mutation a battery substitutes.
@@ -539,6 +646,82 @@ describe("purgeExpiredWalkthroughs", () => {
       expect(result.deleted).toEqual([]);
       expect(d.markPurged).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("a fault, as opposed to an outcome", () => {
+  /**
+   * The pass reports Dropbox failures and the deadline as outcomes, and lets
+   * anything else out to the boot wrapper. A `TypeError` reported as "could not
+   * reach Dropbox" is the swallowing this module's docblock says it does not
+   * do, and it would look identical to a healthy pass that found nothing.
+   */
+  it("lets a programming error out rather than reporting it as a Dropbox failure", async () => {
+    const d = deps({
+      purger: {
+        currentPathRoot: async () => ROOT,
+        deleteFile: async () => {
+          throw new TypeError("cannot read properties of undefined");
+        },
+      },
+      selectExpired: async () => [row(1)],
+    });
+    await expect(purgeExpiredWalkthroughs(d)).rejects.toThrow(TypeError);
+  });
+
+  // A POSITIVE CONTROL: a Dropbox failure in the same position is still an
+  // outcome. Without it, a pass that rethrew everything would pass the above.
+  it("still reports a Dropbox failure as an outcome", async () => {
+    const d = deps({
+      purger: {
+        currentPathRoot: async () => ROOT,
+        deleteFile: async () => {
+          throw new DropboxSyncError("Dropbox 503", "transient");
+        },
+      },
+      selectExpired: async () => [row(1)],
+    });
+    const result = await purgeExpiredWalkthroughs(d);
+    expect(result.stoppedEarly).toBe(true);
+  });
+});
+
+describe("a rejected retention value", () => {
+  /**
+   * Falling back silently turns `30d`, a plausible typo, into a one-year purge
+   * that finds nothing and reports a clean pass. The fallback is right; being
+   * quiet about it is not.
+   */
+  it("says so rather than quietly using the default", async () => {
+    const errors: string[] = [];
+    await purgeExpiredWalkthroughs(
+      deps({
+        env: { WALKTHROUGH_RETENTION_DAYS: "30d" },
+        log: {
+          ...silentLog,
+          error: ((_fields: unknown, msg: string) => {
+            errors.push(msg);
+          }) as unknown as typeof silentLog.error,
+        },
+      }),
+    );
+    expect(errors.join(" ")).toContain("WALKTHROUGH_RETENTION_DAYS");
+  });
+
+  it("says nothing when the value is usable", async () => {
+    const errors: string[] = [];
+    await purgeExpiredWalkthroughs(
+      deps({
+        env: { WALKTHROUGH_RETENTION_DAYS: "90" },
+        log: {
+          ...silentLog,
+          error: ((_fields: unknown, msg: string) => {
+            errors.push(msg);
+          }) as unknown as typeof silentLog.error,
+        },
+      }),
+    );
+    expect(errors).toEqual([]);
   });
 });
 

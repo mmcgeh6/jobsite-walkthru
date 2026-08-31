@@ -1,4 +1,5 @@
 import { DropboxRowError } from "./dropbox-client";
+import { DropboxSyncError } from "./dropbox-sync-runner";
 import {
   normaliseDropboxFolder,
   type WalkthroughArchiveDestination,
@@ -39,7 +40,7 @@ export interface WalkthroughPurger {
   currentPathRoot(signal: AbortSignal): Promise<string | null>;
   deleteFile(
     fileId: string,
-    parentRev: string | undefined,
+    parentRev: string,
     signal: AbortSignal,
   ): Promise<"deleted" | "already-gone">;
 }
@@ -112,14 +113,48 @@ export const PURGE_DEADLINE_MS = 30_000;
  */
 export const MAX_DELETES_PER_PASS = 500;
 
+/**
+ * How many expired rows one pass READS, as opposed to how many it deletes.
+ *
+ * The two are separate, and that separation is what keeps a refusal from
+ * wedging the queue. Containment cannot be expressed in SQL, because it needs
+ * the archiver's NFC-and-case normalisation, so it is judged in JavaScript
+ * after the read. If the read were capped at the delete limit, a handful of
+ * corrupt rows at the head of the ordering would fill the window on every tick
+ * and nothing behind them would ever be reached: the exact failure that moving
+ * every other refusal into the WHERE clause exists to prevent.
+ *
+ * Reading wider costs one query over a table that gains a row per walkthrough,
+ * so the cap is really only here so a corrupted table cannot make one pass
+ * unbounded in memory.
+ */
+export const MAX_ROWS_READ_PER_PASS = 5_000;
+
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether a rejection is the deadline firing rather than a fault.
+ *
+ * By NAME rather than by `instanceof DOMException`, because the reason an
+ * `AbortSignal.timeout` produces is a `TimeoutError` while an aborted fetch
+ * produces an `AbortError`, and both reach here through the same call.
+ */
+function isAbort(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err.name === "TimeoutError" || err.name === "AbortError")
+  );
+}
 
 /** One row, as the pass reads it. */
 export type ExpiredArchive = {
   id: number;
   dropboxPath: string;
   dropboxId: string;
-  dropboxRev: string | null;
+  dropboxRev: string;
+  dropboxPathRoot: string | null;
 };
 
 export type PurgeResult = {
@@ -134,6 +169,8 @@ export type PurgeResult = {
   unfenced: number;
   /** Rows Dropbox refused for a reason of their own. The pass continued. */
   rowFailures: string[];
+  /** Rows recorded outside the configured folder. Skipped, never deleted. */
+  strays: string[];
   /** The configured folder disagrees with the rows. The pass did nothing. */
   folderMismatch: boolean;
   /** An account-wide failure ended the pass early. */
@@ -154,6 +191,8 @@ export type PurgeDeps = {
     pathRoot: string | null,
     limit: number,
   ) => Promise<ExpiredArchive[]>;
+  /** Bounds how many rows are READ, so a refusal cannot occupy the window. */
+  readLimit?: number;
   countUnfenced: (cutoff: Date, pathRoot: string | null) => Promise<number>;
   /** Returns whether a row was actually stamped. See `markPurged`'s fence. */
   markPurged: (row: ExpiredArchive, at: Date) => Promise<boolean>;
@@ -173,12 +212,35 @@ export type PurgeDeps = {
  * entirely on a bad variable would silently stop purging.
  */
 export function retentionDays(env: NodeJS.ProcessEnv): number {
+  return readRetention(env).days;
+}
+
+/**
+ * The retention, AND whether the value asked for was usable.
+ *
+ * Two returns rather than one, because falling back silently is the failure
+ * this repository documents about disarm variables in the other direction:
+ * `WALKTHROUGH_RETENTION_DAYS=30d` is a typo that turns a thirty day purge into
+ * a one year one, finds nothing expired, and reports a clean pass. The caller
+ * logs `rejected`, so the fallback is never mistaken for the setting.
+ */
+export function readRetention(env: NodeJS.ProcessEnv): {
+  days: number;
+  rejected: string | null;
+} {
   const raw = env["WALKTHROUGH_RETENTION_DAYS"];
-  if (raw === undefined || raw.trim() === "") return DEFAULT_RETENTION_DAYS;
-  if (!/^[0-9]+$/.test(raw.trim())) return DEFAULT_RETENTION_DAYS;
-  const days = Number(raw.trim());
-  if (!Number.isSafeInteger(days) || days < 1) return DEFAULT_RETENTION_DAYS;
-  return days;
+  if (raw === undefined || raw.trim() === "") {
+    return { days: DEFAULT_RETENTION_DAYS, rejected: null };
+  }
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed)) {
+    return { days: DEFAULT_RETENTION_DAYS, rejected: trimmed };
+  }
+  const days = Number(trimmed);
+  if (!Number.isSafeInteger(days) || days < 1) {
+    return { days: DEFAULT_RETENTION_DAYS, rejected: trimmed };
+  }
+  return { days, rejected: null };
 }
 
 /** Whether the configured retention is a value this pass may DELETE against. */
@@ -252,6 +314,7 @@ export async function purgeExpiredWalkthroughs(
     wouldDelete: [],
     unfenced: 0,
     rowFailures: [],
+    strays: [],
     folderMismatch: false,
     stoppedEarly: false,
     lostMarks: 0,
@@ -262,7 +325,14 @@ export async function purgeExpiredWalkthroughs(
   // against, and inventing one is how a guard becomes decoration.
   if (target === null) return result;
 
-  const days = retentionDays(env);
+  const retention = readRetention(env);
+  if (retention.rejected !== null) {
+    log.error(
+      { value: retention.rejected, using: retention.days },
+      "WALKTHROUGH_RETENTION_DAYS is not a positive whole number of days; falling back to the default rather than using it",
+    );
+  }
+  const days = retention.days;
   if (armed && !retentionIsUsableArmed(days)) {
     log.error(
       { days, floor: MIN_ARMED_RETENTION_DAYS },
@@ -271,7 +341,13 @@ export async function purgeExpiredWalkthroughs(
     return result;
   }
 
-  const signal = AbortSignal.timeout(deps.deadlineMs ?? PURGE_DEADLINE_MS);
+  // A DEADLINE PER CALL, not one for the pass. An earlier version created a
+  // single signal here and reused it for the namespace lookup and all 500
+  // deletes, so the constant documented as "how long one delete may take" was
+  // really a budget for the whole pass: a few slow successes exhausted it, and
+  // the next row aborted instantly and stopped the pass for six hours.
+  const deadlineMs = deps.deadlineMs ?? PURGE_DEADLINE_MS;
+  const deadline = () => AbortSignal.timeout(deadlineMs);
 
   // THE NAMESPACE, BEFORE ANY ROW IS BELIEVED. A Dropbox file id lives inside
   // one namespace, and an `id:` delete against the wrong one answers
@@ -281,33 +357,50 @@ export async function purgeExpiredWalkthroughs(
   // while every file sat untouched in the client's account. Rows written under
   // another root are excluded in SQL below, so this value is a filter rather
   // than an assertion.
-  const pathRoot = await deps.purger.currentPathRoot(signal);
+  const pathRoot = await deps.purger.currentPathRoot(deadline());
 
   const now = (deps.now ?? (() => new Date()))();
   const cutoff = new Date(now.getTime() - days * MS_PER_DAY);
 
-  const rows = await deps.selectExpired(cutoff, pathRoot, MAX_DELETES_PER_PASS);
+  const rows = await deps.selectExpired(
+    cutoff,
+    pathRoot,
+    deps.readLimit ?? MAX_ROWS_READ_PER_PASS,
+  );
   result.unfenced = await deps.countUnfenced(cutoff, pathRoot);
 
   if (rows.length === 0) return result;
 
-  // A PASS-LEVEL STOP, NOT A PER-ROW SKIP. If the configured folder has moved,
-  // every row is outside it, and skipping them one at a time would fill the
-  // ordered window with permanent refusals so nothing behind them ever ran
-  // again. One edited variable is also one fact to report, not N bad rows.
-  const stray = rows.find(
-    (row) => !pathIsInsideVideoFolder(target.videoFolder, row.dropboxPath),
+  // TWO DIFFERENT FAILURES, TOLD APART BY HOW MANY ROWS SHOW IT, because the
+  // right response to each is the opposite of the right response to the other.
+  //
+  // EVERY row outside the folder means the configuration moved out from under
+  // the population. Deleting nothing is correct, and carrying on row by row
+  // would be N confusing lines about one edited variable.
+  //
+  // SOME rows outside it means those rows are wrong, not the folder. An earlier
+  // version stopped the whole pass on the first one, which let a single corrupt
+  // row hold up retention for ever: a worse wedge than the one the pass-level
+  // stop was introduced to avoid. They are skipped, counted and named instead,
+  // and because the read above is far wider than the delete limit, skipping
+  // them does not cost the valid rows behind them their turn.
+  const inside = rows.filter((row) =>
+    pathIsInsideVideoFolder(target.videoFolder, row.dropboxPath),
   );
-  if (stray) {
+  result.strays = rows
+    .filter((row) => !inside.includes(row))
+    .map((row) => row.dropboxPath);
+
+  if (inside.length === 0 && rows.length > 0) {
     result.folderMismatch = true;
     log.error(
-      { videoFolder: target.videoFolder, recorded: stray.dropboxPath },
-      "an archived walkthrough sits outside the configured video folder, so the folder has moved or a row is not the archiver's; nothing was purged this pass",
+      { videoFolder: target.videoFolder, recorded: rows[0]?.dropboxPath },
+      "every archived walkthrough past its retention sits outside the configured video folder, so the folder has moved; nothing was purged this pass",
     );
     return result;
   }
 
-  for (const row of rows) {
+  for (const row of inside.slice(0, MAX_DELETES_PER_PASS)) {
     if (!armed) {
       result.wouldDelete.push(row.dropboxPath);
       continue;
@@ -317,8 +410,8 @@ export async function purgeExpiredWalkthroughs(
     try {
       outcome = await deps.purger.deleteFile(
         row.dropboxId,
-        row.dropboxRev ?? undefined,
-        signal,
+        row.dropboxRev,
+        deadline(),
       );
     } catch (err) {
       // A ROW FAILURE CONTINUES, AN ACCOUNT FAILURE STOPS, and the split is the
@@ -330,6 +423,17 @@ export async function purgeExpiredWalkthroughs(
         result.rowFailures.push(row.dropboxPath);
         continue;
       }
+      // ONLY A DROPBOX FAILURE OR THE DEADLINE IS AN OUTCOME. Anything else
+      // reaching here is a fault in this code, and reporting a `TypeError` as
+      // "could not reach Dropbox" is the swallowing the docblock above says
+      // this does not do; it goes to the boot wrapper, which logs it as the
+      // error it is.
+      //
+      // The deadline is on this side of the line rather than the other, and it
+      // was worth getting wrong once to see why: an abort IS "could not reach
+      // Dropbox in time", which is the outcome this branch exists to report,
+      // and it arrives as a DOMException rather than as anything of ours.
+      if (!(err instanceof DropboxSyncError) && !isAbort(err)) throw err;
       log.warn(
         { err, dropboxPath: row.dropboxPath },
         "could not reach Dropbox to purge an archived walkthrough; ending this pass",

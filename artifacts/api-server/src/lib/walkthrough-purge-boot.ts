@@ -46,6 +46,7 @@ function idlePass(): PurgeResult {
     wouldDelete: [],
     unfenced: 0,
     rowFailures: [],
+    strays: [],
     folderMismatch: false,
     stoppedEarly: false,
     lostMarks: 0,
@@ -165,6 +166,16 @@ export function reportPass(
     log.warn(
       { unfenced: result.unfenced },
       "archived walkthroughs are past their retention but carry no Dropbox file id, or were written under another namespace, so no pass can ever remove them; they need removing by hand",
+    );
+  }
+
+  if (result.strays.length > 0) {
+    log.error(
+      {
+        strays: result.strays.slice(0, MAX_NAMED_PATHS),
+        strayTotal: result.strays.length,
+      },
+      "archived walkthroughs are recorded outside the configured video folder and were skipped; nothing will ever purge them until somebody looks at those rows",
     );
   }
 

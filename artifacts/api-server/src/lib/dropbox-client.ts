@@ -885,9 +885,14 @@ class DropboxRestUploader implements DropboxUploader {
    * recursive. Every one of those is fine against an id and unsafe against a
    * path.
    *
-   * `parent_rev` is sent when the caller has one, so a delete refuses if the
-   * object changed since it was archived rather than removing whatever is there
-   * now.
+   * `parent_rev` is REQUIRED, not optional, and that is a second guard rather
+   * than a nicety. It makes Dropbox refuse if the object changed since it was
+   * archived, so a delete never removes whatever happens to be there now. It
+   * also means this can never remove a FOLDER: `delete_v2` is recursive on one,
+   * a Dropbox id can name one, and `parent_rev` is not valid for folder
+   * deletion, so a row carrying a folder id is refused rather than obeyed. An
+   * earlier version let the revision be undefined, which left both of those
+   * open for any row whose `dropbox_rev` was null.
    *
    * THE CALLER MUST HAVE PROVEN THE NAMESPACE. A `not_found` here is reported as
    * `already-gone`, and asking the wrong root produces exactly that answer, as
@@ -897,7 +902,7 @@ class DropboxRestUploader implements DropboxUploader {
    */
   async deleteFile(
     fileId: string,
-    parentRev: string | undefined,
+    parentRev: string,
     signal: AbortSignal,
   ): Promise<"deleted" | "already-gone"> {
     // THE ONE SHAPE THIS WILL SEND. Dropbox's own file ids already carry the
@@ -925,10 +930,7 @@ class DropboxRestUploader implements DropboxUploader {
             "Content-Type": "application/json",
             ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
           },
-          body: JSON.stringify({
-            path: fileId,
-            ...(parentRev ? { parent_rev: parentRev } : {}),
-          }),
+          body: JSON.stringify({ path: fileId, parent_rev: parentRev }),
         }),
       signal,
     );
@@ -955,6 +957,23 @@ class DropboxRestUploader implements DropboxUploader {
     const tag = parsed?.error_summary ?? "";
 
     if (tag.startsWith("path_lookup/not_found")) return "already-gone";
+
+    // ONE CARVE-OUT, AND IT IS NOT A CRACK IN THE SHAPE RULE. Dropbox's
+    // `WriteError` union puts `too_many_write_operations` under a write path,
+    // but it is documented as an account-level retry condition rather than
+    // anything about the object named. Classified by shape alone it would be a
+    // row failure, so the pass would carry on and spend the rest of the window
+    // against an account that has just asked it to slow down. Named here rather
+    // than left to the shape because the shape is genuinely wrong about this
+    // one, which is a different thing from the shape being an unreliable rule.
+    if (tag.includes("too_many_write_operations")) {
+      throw classifyDropboxFailure(
+        res.status,
+        parsed,
+        raw,
+        res.headers.get("retry-after"),
+      );
+    }
 
     // By SHAPE, not by a list of tags. See `DropboxRowError`.
     if (tag.startsWith("path_lookup/") || tag.startsWith("path_write/")) {

@@ -39,6 +39,7 @@ const row: ExpiredArchive = {
   dropboxPath: "/Site Visit Videos/willow-4/a.mov",
   dropboxId: "id:file7",
   dropboxRev: "rev7",
+  dropboxPathRoot: ROOT,
 };
 
 describe("expiredArchiveQuery", () => {
@@ -59,9 +60,19 @@ describe("expiredArchiveQuery", () => {
    * defect this whole feature is shaped around. Excluded here rather than in
    * the loop so it cannot occupy the window.
    */
-  it("reads only rows that carry a Dropbox file id", () => {
+  /**
+   * BOTH HALVES OF THE FENCE, and the id's SHAPE rather than merely its
+   * presence. The client refuses a malformed id as a failure of that row, and a
+   * row that fails AFTER the window is drawn returns at the head of the
+   * ordering on every tick for ever. So the shape belongs here, where it cannot
+   * occupy a slot. The revision is required because a delete without
+   * `parent_rev` removes whatever is at that id now, recursively if it is a
+   * folder.
+   */
+  it("reads only rows whose fence is complete and well formed", () => {
     const { sql } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
-    expect(sql).toMatch(/"dropbox_id"\s+is\s+not\s+null/i);
+    expect(sql).toMatch(/"dropbox_id"\s+like\s+'id:%'/i);
+    expect(sql).toMatch(/"dropbox_rev"\s+is\s+not\s+null/i);
   });
 
   /**
@@ -112,6 +123,10 @@ describe("unfencedArchiveCountQuery", () => {
   it("counts expired rows that no pass can ever address", () => {
     const { sql, params } = sqlOf(unfencedArchiveCountQuery(CUTOFF, ROOT));
     expect(sql).toMatch(/"dropbox_id"\s+is\s+null/i);
+    // The complement of the window above, so every condition that excludes a
+    // row there must include it here. A row excluded by both is invisible.
+    expect(sql).toMatch(/"dropbox_id"\s+not\s+like\s+'id:%'/i);
+    expect(sql).toMatch(/"dropbox_rev"\s+is\s+null/i);
     expect(sql).toMatch(/"dropbox_path_root"\s+is\s+distinct\s+from/i);
     expect(sql).toMatch(/"purged_at"\s+is\s+null/i);
     expect(sql).toMatch(/"archived_at"\s*<\s*\$\d/);
@@ -135,13 +150,20 @@ describe("markPurgedQuery", () => {
    * select and this write would stamp `purged_at` on a row now naming a file
    * that was never deleted.
    */
-  it("fences on the id, the frozen path and the fence itself", () => {
+  it("fences on everything that selected the row", () => {
     const { sql, params } = sqlOf(markPurgedQuery(row, CUTOFF));
     expect(sql).toMatch(/"id"\s*=\s*\$\d/);
     expect(sql).toMatch(/"dropbox_path"\s*=\s*\$\d/);
     expect(sql).toMatch(/"dropbox_id"\s*=\s*\$\d/);
+    // The revision and the namespace are selection inputs too. Without them the
+    // docblock's claim was false: a row whose namespace changed between the
+    // select and this write would be stamped on the strength of a `not_found`
+    // answered about a different account.
+    expect(sql).toMatch(/"dropbox_rev"\s*=\s*\$\d/);
+    expect(sql).toMatch(/"dropbox_path_root"\s+is\s+not\s+distinct\s+from/i);
     expect(params).toContain(row.dropboxPath);
     expect(params).toContain(row.dropboxId);
+    expect(params).toContain(row.dropboxRev);
   });
 
   // So a second stamp changes nothing rather than overwriting a timestamp that
