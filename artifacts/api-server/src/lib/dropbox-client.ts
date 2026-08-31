@@ -919,6 +919,28 @@ class DropboxRestUploader implements DropboxUploader {
       );
     }
 
+    // AND THE REVISION, EMPTY AFTER TRIMMING rather than merely falsy.
+    //
+    // Every guard between the archive row and this call tests for NULL: the
+    // window's `dropbox_rev is not null`, the store's own narrowing assertion,
+    // and the required type. An empty string satisfies all three, and an empty
+    // `parent_rev` is the same request as none: a delete of whatever is at that
+    // id now, recursively if it names a folder.
+    //
+    // A mutation battery is what found this. The test named "always sends
+    // parent_rev" supplies a truthy revision, so a version that omitted the
+    // field when it was falsy passed unchanged; the docblock was doing the work
+    // the assertion was not.
+    //
+    // Emptiness rather than a format, because this should not assert a shape
+    // Dropbox is free to change.
+    if (parentRev.trim() === "") {
+      throw new DropboxRowError(
+        `refusing to delete ${fileId} with no revision: without parent_rev, ` +
+          `delete_v2 removes whatever is at that id now.`,
+      );
+    }
+
     const pathRoot = await this.resolvePathRoot(signal);
     const res = await this.authed(
       (token) =>

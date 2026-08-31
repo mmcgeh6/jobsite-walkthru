@@ -348,7 +348,7 @@ let checksRun = 0;
 // would silently match nothing, which reads as "no walkthrough has expired".
 
 const PURGE_EXPIRED = `
-  select "id", "dropbox_path", "dropbox_id", "dropbox_rev"
+  select "id", "dropbox_path", "dropbox_id", "dropbox_rev", "dropbox_path_root"
     from "walkthrough_archives"
    where ("walkthrough_archives"."archived_at" < $1
      and "walkthrough_archives"."purged_at" is null
@@ -830,8 +830,8 @@ section("0. the statements here still match the ones the server runs");
     ],
     ["purge: oldest first", ".orderBy(walkthroughArchivesTable.archivedAt)"],
     [
-      "purge: the unreachable count is an OR of the two fence failures",
-      "dropboxId} is null or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from",
+      "purge: the unreachable count is an OR of every fence failure",
+      "dropboxId} is null or ${walkthroughArchivesTable.dropboxId} not like 'id:%' or ${walkthroughArchivesTable.dropboxRev} is null or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from",
     ],
     [
       "purge: the mark is fenced on the frozen path as well as the id",

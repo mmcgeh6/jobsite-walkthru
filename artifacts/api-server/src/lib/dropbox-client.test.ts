@@ -2693,6 +2693,33 @@ describe("deleteFile", () => {
    * Dropbox id can name. An earlier version made it optional, which left both
    * open for any archive row whose revision was null.
    */
+  /**
+   * A FALSY REVISION IS REFUSED, and this is the assertion the test below could
+   * not make. Supplying a truthy rev proves the field is forwarded; it says
+   * nothing about a version that omits the field when the rev is falsy, which
+   * is what a mutation battery walked straight past.
+   *
+   * It matters because every guard between the archive row and this call tests
+   * for NULL: the window's `dropbox_rev is not null`, the store's own narrowing
+   * assertion, and the required type. An empty string satisfies all three, and
+   * an empty `parent_rev` is the same request as none: a delete of whatever is
+   * at that id now, recursively if it names a folder.
+   */
+  it.each([
+    ["an empty string", ""],
+    ["whitespace", "   "],
+  ])(
+    "refuses to delete with %s as the revision, without calling Dropbox",
+    async (_why, rev) => {
+      const { impl, calls } = fakeFetch([]);
+      const client = createDropboxClient(CREDS, { fetchImpl: impl });
+      await expect(
+        client.deleteFile("id:file7", rev, AbortSignal.timeout(5_000)),
+      ).rejects.toThrow(DropboxRowError);
+      expect(calls).toEqual([]);
+    },
+  );
+
   it("always sends parent_rev", async () => {
     const { calls, promise } = call([tokenOk(), accountOk(), deleted()], {
       rev: "rev-9",
