@@ -299,12 +299,21 @@ describe("archiveWalkthrough", () => {
   // assertion about a path the product does not take.
 
   it("refuses a walkthrough reached through a linked directory", async () => {
-    const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "elsewhere-"));
-    const target = path.join(elsewhere, "x.mp4");
-    await fs.writeFile(target, "not really a video");
-    const link = path.join(VIDEOS_DIR, `linked-${process.pid}`);
+    // THE LINK MUST STAY INSIDE THE TREE. A first version of this pointed at
+    // `os.tmpdir()`, which makes the real parent leave the directory entirely
+    // and answers `outside` — the one kind a narrowed guard still refuses, so
+    // the test passed and the mutation lived. `relocated` is a path whose
+    // lexical position inside this directory and whose real position differ,
+    // which is a link from one place in the tree to another, and it is the kind
+    // `O_NOFOLLOW` cannot help with because it refuses only the final
+    // component.
+    const victim = path.join(VIDEOS_DIR, `victim-${process.pid}`);
+    const link = path.join(VIDEOS_DIR, `inner-${process.pid}`);
     await fs.rm(link, { force: true });
-    await fs.symlink(elsewhere, link, "dir");
+    await fs.rm(victim, { recursive: true, force: true });
+    await fs.mkdir(victim, { recursive: true });
+    await fs.writeFile(path.join(victim, "x.mp4"), "not really a video");
+    await fs.symlink(victim, link, "dir");
     try {
       const upload = uploaderSpy([]);
       const outcome = await archiveWalkthrough(
@@ -325,7 +334,7 @@ describe("archiveWalkthrough", () => {
       expect(upload.uploadLargeFile).not.toHaveBeenCalled();
     } finally {
       await fs.rm(link, { force: true });
-      await fs.rm(elsewhere, { recursive: true, force: true });
+      await fs.rm(victim, { recursive: true, force: true });
     }
   });
 
