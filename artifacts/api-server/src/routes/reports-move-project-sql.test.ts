@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, sql } from "drizzle-orm";
 import {
   projectsTable,
   reportsTable,
@@ -130,7 +130,61 @@ const recordAbandoned = db
     set: { deliveredAt: DELIVERED_AT, abandonedAt: ABANDONED_AT },
   });
 
+/**
+ * The READ that decides what the delivery panel names.
+ *
+ * Rendered here because the drift substring alone ("IS DISTINCT FROM") survives
+ * every one of these, and each is a defect a person would see:
+ *  - dropping the report scoping lists EVERY report's abandoned copies on
+ *    EVERY report's panel;
+ *  - dropping the correlated subquery's own report scoping compares against
+ *    some other report's live delivery path;
+ *  - dropping the `dropbox_path` tiebreak re-orders the list under the reader
+ *    on every refetch, because two rows written in one transaction share a
+ *    timestamp;
+ *  - flipping `desc` to `asc` puts the oldest stranded copy first.
+ */
+const readAbandoned = db
+  .select({
+    dropboxPath: reportAbandonedDeliveriesTable.dropboxPath,
+    deliveredAt: reportAbandonedDeliveriesTable.deliveredAt,
+    abandonedAt: reportAbandonedDeliveriesTable.abandonedAt,
+  })
+  .from(reportAbandonedDeliveriesTable)
+  .where(
+    and(
+      eq(reportAbandonedDeliveriesTable.reportId, REPORT_ID),
+      sql`${reportAbandonedDeliveriesTable.dropboxPath} IS DISTINCT FROM (
+                  SELECT s.dropbox_path
+                    FROM report_dropbox_syncs s
+                   WHERE s.report_id = ${REPORT_ID}
+                )`,
+    ),
+  )
+  .orderBy(
+    desc(reportAbandonedDeliveriesTable.abandonedAt),
+    asc(reportAbandonedDeliveriesTable.dropboxPath),
+  );
+
 describe("the re-filing statements, as SQL", () => {
+  it("scopes the abandoned read to ONE report, on both sides of the comparison", () => {
+    const { sql: text, params } = render(readAbandoned);
+    const normalised = text.replace(/\s+/g, " ");
+    expect(normalised).toBe(
+      'select "dropbox_path", "delivered_at", "abandoned_at" ' +
+        'from "report_abandoned_deliveries" ' +
+        'where ("report_abandoned_deliveries"."report_id" = $1 ' +
+        'and "report_abandoned_deliveries"."dropbox_path" IS DISTINCT FROM ( ' +
+        "SELECT s.dropbox_path FROM report_dropbox_syncs s " +
+        "WHERE s.report_id = $2 )) " +
+        'order by "report_abandoned_deliveries"."abandoned_at" desc, ' +
+        '"report_abandoned_deliveries"."dropbox_path" asc',
+    );
+    // TWO bound parameters, both this report. One would mean the subquery is
+    // correlated against something else, or against nothing.
+    expect(params).toEqual([REPORT_ID, REPORT_ID]);
+  });
+
   it("records the abandoned copy against ONE report and ONE path", () => {
     const { sql: text, params } = render(recordAbandoned);
     // The conflict TARGET is the assertion that matters and is the one a
@@ -300,7 +354,11 @@ describe("this file still describes the route", () => {
     // refuse in the product.
     expect(route).toContain("router.patch(");
     expect(route).toContain('"/:reportId/project"');
-    expect(route.length).toBeGreaterThan(20_000);
+    // 60k, not 20k. The stripped route measures about 78k, and an earlier
+    // number here was low enough that a stripper bug discarding three quarters
+    // of the file would still have satisfied it, which is a positive control
+    // that cannot fail.
+    expect(route.length).toBeGreaterThan(60_000);
     // The comment stripper actually removed something, and did not remove
     // everything. Without this the scan above could be running over an empty
     // string and every `toContain` would fail loudly, or over an unstripped

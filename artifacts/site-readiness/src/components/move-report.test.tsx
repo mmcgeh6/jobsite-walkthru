@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Report } from "@workspace/api-client-react";
-import { MoveReportSection } from "./move-report";
+import { ReportMoveRefusedReason } from "@workspace/api-client-react";
+import { MoveReportSection, REFUSAL_COPY } from "./move-report";
 import {
   errorResponse,
   jsonResponse,
@@ -242,6 +243,22 @@ describe("moving a report to another jobsite", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("has a sentence for EVERY refusal reason the API can send", async () => {
+    // DERIVED FROM THE GENERATED ENUM, not hand-listed, so the next reason
+    // added to the contract fails here instead of falling through to
+    // UNKNOWN_REFUSAL. That fallback says "we could not confirm whether the
+    // report moved", which is the right answer for a value nobody has heard of
+    // and the wrong one for every value this bundle was built against.
+    const known = Object.values(ReportMoveRefusedReason);
+    expect(known.length).toBeGreaterThan(3);
+    for (const reason of known) {
+      expect(
+        REFUSAL_COPY[reason],
+        `no sentence for the refusal reason "${reason}"`,
+      ).toBeTruthy();
+    }
+  });
+
   it("offers the move for a report Dropbox already has", async () => {
     // The inverse of what this asserted before API 0.24.0, when the control was
     // switched off for any report carrying a `synced_at`. The server accepts it
@@ -431,10 +448,14 @@ describe("moving a report to another jobsite", () => {
   });
 
   it.each([
-    ["delivery_in_progress", /try again in a few minutes/i],
+    ["delivery_in_progress", /busy or waiting to retry/i],
+    ["delivery_backing_off", /waiting to try again/i],
     ["moved_meanwhile", /somebody else re-filed/i],
     ["same_project", /already filed under that jobsite/i],
     ["project_gone", /jobsite no longer exists/i],
+    // Dropped from the API in 0.24.0 and deliberately still mapped here,
+    // because an OLD server answers a NEW bundle during every changeover.
+    ["already_delivered", /cannot re-file it/i],
   ])("says what a %s refusal actually means", async (reason, expected) => {
     stubFetch((url) =>
       url.includes("/projects")

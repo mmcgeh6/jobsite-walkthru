@@ -403,7 +403,14 @@ describe("the audit trail, which is the only record the report existed", () => {
       path.join(SCREENSHOTS_DIR, "report_uuid-5", "f1.jpg"),
     );
 
-    queryResults = [[{ screenshotPath: shot }], []];
+    // A NON-EMPTY abandoned read, deliberately. Every other fixture in this
+    // file answers `[]` here, and `[]` is also what a broken read returns, so
+    // an assertion against an empty array proves nothing: this is the vacuous
+    // zero this repo has already shipped once.
+    queryResults = [
+      [{ screenshotPath: shot }],
+      [{ dropboxPath: "perrys-4/perrys-report-5.pdf" }],
+    ];
     returningResults = [deletedRow(pdf)];
 
     await request(app).delete("/5").send({ expected_revision: 3 });
@@ -423,7 +430,17 @@ describe("the audit trail, which is the only record the report existed", () => {
       // there is otherwise nothing left that can find the orphaned files.
       pdfPath: pdf,
       screenshotPaths: [shot],
+      // Files in the CLIENT's Dropbox, which nothing here can delete. The
+      // cascade removes the only rows naming them, so this line is the last
+      // record of where they are.
+      abandonedDropboxPaths: ["perrys-4/perrys-report-5.pdf"],
     });
+    // SCOPED, and read inside the transaction. Without the report term the
+    // audit line would carry every report's abandoned paths; without `tx:` the
+    // read could have moved outside the transaction and raced the cascade.
+    expect(builderCalls).toContain(
+      "tx:where:report_abandoned_deliveries.reportId = 5",
+    );
   });
 
   it("names the paths it refused, so a guard firing does not read as a clean sweep", async () => {

@@ -268,8 +268,13 @@ const reportRow = {
  *
  * Consumption order matters and is the whole point of listing it here:
  * returning() is taken by the guarded bump and then by the insert; then() is
- * taken by the max(finding_order) read and then by buildReportResponse's two
- * reads.
+ * taken by the max(finding_order) read and then by buildReportResponse's THREE
+ * reads: the report row, the findings, and the abandoned copies.
+ *
+ * The count is written out because the queue overflows SILENTLY:
+ * `queryResults[queryIndex++] ?? []` answers `[]` past the end, so a fixture
+ * one entry short does not fail, it shifts every later read by one. It only
+ * survives here because the abandoned read is last.
  */
 const arrangeSuccess = (maxOrder = 3) => {
   returningResults = [[{ id: 5 }], [{ id: 91 }]];

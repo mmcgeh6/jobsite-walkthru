@@ -412,7 +412,7 @@ describe("PATCH /reports/:reportId/project", () => {
       (c) =>
         c.includes("update:reports") ||
         c.includes("update:report_jobs") ||
-        c.includes("delete:report_dropbox_syncs"),
+        c.includes("tx:delete:report_dropbox_syncs"),
     );
     expect(writes.length).toBeGreaterThan(0);
     for (const w of writes) expect(w.startsWith("tx:")).toBe(true);
@@ -478,7 +478,7 @@ describe("PATCH /reports/:reportId/project", () => {
       .send({ project_id: 9, expected_project_id: 4 });
 
     expect(
-      builderCalls.some((c) => c.includes("delete:report_dropbox_syncs")),
+      builderCalls.some((c) => c.includes("tx:delete:report_dropbox_syncs")),
     ).toBe(false);
   });
 
@@ -518,7 +518,7 @@ describe("PATCH /reports/:reportId/project", () => {
     expect(res.status).toBe(200);
     expect(
       builderCalls.some((c) =>
-        c.includes("insert:report_abandoned_deliveries"),
+        c.includes("tx:insert:report_abandoned_deliveries"),
       ),
     ).toBe(true);
     // ORDER, not merely presence. The record has to be written while the row it
@@ -526,10 +526,12 @@ describe("PATCH /reports/:reportId/project", () => {
     // the delivery date, and the resulting row would name neither.
     expect(
       builderCalls.findIndex((c) =>
-        c.includes("insert:report_abandoned_deliveries"),
+        c.includes("tx:insert:report_abandoned_deliveries"),
       ),
     ).toBeLessThan(
-      builderCalls.findIndex((c) => c.includes("delete:report_dropbox_syncs")),
+      builderCalls.findIndex((c) =>
+        c.includes("tx:delete:report_dropbox_syncs"),
+      ),
     );
     // THE VALUES, because "an insert happened" is the assertion that survives
     // the row being built from the wrong columns. `delivered_at` is the
@@ -541,6 +543,64 @@ describe("PATCH /reports/:reportId/project", () => {
       dropboxPath: "perrys-4/perrys-report-5.pdf",
       deliveredAt: new Date("2026-02-02T00:00:00Z"),
     });
+    // `abandonedAt` is NOT the delivery's own timestamp. Omitting it from this
+    // assertion lets `abandonedAt: sync.syncedAt` through, and that row says a
+    // copy was abandoned at the very moment it was delivered.
+    expect(inserted?.abandonedAt).toBeInstanceOf(Date);
+    expect(inserted?.abandonedAt).not.toEqual(new Date("2026-02-02T00:00:00Z"));
+    // The UPSERT, inside the transaction. Without the conflict target a path
+    // stranded twice raises a unique violation and the whole re-filing 500s,
+    // for a condition that is supposed to be ordinary.
+    expect(builderCalls).toContain("tx:onConflictDoUpdate");
+  });
+
+  it("returns the abandoned copies on the report, newest first", async () => {
+    // A NON-EMPTY fixture, because `[]` is what every other fixture here
+    // answers AND what a broken read returns. Without one, `path:
+    // a.dropboxPath` mapping the wrong column, or the two timestamps being
+    // swapped, is invisible to every test in the repo.
+    queueMove(null);
+    queryResults = [
+      [{ projectId: 4 }],
+      [{ id: 9 }],
+      [],
+      [],
+      [{ report: reportRow, ownerName: "Garrett Harman", projectName: "P" }],
+      [],
+      [
+        {
+          dropboxPath: "newer-9/newer-report-5.pdf",
+          deliveredAt: new Date("2026-08-01T09:00:00Z"),
+          abandonedAt: new Date("2026-08-25T09:00:00Z"),
+        },
+        {
+          dropboxPath: "older-4/older-report-5.pdf",
+          deliveredAt: new Date("2026-07-01T09:00:00Z"),
+          abandonedAt: new Date("2026-08-20T09:00:00Z"),
+        },
+      ],
+    ];
+    returningResults = [[{ id: 5 }]];
+
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(200);
+    // The ORDER the statement produced, preserved. A response that sorted or
+    // de-duplicated here would disagree with the ORDER BY the SQL test pins.
+    expect(res.body.abandoned_copies).toEqual([
+      {
+        path: "newer-9/newer-report-5.pdf",
+        delivered_at: "2026-08-01T09:00:00.000Z",
+        abandoned_at: "2026-08-25T09:00:00.000Z",
+      },
+      {
+        path: "older-4/older-report-5.pdf",
+        delivered_at: "2026-07-01T09:00:00.000Z",
+        abandoned_at: "2026-08-20T09:00:00.000Z",
+      },
+    ]);
   });
 
   it("does NOT record an abandoned copy for a path that was never delivered", async () => {
@@ -560,7 +620,7 @@ describe("PATCH /reports/:reportId/project", () => {
     expect(res.status).toBe(200);
     expect(
       builderCalls.some((c) =>
-        c.includes("insert:report_abandoned_deliveries"),
+        c.includes("tx:insert:report_abandoned_deliveries"),
       ),
     ).toBe(false);
   });
@@ -738,11 +798,11 @@ describe("PATCH /reports/:reportId/project", () => {
     // refusal that returned rather than threw would have committed both.
     expect(
       builderCalls.some((c) =>
-        c.includes("insert:report_abandoned_deliveries"),
+        c.includes("tx:insert:report_abandoned_deliveries"),
       ),
     ).toBe(false);
     expect(
-      builderCalls.some((c) => c.includes("delete:report_dropbox_syncs")),
+      builderCalls.some((c) => c.includes("tx:delete:report_dropbox_syncs")),
     ).toBe(false);
   });
 

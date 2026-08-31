@@ -2037,8 +2037,18 @@ async function syncOne(
       // store's docblock for the stale-worker race it closes.
       relativePath,
     );
-    // A landed write, so it clears the un-recorded-failure counter for the same
-    // reason `recordFailure` does. See `noteRowAcceptedAWrite`.
+    // CLEARED ON BOTH PATHS, including the one where the update matched no row,
+    // and that is deliberate rather than the comment this replaces.
+    //
+    // The counter bounds a loop where the DATABASE will not accept a write. A
+    // zero-row update is not that: the statement executed and committed, it
+    // simply had no target because the row was deleted under the lease. The
+    // next tick recreates a row and the report starts a fresh life, so holding
+    // a count against it from the previous one would spend that life's three
+    // attempts before it began.
+    //
+    // The earlier wording, "a landed write", stopped being true the moment this
+    // could answer false.
     noteRowAcceptedAWrite(reportId);
 
     if (!recorded) {

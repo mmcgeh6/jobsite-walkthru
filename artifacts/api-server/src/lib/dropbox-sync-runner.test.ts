@@ -823,6 +823,26 @@ describe("runDropboxSyncTick", () => {
     ).toBe(false);
   });
 
+  it("does not spend the next row's attempts on the orphaned one", async () => {
+    // The un-recorded-failure counter bounds a loop where the DATABASE refuses
+    // writes. A zero-row update is not that: the statement committed, it just
+    // had no target. Holding a count against the report would spend the
+    // replacement row's three attempts before it existed.
+    //
+    // Pinned because the call sits ABOVE the branch that reads the result, so
+    // moving it inside the else is a one-line change nothing else would catch.
+    const h = makeHarness();
+    h.store.recordSuccess.mockResolvedValueOnce(false);
+    vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    // The tick still reports the delivery it performed. An orphaned upload is
+    // a bookkeeping problem, not a failed send, and reporting it as a failure
+    // would retry the upload and put a SECOND stray copy in the same folder.
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+  });
+
   it("fences the success on the path it uploaded, not just the report id", async () => {
     // THE STALE-WORKER RACE, and it is the reason `recordSuccess` takes a path
     // at all. Sequence: this worker's lease expires mid-render; the re-filing

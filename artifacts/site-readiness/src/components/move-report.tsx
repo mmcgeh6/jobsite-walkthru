@@ -38,7 +38,7 @@ import {
  * the server it talks to in this product, so an unknown value must degrade to
  * the honest uncertainty rather than to silence.
  */
-const REFUSAL_COPY: Record<string, string> = {
+export const REFUSAL_COPY: Record<string, string> = {
   report_gone: "This report is no longer there. Go back to the dashboard.",
   project_gone:
     "That jobsite no longer exists. Refresh to see the current list, then pick again.",

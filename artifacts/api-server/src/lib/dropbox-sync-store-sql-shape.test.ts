@@ -216,7 +216,26 @@ describe("what the store records as delivered", () => {
     const start = source.indexOf(marker);
     expect(start, "recordSuccess is gone from the store").toBeGreaterThan(-1);
     const end = source.indexOf("\nasync function", start + marker.length);
-    const body = source.slice(start, end === -1 ? undefined : end);
+    const withComments = source.slice(start, end === -1 ? undefined : end);
+    // COMMENTS STRIPPED, the way `recordSuccessSetObject` above already does
+    // it. This slice is over five thousand characters and more than fifty of
+    // its lines are comments, several of them quoting the very expressions
+    // asserted below. Without stripping, a body whose code said
+    // `return updated.length >= 0` (always true, the detector switched off)
+    // passes as long as the correct line survives anywhere in the prose.
+    const body = withComments
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+    // The stripper removed something and not everything. Without this the
+    // assertions below could be running over an empty string, where every
+    // `toContain` fails loudly, or over an unstripped one, where several pass
+    // vacuously.
+    expect(body.length).toBeLessThan(withComments.length);
+    expect(body.length).toBeGreaterThan(200);
+    // The slice stopped where it should. `end` is found by "\nasync function",
+    // so a neighbour rewritten as `const x = async (...)` would be swallowed
+    // into this body and could satisfy the assertions on its own.
+    expect(body).not.toContain("recordAbandonedDelivery");
 
     // The statement has to ASK for rows back. Without `.returning`, drizzle's
     // update resolves to something with no length and the comparison below is
@@ -231,6 +250,21 @@ describe("what the store records as delivered", () => {
     // explicitly rather than left to the positive assertion above, because a
     // body containing BOTH would satisfy it while the literal one ran first.
     expect(body).not.toMatch(/return\s+(true|false)\s*;/);
+
+    // THE FENCE, which is the whole reason this function takes a path at all.
+    //
+    // Deleting the path term from the WHERE leaves the parameter declared, the
+    // call site unchanged, `tsc` clean, the runner's source-shape rule green
+    // (it reads the CALL SITE), and the PGlite gate green (it executes a
+    // hand-typed copy of the statement, not this one). Every instrument in the
+    // repo passes while the stale-worker race reopens: a worker whose lease
+    // expired stamps the REPLACEMENT row as delivered and the bytes it wrote
+    // to the previous jobsite's folder go unrecorded.
+    //
+    // This file's own docblock names that shape: a declaration is not a write.
+    expect(body).toContain(
+      "eq(reportDropboxSyncsTable.dropboxPath, dropboxPath)",
+    );
   });
 
   it("read the real object, rather than an empty string", () => {

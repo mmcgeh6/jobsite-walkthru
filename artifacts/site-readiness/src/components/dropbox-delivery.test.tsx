@@ -54,7 +54,12 @@ const VISIBLE_REASON = { selector: "[data-folder-reason]" } as const;
 const announcement = () =>
   document.querySelector<HTMLElement>('[data-live="dropbox-folder-link"]');
 
-const report = (sync: Partial<DropboxSync> | null): Report =>
+type AbandonedCopy = Report["abandoned_copies"][number];
+
+const report = (
+  sync: Partial<DropboxSync> | null,
+  abandonedCopies: AbandonedCopy[] = [],
+): Report =>
   ({
     id: 7,
     project_id: 3,
@@ -72,7 +77,7 @@ const report = (sync: Partial<DropboxSync> | null): Report =>
     updated_at: "2026-08-11T09:00:00.000Z",
     updated_by: null,
     updated_by_name: null,
-    abandoned_copies: [],
+    abandoned_copies: abandonedCopies,
     dropbox_sync: sync
       ? ({
           state: "pending",
@@ -2055,5 +2060,139 @@ describe("DropboxDelivery, the folder link", () => {
     expect(push.className).not.toContain(FILL);
     expect(push).toBeDisabled();
     expect(retry).not.toBeDisabled();
+  });
+});
+
+/**
+ * Copies this report left in folders it has moved away from.
+ *
+ * Every `abandoned_copies` fixture in this repo was `[]` until these tests, so
+ * the whole block below the delivery lines, and the `pending` sentence that
+ * branches on it, were reachable by nothing: deleting either passed the suite.
+ */
+describe("copies left in another jobsite's folder", () => {
+  const copy = (path: string, abandonedAt: string) => ({
+    path,
+    delivered_at: "2026-08-01T09:00:00.000Z",
+    abandoned_at: abandonedAt,
+  });
+
+  it("says nothing at all when the report has left nothing behind", async () => {
+    // THE POSITIVE CONTROL for every assertion below. Without it, a block that
+    // never rendered would satisfy this describe's absence checks, and a block
+    // that always rendered would satisfy its presence checks.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(<DropboxDelivery report={report({ state: "synced" })} />);
+
+    expect(screen.queryByText(/left in another jobsite/i)).toBeNull();
+    expect(screen.queryByText(/you can, from Dropbox/i)).toBeNull();
+  });
+
+  it("names the path, so a person knows which file to delete", async () => {
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({ state: "synced" }, [
+          copy(
+            "perrys-katy-3/perrys-katy-report-7.pdf",
+            "2026-08-20T09:00:00.000Z",
+          ),
+        ])}
+      />,
+    );
+
+    // The FULL path. The folder alone says where to look; the path says which
+    // file, and deleting it is the only resolution this app cannot perform.
+    expect(
+      screen.getByText("perrys-katy-3/perrys-katy-report-7.pdf"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/1 copy left in another jobsite/i),
+    ).toBeInTheDocument();
+    // It names who CAN remove it. "This app cannot" on its own reads as a
+    // property of the world, and the people reading own that Dropbox.
+    expect(screen.getByText(/you can, from Dropbox/i)).toBeInTheDocument();
+  });
+
+  it("counts and orders more than one, newest first", async () => {
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({ state: "synced" }, [
+          copy("newer-9/newer-report-7.pdf", "2026-08-25T09:00:00.000Z"),
+          copy("older-4/older-report-7.pdf", "2026-08-20T09:00:00.000Z"),
+        ])}
+      />,
+    );
+
+    // The PLURAL arm, which the manual browser gate cannot reach: it supplies
+    // exactly one copy.
+    expect(
+      screen.getByText(/2 copies left in other jobsites/i),
+    ).toBeInTheDocument();
+
+    // ORDER, read off the rendered list rather than off the array. The server
+    // sorts newest first; a component that reversed it, or that rendered a Set,
+    // would pass a membership assertion and fail this one.
+    const rendered = screen
+      .getAllByText(/-report-7\.pdf$/)
+      .map((el) => el.textContent);
+    expect(rendered).toEqual([
+      "newer-9/newer-report-7.pdf",
+      "older-4/older-report-7.pdf",
+    ]);
+  });
+
+  it("stops saying the contractor has nothing, once a copy is left behind", async () => {
+    // THE STATE A RE-FILED REPORT ACTUALLY LANDS IN, and the reason the detail
+    // function takes a count at all.
+    //
+    // A move deletes the delivery row, so the derived status has no row to read:
+    // `synced_at` is null and `has_stale_copy` is FALSE, which is the same shape
+    // as a report nobody has ever delivered. Without the third arm the panel
+    // reads "Queued. Goes to Dropbox a few minutes after your last edit." two
+    // lines above a list naming a copy Dropbox is holding right now.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report(
+          { state: "pending", synced_at: null, has_stale_copy: false },
+          [
+            copy(
+              "perrys-katy-3/perrys-katy-report-7.pdf",
+              "2026-08-20T09:00:00.000Z",
+            ),
+          ],
+        )}
+      />,
+    );
+
+    expect(
+      screen.getByText(/Queued under the new jobsite/i),
+    ).toBeInTheDocument();
+    // And NOT the sentence for a report the contractor has never received.
+    expect(
+      screen.queryByText(/Goes to Dropbox a few minutes after your last edit/i),
+    ).toBeNull();
+  });
+
+  it("still shows the plain queued sentence when nothing was left behind", async () => {
+    // The control for the arm above. Without it, a detail function that always
+    // returned the "under the new jobsite" sentence would pass that test.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({
+          state: "pending",
+          synced_at: null,
+          has_stale_copy: false,
+        })}
+      />,
+    );
+
+    expect(
+      screen.getByText(/Goes to Dropbox a few minutes after your last edit/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Queued under the new jobsite/i)).toBeNull();
   });
 });
