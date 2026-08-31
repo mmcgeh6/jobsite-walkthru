@@ -352,6 +352,24 @@ describe("this file still describes the route", () => {
     // the sweeper has abandoned is refused with a promise of a retry that will
     // never happen, and re-filing is the intervention that revives it.
     ["the give-up check", "sync.undeliverable"],
+    // THE ABANDONED READ'S OWN SCOPING, which the rendered test above cannot
+    // protect: that test renders a COPY of the builder, so mutating the route
+    // leaves it green. A mutation battery proved both of these survive without
+    // an anchor here.
+    //
+    // Dropping the report term lists EVERY report's abandoned copies on EVERY
+    // report's panel.
+    [
+      "the abandoned read's report scoping",
+      "eq(reportAbandonedDeliveriesTable.reportId, reportId)",
+    ],
+    // Dropping the tiebreak re-orders the list under the reader on every
+    // refetch: two rows written in one transaction share a timestamp, so
+    // `abandoned_at DESC` alone leaves their order to the planner.
+    [
+      "the abandoned read's tiebreak",
+      "asc(reportAbandonedDeliveriesTable.dropboxPath)",
+    ],
   ])("still ships %s", (_label, fragment) => {
     expect(route).toContain(fragment);
   });
