@@ -2027,7 +2027,7 @@ async function syncOne(
     // declined rebuild uploads the OLDER file, so stamping the running build
     // would record a rendering the general contractor was never sent, and the
     // next renderer improvement would then be suppressed as already delivered.
-    await store.recordSuccess(
+    const recorded = await store.recordSuccess(
       reportId,
       pdfRevision,
       stored?.pdfLayoutVersion ?? null,
@@ -2036,10 +2036,55 @@ async function syncOne(
     // A landed write, so it clears the un-recorded-failure counter for the same
     // reason `recordFailure` does. See `noteRowAcceptedAWrite`.
     noteRowAcceptedAWrite(reportId);
-    logger.info(
-      { reportId, syncedRevision: pdfRevision, dropboxPath },
-      "pushed a report PDF to Dropbox",
-    );
+
+    if (!recorded) {
+      // THE BYTES ARE IN A FOLDER THIS REPORT HAS LEFT.
+      //
+      // The only way to get here is the sync row disappearing between `claim`
+      // and now, and exactly one thing deletes it: the re-filing route, which
+      // does so when the report moves to another jobsite. `claim` fences a
+      // stale candidate against the report's CURRENT project, but that fence is
+      // taken at claim time; the work after it is not bounded by the lease,
+      // because only the upload leg carries a deadline and the render ahead of
+      // it waits on an unbounded queue. So a slow render can put this upload
+      // outside its own lease, after which the route sees no live lease, reads
+      // `synced_at IS NULL` (this function is its only writer, and it has not
+      // run yet), and re-files the report believing nothing was ever sent.
+      //
+      // `dropboxPath` here is the FROZEN destination for the OLD jobsite, so it
+      // is precisely the file nobody would otherwise know about. Recording it is
+      // the only thing that keeps it findable: the next tick recreates a
+      // pristine row and uploads to the new jobsite's folder, leaving this file
+      // with nothing pointing at it.
+      //
+      // `error`, not `warn`. A file in a client's folder that no record
+      // mentions is the failure the re-filing feature exists to prevent, and
+      // this is the one place in the system that can see it happen.
+      //
+      // Guarded the way `unparkOthers` below is, and for the identical reason
+      // its comment gives: this is bookkeeping about a delivery that HAPPENED,
+      // and a throw here must not turn it into a delivery reported as failed.
+      // That shape has burned this repo before, on the delete route.
+      try {
+        await store.recordAbandonedDelivery(reportId, relativePath, new Date());
+      } catch (err) {
+        logger.error(
+          { reportId, dropboxPath, err },
+          "could not record an abandoned Dropbox delivery; the file above is " +
+            "in a folder this report has left and nothing now points at it",
+        );
+      }
+      logger.error(
+        { reportId, syncedRevision: pdfRevision, dropboxPath },
+        "uploaded a report PDF into a jobsite folder the report has left; " +
+          "its delivery record was removed while this upload was running",
+      );
+    } else {
+      logger.info(
+        { reportId, syncedRevision: pdfRevision, dropboxPath },
+        "pushed a report PDF to Dropbox",
+      );
+    }
     // THE RECOVERY SIGNAL. This upload is the only evidence anywhere in the
     // system that Dropbox is answering, and without it every other report waits
     // out its own backoff to find out something we already know. Deliberately

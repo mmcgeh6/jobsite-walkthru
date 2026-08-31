@@ -169,6 +169,13 @@
       "when": 1788075009712,
       "tag": "0023_dropbox_delivery_description_stamps",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1788137577160,
+      "tag": "0024_report_abandoned_deliveries",
+      "breakpoints": true
     }
   ]
 }

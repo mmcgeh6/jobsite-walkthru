@@ -38,7 +38,15 @@ import { format, formatDistanceToNow } from "date-fns";
 interface StatePresentation {
   label: string;
   /** One plain sentence. Never mentions revisions; a PM does not have one. */
-  detail: (sync: DropboxSync) => string;
+  /**
+   * `abandonedCount` is passed to EVERY arm even though one uses it, so a
+   * future arm cannot silently need it and read a stale closure instead. It is
+   * the count of files this report left in folders it has moved away from,
+   * which no field on `DropboxSync` can express: the move deletes the delivery
+   * row, so the sync object for a re-filed report is indistinguishable from one
+   * that was never delivered.
+   */
+  detail: (sync: DropboxSync, abandonedCount: number) => string;
   Icon: typeof Check;
   /**
    * Colour is never the only carrier. Every state also differs by icon and by
@@ -77,10 +85,21 @@ const PRESENTATION: Record<DropboxSync["state"], StatePresentation> = {
   },
   pending: {
     label: "Queued",
-    detail: (sync) =>
-      sync.has_stale_copy
-        ? "Dropbox still has the previous version. The new one goes over a few minutes after your last edit."
-        : "Queued. Goes to Dropbox a few minutes after your last edit.",
+    // THREE ARMS, not two, and the third exists because re-filing a delivered
+    // report makes the second one lie.
+    //
+    // A move deletes the delivery row outright, so `deriveDropboxSyncStatus`
+    // gets no row: `synced_at` is null and `has_stale_copy` is FALSE. That is
+    // the same shape as a report nobody has ever delivered, and the plain
+    // "Queued" arm says so, two lines above a list naming a copy Dropbox is
+    // holding right now. `has_stale_copy` cannot see it, because the row that
+    // would have carried the evidence is the row the move removed.
+    detail: (sync, abandonedCount) =>
+      abandonedCount > 0
+        ? "Queued under the new jobsite. The copy from before the move is still in the old jobsite's folder, listed below."
+        : sync.has_stale_copy
+          ? "Dropbox still has the previous version. The new one goes over a few minutes after your last edit."
+          : "Queued. Goes to Dropbox a few minutes after your last edit.",
     Icon: Clock,
     tone: "text-muted-foreground",
   },
@@ -720,6 +739,12 @@ export function DropboxDelivery({ report }: { report: Report }) {
   if (!presentation) return null;
   const { label, detail, Icon, tone } = presentation;
 
+  // Defaulted rather than asserted. The field is required in the contract, so
+  // the server always sends it, but a bundle can outlive its server here and a
+  // missing array must read as "nothing abandoned" rather than throw on
+  // `.length` and take the report page down.
+  const abandoned = report.abandoned_copies ?? [];
+
   return (
     <section
       className="bg-secondary/30 border border-border p-4 font-mono text-sm space-y-3"
@@ -739,13 +764,61 @@ export function DropboxDelivery({ report }: { report: Report }) {
           moves on its own and has no control at all in one of its arms, and the
           outcome of Send again, which waits on a press. */}
       <p className="text-muted-foreground font-normal leading-relaxed">
-        {detail(sync)}
+        {detail(sync, abandoned.length)}
       </p>
 
       {sync.synced_at && sync.state !== "synced" && (
         <p className="text-muted-foreground font-normal text-xs">
           Last delivered {format(new Date(sync.synced_at), "PPP 'at' p")}
         </p>
+      )}
+
+      {/* FILES THIS REPORT LEFT BEHIND, and the heading says what to do rather
+          than what happened.
+          
+          "Left in a previous jobsite's folder" is a fact nobody can act on. The
+          only resolution is a person deleting the file in Dropbox, so the block
+          names the full path and says so. A panel that reports a problem with
+          no next step is operational debt wearing transparency's clothes.
+          
+          Rendered for every state, not only `pending`. A report can be moved,
+          redelivered and edited again, so the abandoned copy outlives the
+          state that created it and the list must not vanish when the report
+          reaches `synced`. */}
+      {abandoned.length > 0 && (
+        <div className="space-y-1 border-t border-border pt-3">
+          <p className="text-muted-foreground uppercase text-xs">
+            {abandoned.length === 1
+              ? "1 copy left in another jobsite's folder"
+              : `${abandoned.length} copies left in other jobsites' folders`}
+          </p>
+          <p className="text-muted-foreground font-normal text-xs leading-relaxed">
+            This report was re-filed after Dropbox already had it. The older
+            copy is still where it was sent. This app cannot remove it; you can,
+            from Dropbox.
+          </p>
+          {/* `break-all`, not `break-words`. These are slug paths with no
+              spaces, so word-boundary wrapping finds nowhere to break and the
+              PAGE scrolls sideways on a 390px screen instead of the path
+              wrapping inside its own block. */}
+          <ul className="space-y-1">
+            {abandoned.map((copy) => (
+              <li
+                key={copy.path}
+                className="text-muted-foreground font-normal text-xs"
+              >
+                <span className="break-all">{copy.path}</span>
+                <span className="block">
+                  Sent {format(new Date(copy.delivered_at), "PPP 'at' p")},
+                  left behind{" "}
+                  {formatDistanceToNow(new Date(copy.abandoned_at), {
+                    addSuffix: true,
+                  })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       {/* WHERE THE REPORT ACTUALLY IS, and it sits HERE rather than at the

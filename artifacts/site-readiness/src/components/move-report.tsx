@@ -43,8 +43,9 @@ const REFUSAL_COPY: Record<string, string> = {
   project_gone:
     "That jobsite no longer exists. Refresh to see the current list, then pick again.",
   same_project: "This report is already filed under that jobsite.",
-  already_delivered:
-    "Dropbox already has this report, so it cannot be re-filed yet. Nothing changed.",
+  delivery_backing_off:
+    "This report's last delivery failed and it is waiting to try again. " +
+    "Nothing changed. Re-file it once the delivery has settled.",
   delivery_in_progress:
     "A delivery is working on this report right now. Nothing changed. Try again in a few minutes.",
   moved_meanwhile:
@@ -60,9 +61,24 @@ const REFUSAL_COPY: Record<string, string> = {
  * appended to and never narrowed, so a consumer has to tolerate a value it does
  * not know rather than assume the set is closed.
  */
-/** Said in two places, so it is written once. */
-const ALREADY_DELIVERED =
-  "Dropbox already has this report, so it cannot be re-filed yet.";
+/**
+ * What a PM has to know BEFORE the tap, when Dropbox already holds a copy.
+ *
+ * Said unconditionally on the confirm step rather than only when `synced_at` is
+ * set, and that is not caution for its own sake. The delivery state on the
+ * report in hand is a snapshot: the sweeper ticks every thirty seconds, so a
+ * report that rendered this panel as undelivered can finish delivering before
+ * the confirm button is pressed. Branching the sentence on the fetched value
+ * would drop it in exactly the window where it turns out to have been needed.
+ *
+ * It names who CAN remove the file. An earlier wording said the copy "cannot be
+ * removed", which reads as a property of the world and is false: it is a
+ * property of this app's Dropbox access, and the people reading the panel are
+ * the ones who own that Dropbox.
+ */
+const DELIVERED_COPY_STAYS =
+  "If Dropbox already has a copy, it stays in the old jobsite's folder. " +
+  "This app cannot remove it; you can, from Dropbox.";
 
 const DELIVERS = new Set(["pending", "retrying", "synced", "stuck", "failing"]);
 
@@ -88,12 +104,17 @@ const UNKNOWN_REFUSAL =
  * operation whose most likely mistake is picking the wrong one of two
  * identically named rows.
  *
- * WHAT GATES IT IS `synced_at`, NOT the shared unsettled predicate that the
- * neighbouring controls branch on. They answer a different question: a report
- * delivered and then edited is `pending` WITH `synced_at` set, so the shared
- * predicate would offer a move the server refuses. A report already in a
- * general contractor's folder cannot be re-filed until the copy left behind is
- * accounted for, which is card 86bbq7e0g.
+ * NOTHING GATES IT ON DELIVERY ANY MORE. This used to branch on `synced_at`,
+ * because the server refused a report Dropbox already held. Since API 0.24.0 it
+ * does not: the copy left behind is recorded and named on the delivery panel,
+ * so the operation is available for every report and the confirm step carries
+ * what it costs.
+ *
+ * `delivered` and `state` are still read, but only to describe what happens
+ * NEXT, never to switch the control off. The distinction matters because the
+ * neighbouring controls branch on a shared unsettled predicate that answers a
+ * different question: a report delivered and then edited is `pending` WITH
+ * `synced_at` set.
  */
 export function MoveReportSection({ report }: { report: Report }) {
   const [open, setOpen] = useState(false);
@@ -194,9 +215,12 @@ export function MoveReportSection({ report }: { report: Report }) {
   const delivered = report.dropbox_sync?.synced_at ?? null;
   const state = report.dropbox_sync?.state ?? null;
 
-  const blocked = delivered
-    ? ALREADY_DELIVERED
-    : choices.length === 0 && !projectsPending && !projectsFailed
+  // NO LONGER GATED ON DELIVERY. A report Dropbox already holds can be re-filed
+  // since API 0.24.0; what it leaves behind is recorded and named on the
+  // delivery panel. The only thing that still blocks the control is having
+  // nowhere to move to.
+  const blocked =
+    choices.length === 0 && !projectsPending && !projectsFailed
       ? "No other jobsite to move this to. A jobsite is created with its first walkthrough."
       : null;
 
@@ -226,7 +250,6 @@ export function MoveReportSection({ report }: { report: Report }) {
             ref={openRef}
             variant="ghost"
             size="sm"
-            disabled={Boolean(delivered)}
             onClick={() => {
               setTarget("");
               reset();
@@ -244,10 +267,10 @@ export function MoveReportSection({ report }: { report: Report }) {
             <FolderInput className="w-3 h-3 mr-2" aria-hidden="true" />
             Move to another jobsite
           </Button>
-          {/* A disabled control always says why. */}
-          {delivered && (
-            <p className="text-xs text-muted-foreground">{ALREADY_DELIVERED}</p>
-          )}
+          {/* The control is no longer disabled for a delivered report, so
+              there is nothing to explain here. What the copy in the old folder
+              costs is said on the confirm step, which is the last screen before
+              the operation runs and the only one where it can change a mind. */}
         </div>
       </>
     );
@@ -406,6 +429,15 @@ export function MoveReportSection({ report }: { report: Report }) {
                 {labelFor(report.project_id, report.project_name)}
               </strong>{" "}
               to <strong>{labelFor(chosen.id, chosen.name)}</strong>?
+            </p>
+            {/* UNCONDITIONAL, not `{delivered && ...}`. See
+                DELIVERED_COPY_STAYS: the delivery can complete between this
+                panel rendering and the tap, which is precisely the case where
+                the sentence was needed and a conditional would have hidden it.
+                The cost of saying it when no copy exists is one line a PM
+                reads and ignores. */}
+            <p className="text-xs text-muted-foreground break-words">
+              {DELIVERED_COPY_STAYS}
             </p>
             <div className="flex flex-col sm:flex-row gap-2">
               <Button

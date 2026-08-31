@@ -51,6 +51,7 @@ const report: Report = {
   updated_at: "2026-02-01T00:00:00.000Z",
   updated_by: 3,
   updated_by_name: "Garrett Harman",
+  abandoned_copies: [],
 };
 
 /**

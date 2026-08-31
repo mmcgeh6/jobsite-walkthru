@@ -2,6 +2,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   db,
   reportDropboxSyncsTable,
+  reportAbandonedDeliveriesTable,
   MAX_PERMANENT_SYNC_FAILURES,
 } from "@workspace/db";
 
@@ -327,11 +328,39 @@ export interface DropboxSyncStore {
   ): Promise<boolean>;
   readStoredPdfRender(reportId: number): Promise<StoredPdfRender | null>;
   recordDropboxPath(reportId: number, dropboxPath: string): Promise<void>;
+  /**
+   * Resolves TRUE when it actually updated the row, FALSE when the row was not
+   * there any more.
+   *
+   * The boolean is not defensive. It used to be a bare UPDATE whose row count
+   * nobody read, and a zero-row update is a real, reachable state with a
+   * consequence: the re-filing route deletes this report's sync row, so an
+   * upload that lands after that delete has just written a file into a folder
+   * the report no longer belongs to. Discarding the count made that case log
+   * "pushed a report PDF to Dropbox" and leave the file untracked.
+   *
+   * The caller is expected to act on FALSE, not merely to notice it. See the
+   * abandoned-delivery branch in `syncOne`.
+   */
   recordSuccess(
     reportId: number,
     syncedRevision: number,
     syncedLayoutVersion: string | null,
     syncedProjectName: string | null,
+  ): Promise<boolean>;
+  /**
+   * Record a file left behind in a folder this report has left.
+   *
+   * Two callers, and the second is the one that matters. The re-filing route
+   * writes the copy it knowingly strands; `syncOne` writes the copy it
+   * discovers it stranded, when `recordSuccess` comes back false. Only the
+   * sweeper knows the path in that second case, which is why this lives on the
+   * store rather than only in the route.
+   */
+  recordAbandonedDelivery(
+    reportId: number,
+    dropboxPath: string,
+    deliveredAt: Date,
   ): Promise<void>;
   recordNothingToSend(reportId: number): Promise<void>;
   /**
@@ -748,7 +777,7 @@ async function recordSuccess(
   syncedRevision: number,
   syncedLayoutVersion: string | null,
   syncedProjectName: string | null,
-): Promise<void> {
+): Promise<boolean> {
   // THE DECLINE STAMP MOVES WITH EVERY DELIVERY, in one of two directions, and
   // the caller does not choose. Delivered bytes drawn by this build's own
   // renderer CLEAR it: the delivery ends the life the stamp described, and a
@@ -778,7 +807,7 @@ async function recordSuccess(
   // file. Both halves matter: a second writer of `synced_at` that omits the
   // stamps makes every row it touches permanently unvouched.
   const deliveredAt = new Date();
-  await db
+  const updated = await db
     .update(reportDropboxSyncsTable)
     .set({
       declinedLayoutVersion,
@@ -809,7 +838,55 @@ async function recordSuccess(
       lastError: null,
       updatedAt: new Date(),
     })
-    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+    .where(eq(reportDropboxSyncsTable.reportId, reportId))
+    // THE ROW COUNT IS READ, and that is the whole reason this returns
+    // anything. `returning` rather than `rowCount` so the answer comes from
+    // rows this statement can name, the same way the move route's guarded
+    // UPDATE reads `moved.length`.
+    //
+    // Zero rows is reachable and it is not benign: the re-filing route deletes
+    // this report's sync row, and the work this lease covers is not bounded by
+    // the lease (only the upload leg is), so an upload can land after that
+    // delete. The bytes are in the old jobsite's folder at that point and
+    // nothing else in the system will ever mention them.
+    .returning({ reportId: reportDropboxSyncsTable.reportId });
+
+  return updated.length > 0;
+}
+
+/**
+ * Written on the ONE path that knows a file was stranded, and idempotent.
+ *
+ * `ON CONFLICT DO UPDATE` rather than `DO NOTHING`: the same path can be
+ * stranded twice (move away, redeliver into it, move away again), and the row
+ * has to carry the LATEST pair of dates or the panel says a file went stale at
+ * a time it did not. `DO NOTHING` would silently keep the first answer.
+ *
+ * NOTHING EVER DELETES A ROW HERE on the delivery path, deliberately. The
+ * obvious rule, "clear the abandoned row when an upload writes that same path
+ * again", would put a second, cross-table statement inside `recordSuccess`,
+ * whose source-shape test pins that `synced_at` has exactly one writer and
+ * whose comment explains that a second writer omitting the stamps churns the
+ * client's folder twice a minute. A bug there degrades delivery for every
+ * report; what it would buy is one stale row in one panel. The read derives it
+ * instead: see `readAbandonedDeliveries`.
+ */
+async function recordAbandonedDelivery(
+  reportId: number,
+  dropboxPath: string,
+  deliveredAt: Date,
+): Promise<void> {
+  const abandonedAt = new Date();
+  await db
+    .insert(reportAbandonedDeliveriesTable)
+    .values({ reportId, dropboxPath, deliveredAt, abandonedAt })
+    .onConflictDoUpdate({
+      target: [
+        reportAbandonedDeliveriesTable.reportId,
+        reportAbandonedDeliveriesTable.dropboxPath,
+      ],
+      set: { deliveredAt, abandonedAt },
+    });
 }
 
 /**
@@ -1274,6 +1351,7 @@ export const dropboxSyncStore: DropboxSyncStore = {
   readStoredPdfRender,
   recordDropboxPath,
   recordSuccess,
+  recordAbandonedDelivery,
   recordNothingToSend,
   recordRendererDecline,
   recordActiveRenderer,

@@ -67,6 +67,7 @@ const report = (findings: Finding[]): Report => ({
   summary: "The east bay slab is not cured.",
   overall_status: "NOT READY",
   findings,
+  abandoned_copies: [],
   action_items_for_gc: ["Cure the slab"],
   created_at: "2026-01-01T00:00:00.000Z",
   pdf_url: "/api/reports/5/pdf",

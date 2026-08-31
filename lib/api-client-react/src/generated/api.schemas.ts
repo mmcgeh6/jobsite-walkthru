@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.23.0
+ * OpenAPI spec version: 0.24.0
  */
 export type HealthStatusStatus = typeof HealthStatusStatus[keyof typeof HealthStatusStatus];
 
@@ -139,7 +139,11 @@ export interface ReportProjectMoveInput {
 }
 
 /**
- * `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap.
+ * `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there.
+`already_delivered` was REMOVED in 0.24.0. A report Dropbox already holds can now be re-filed: the copy left behind is recorded and appears in `abandoned_copies` on the report. A client that still maps the value is harmless, the server no longer sends it.
+`delivery_in_progress` means a delivery holds the report right now. It is a wait of about a minute, not a refusal of the operation.
+`delivery_backing_off` is the other half of what `delivery_in_progress` used to cover. `retry_after` carries a live lease AND a failure backoff, and while `already_delivered` refused first the ambiguity was unreachable for a delivered report. It is reachable now, and the two waits differ by up to half an hour, so they are separate values: anything further out than one whole lease is provably a backoff and is named as one.
+`moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap.
  */
 export type ReportMoveRefusedReason = typeof ReportMoveRefusedReason[keyof typeof ReportMoveRefusedReason];
 
@@ -148,8 +152,8 @@ export const ReportMoveRefusedReason = {
   report_gone: 'report_gone',
   project_gone: 'project_gone',
   same_project: 'same_project',
-  already_delivered: 'already_delivered',
   delivery_in_progress: 'delivery_in_progress',
+  delivery_backing_off: 'delivery_backing_off',
   moved_meanwhile: 'moved_meanwhile',
 } as const;
 
@@ -158,7 +162,11 @@ export const ReportMoveRefusedReason = {
  */
 export interface ReportMoveRefused {
   error: string;
-  /** `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap. */
+  /** `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there.
+  `already_delivered` was REMOVED in 0.24.0. A report Dropbox already holds can now be re-filed: the copy left behind is recorded and appears in `abandoned_copies` on the report. A client that still maps the value is harmless, the server no longer sends it.
+  `delivery_in_progress` means a delivery holds the report right now. It is a wait of about a minute, not a refusal of the operation.
+  `delivery_backing_off` is the other half of what `delivery_in_progress` used to cover. `retry_after` carries a live lease AND a failure backoff, and while `already_delivered` refused first the ambiguity was unreachable for a delivered report. It is reachable now, and the two waits differ by up to half an hour, so they are separate values: anything further out than one whole lease is provably a backoff and is named as one.
+  `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap. */
   reason: ReportMoveRefusedReason;
 }
 
@@ -723,6 +731,16 @@ export const ReportOverallStatus = {
   COMPLETE: 'COMPLETE',
 } as const;
 
+export type ReportAbandonedCopiesItem = {
+  /** The stored path, RELATIVE to the configured Dropbox root, in the form the delivery froze it. Not recomputed: the point is to say where the file actually went, and a recomputed value would say where it would go today.
+  Rendered as text. It is not validated as a path shape here because it never becomes a link; a client that makes it one must validate it first, or a malformed value turns into a shared link covering every jobsite in the account. */
+  path: string;
+  /** When Dropbox received this copy. */
+  delivered_at: string;
+  /** When it stopped being current, which is when the report left the jobsite that path belongs to. */
+  abandoned_at: string;
+};
+
 export interface Report {
   id: number;
   dropbox_sync?: DropboxSync;
@@ -763,6 +781,11 @@ export interface Report {
   updated_by_name: string | null;
   /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
   updated_at: string;
+  /** Files this system knowingly left in a folder this report has left, newest first. Empty for almost every report, and required so that "nothing abandoned" and "talking to a server that cannot tell you" are different answers rather than the same one.
+  ON Report RATHER THAN ON DropboxSync deliberately. DropboxSync is also the body of the push endpoint, which is built from the delivery row alone; a required field there would either force a second query into that route or answer `[]` on a path that never looked.
+  A row appears when a delivered report is re-filed, and also when a delivery finishes after its own record was removed, which is the case nothing could see before 0.24.0. A row disappears on its own when a later delivery writes that exact path again: the read compares against the live delivery path rather than deleting anything, so the list can never name the file the contractor is meant to be holding.
+  Nothing here removes the file. That is a person's job in Dropbox today, which is why the full path is given rather than the folder. */
+  abandoned_copies: ReportAbandonedCopiesItem[];
 }
 
 export type ReportSummaryOverallStatus = typeof ReportSummaryOverallStatus[keyof typeof ReportSummaryOverallStatus];

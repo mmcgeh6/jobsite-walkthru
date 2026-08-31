@@ -72,6 +72,7 @@ const report = (sync: Partial<DropboxSync> | null): Report =>
     updated_at: "2026-08-11T09:00:00.000Z",
     updated_by: null,
     updated_by_name: null,
+    abandoned_copies: [],
     dropbox_sync: sync
       ? ({
           state: "pending",

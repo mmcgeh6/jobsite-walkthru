@@ -13,6 +13,7 @@ import {
   projectsTable,
   reportJobsTable,
   reportDropboxSyncsTable,
+  reportAbandonedDeliveriesTable,
 } from "@workspace/db";
 import {
   eq,
@@ -61,6 +62,7 @@ import {
   isDropboxDeliveryRunning,
   activeDropboxFolderLink,
   DropboxSyncError,
+  SYNC_LEASE_SECONDS,
 } from "../lib/dropbox-sync-runner";
 import { folderLinkResolver } from "../lib/dropbox-folder-link";
 import {
@@ -695,7 +697,53 @@ async function buildReportResponse(reportId: number) {
                 ),
               );
 
-      return { ...found, findings, frameRows };
+      // FILES LEFT IN A FOLDER THIS REPORT HAS LEFT, inside the same snapshot.
+      //
+      // Read here rather than after the transaction for the reason the sync
+      // join carries: the panel shows a delivery state and this list two lines
+      // apart, and reading them from two moments lets it say "Dropbox has this
+      // version" beside a stale copy that was cleared in between.
+      //
+      // THE `dropbox_path` TERM IS THE CLEARING RULE, and it is the whole
+      // reason nothing writes to this table on the delivery path. A row is
+      // abandoned only while no LIVE delivery holds that same path, so a
+      // redelivery into a previously stranded path stops the panel naming it
+      // without any statement running to say so. It cannot desynchronise, and
+      // it makes it physically impossible for this response to name the file
+      // that IS the current delivery, which is what stops the panel telling a
+      // PM to go and delete the document the contractor is meant to have.
+      //
+      // `IS DISTINCT FROM` rather than `<>`, because the live path is null for
+      // most of a report's life and `<> null` is null, which would filter out
+      // every row for exactly the reports that have nothing delivered.
+      //
+      // ORDERED, and both keys are needed. `abandoned_at DESC` is the useful
+      // order; `dropbox_path` breaks the tie, because two rows written in one
+      // transaction share a timestamp and an unordered array re-orders itself
+      // on every refetch under the reader's eyes.
+      const abandoned = await tx
+        .select({
+          dropboxPath: reportAbandonedDeliveriesTable.dropboxPath,
+          deliveredAt: reportAbandonedDeliveriesTable.deliveredAt,
+          abandonedAt: reportAbandonedDeliveriesTable.abandonedAt,
+        })
+        .from(reportAbandonedDeliveriesTable)
+        .where(
+          and(
+            eq(reportAbandonedDeliveriesTable.reportId, reportId),
+            sql`${reportAbandonedDeliveriesTable.dropboxPath} IS DISTINCT FROM (
+                  SELECT s.dropbox_path
+                    FROM report_dropbox_syncs s
+                   WHERE s.report_id = ${reportId}
+                )`,
+          ),
+        )
+        .orderBy(
+          desc(reportAbandonedDeliveriesTable.abandonedAt),
+          asc(reportAbandonedDeliveriesTable.dropboxPath),
+        );
+
+      return { ...found, findings, frameRows, abandoned };
     },
     { isolationLevel: "repeatable read" },
   );
@@ -709,6 +757,7 @@ async function buildReportResponse(reportId: number) {
     findings,
     sync,
     frameRows,
+    abandoned,
   } = row;
 
   // Counted AND expiry-filtered here rather than in SQL, because the surface
@@ -846,6 +895,35 @@ async function buildReportResponse(reportId: number) {
     updated_by: report.updatedBy,
     updated_by_name: editorName,
     dropbox_sync: dropboxSyncResponse(dropbox),
+    // ON `Report`, NOT ON `DropboxSync`, and that is a contract decision rather
+    // than convenience. `DropboxSync` is also the 202 body of
+    // `POST /:reportId/dropbox-push`, which builds from the pure
+    // `DropboxSyncStatus` derived from the sync row alone. Putting the field
+    // there would force a second query into that route or make a required field
+    // answer `[]` on a path that never looked, and `dropbox-sync-state.ts`
+    // defends its purity at length in its own docblock.
+    //
+    // Required and possibly empty, the same argument `created_by` makes: a
+    // client that cannot see the field is talking to a stale API, which is a
+    // different problem from a report with nothing abandoned.
+    abandoned_copies: abandoned.map((a) => ({
+      // THE FULL STORED PATH, relative to the configured root, passed through
+      // as text and deliberately NOT run through `assertRelativePdfPath`.
+      //
+      // That guard exists because `deriveFolderPath` turns a path into a folder
+      // and a malformed one makes a SHARED LINK cover the configured root, and
+      // therefore every jobsite in the account. This value creates no link: it
+      // is rendered as text so a person can find the file and delete it. A
+      // throw here would take down the whole report screen over a field nobody
+      // can be harmed by.
+      //
+      // THE MOMENT THIS BECOMES TAPPABLE, THE GUARD BECOMES MANDATORY. Whoever
+      // makes it a link is the one who has to add it.
+      path: a.dropboxPath,
+      // When Dropbox received the copy, not when we noticed it was stranded.
+      delivered_at: a.deliveredAt.toISOString(),
+      abandoned_at: a.abandonedAt.toISOString(),
+    })),
   };
 }
 
@@ -1090,8 +1168,8 @@ type MoveRefusalReason =
   | "report_gone"
   | "project_gone"
   | "same_project"
-  | "already_delivered"
   | "delivery_in_progress"
+  | "delivery_backing_off"
   | "moved_meanwhile";
 
 class MoveRefusal extends Error {
@@ -1113,14 +1191,28 @@ const MOVE_REFUSALS: Record<
     status: 409,
     error: "This report is already filed under that jobsite.",
   },
-  already_delivered: {
-    status: 409,
-    error:
-      "This report has already gone to Dropbox, so it cannot be re-filed yet.",
-  },
   delivery_in_progress: {
     status: 409,
     error: "A delivery is working on this report. Try again in a minute.",
+  },
+  // A SECOND REASON RATHER THAN A SECOND USE OF THE ONE ABOVE, because the two
+  // waits differ by up to half an hour and the sentence has to be true.
+  //
+  // `retry_after` carries a live lease, a transient backoff and a render-race
+  // nudge on one column, which the delivery route documents as an ambiguity it
+  // lives with. It was invisible here while `already_delivered` refused first;
+  // removing that refusal puts a report waiting out a failure backoff straight
+  // into this branch, and telling that PM to try again in a minute is a
+  // promise the sweeper will not keep.
+  //
+  // They can be told apart without a new column: a lease is bounded by
+  // `SYNC_LEASE_SECONDS`, so anything further out than one whole lease is a
+  // backoff. See the query below.
+  delivery_backing_off: {
+    status: 409,
+    error:
+      "This report's last delivery failed and it is waiting to try again. " +
+      "Re-file it once the delivery has settled.",
   },
   moved_meanwhile: {
     status: 409,
@@ -1305,22 +1397,90 @@ router.patch(
               // looking expired here, so the move proceeds while an upload is
               // in flight to the old jobsite's folder.
               leaseHeld: sql<boolean>`coalesce(${reportDropboxSyncsTable.retryAfter}, '-infinity'::timestamp) >= ${DB_NOW_NAIVE}`,
+              // FURTHER OUT THAN A WHOLE LEASE, therefore not a lease.
+              //
+              // `claim` sets `retry_after = now() + SYNC_LEASE_SECONDS`, so a
+              // live lease can never sit more than one lease ahead of now. A
+              // value beyond that came from the backoff curve, whose ceiling is
+              // thirty minutes. This is the only thing that separates the two
+              // meanings that share this column, and it separates them without
+              // a migration.
+              //
+              // Evaluated by the DATABASE for the same reason `leaseHeld` is:
+              // the comparison is between the database's clock and a value the
+              // database wrote, and routing it through this process's clock
+              // puts skew between two machines into a decision about whether an
+              // upload is running.
+              backingOff: sql<boolean>`coalesce(${reportDropboxSyncsTable.retryAfter}, '-infinity'::timestamp) > ${DB_NOW_NAIVE} + make_interval(secs => ${SYNC_LEASE_SECONDS})`,
             })
             .from(reportDropboxSyncsTable)
             .where(eq(reportDropboxSyncsTable.reportId, reportId))
             .for("update");
 
           if (sync) {
-            // ORDER MATTERS. A delivered report being re-delivered after an
-            // edit holds a lease AND has a `synced_at`, and telling that PM to
-            // try again in a minute would be false: it is refused for as long
-            // as the copy in the old folder is unaccounted for, not until the
-            // sweeper finishes.
-            if (sync.syncedAt !== null) {
-              throw new MoveRefusal("already_delivered");
+            // ORDER INVERTED, and the inversion is the card.
+            //
+            // It used to refuse `already_delivered` FIRST, and the comment here
+            // argued that a delivered report re-delivering after an edit holds
+            // a lease AND a `synced_at`, so naming the lease would be false:
+            // the report was refused until the copy in the old folder was
+            // accounted for, not until the sweeper finished.
+            //
+            // Accounting for that copy is exactly what this route now does, so
+            // the argument inverts with it. What is left is the lease, and the
+            // lease has to be checked FIRST: it means an upload may be in
+            // flight to the destination frozen before the move, and this
+            // transaction is about to delete the row that records where that
+            // upload is going.
+            //
+            // The backoff is split out ahead of the lease because it is the
+            // stronger statement of the two: a row more than a whole lease out
+            // is provably not a live lease, so answering "a delivery is working
+            // on this" would be false. Both are 409 and neither writes.
+            if (sync.backingOff) {
+              throw new MoveRefusal("delivery_backing_off");
             }
             if (sync.leaseHeld) {
               throw new MoveRefusal("delivery_in_progress");
+            }
+
+            // THE COPY LEFT BEHIND, recorded before the row that names it goes.
+            //
+            // Conditional on `synced_at`, NOT on `dropbox_path`. The path is
+            // frozen when it is COMPUTED, before the folder exists and long
+            // before anything uploads, so a report whose upload never succeeded
+            // carries a path and no file. Keying off the path would record a
+            // row for a file that does not exist and send somebody hunting for
+            // it. `synced_at` is written only after an upload returns, so it is
+            // the only column here that means "Dropbox has this".
+            //
+            // Inside the transaction with the delete below, so the record and
+            // the removal of its source are one atomic step. A crash between
+            // them would either leave the report unmoved with a spurious
+            // abandoned row, or move it with the file untracked, and the second
+            // is the failure this whole route is being changed to prevent.
+            if (sync.syncedAt !== null && sync.dropboxPath !== null) {
+              await tx
+                .insert(reportAbandonedDeliveriesTable)
+                .values({
+                  reportId,
+                  dropboxPath: sync.dropboxPath,
+                  deliveredAt: sync.syncedAt,
+                  abandonedAt: new Date(),
+                })
+                // The same path can be stranded twice: move away, redeliver
+                // into it, move away again. One row carrying the latest pair of
+                // dates, never two rows and never a stale first answer.
+                .onConflictDoUpdate({
+                  target: [
+                    reportAbandonedDeliveriesTable.reportId,
+                    reportAbandonedDeliveriesTable.dropboxPath,
+                  ],
+                  set: {
+                    deliveredAt: sync.syncedAt,
+                    abandonedAt: new Date(),
+                  },
+                });
             }
 
             // DELETED, not nulled column by column, and the schema argues both

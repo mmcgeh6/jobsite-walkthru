@@ -57,6 +57,7 @@ const report: Report = {
   updated_at: "2026-02-01T00:00:00.000Z",
   updated_by: null,
   updated_by_name: null,
+  abandoned_copies: [],
 };
 
 const photoFile = (

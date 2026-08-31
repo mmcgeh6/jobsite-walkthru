@@ -240,7 +240,12 @@ function makeHarness(
           },
     ),
     recordDropboxPath: track("recordDropboxPath", undefined),
-    recordSuccess: track("recordSuccess", undefined),
+    // TRUE, because true is what the real store answers when the row it meant
+    // to update is still there. A fake resolving `undefined` would make every
+    // delivery in this file take the abandoned-copy branch, which is the
+    // opposite of the ordinary path these tests describe.
+    recordSuccess: track("recordSuccess", true),
+    recordAbandonedDelivery: track("recordAbandonedDelivery", undefined),
     recordNothingToSend: track("recordNothingToSend", undefined),
     recordRendererDecline: track("recordRendererDecline", undefined),
     recordActiveRenderer: track("recordActiveRenderer", undefined),

@@ -3,11 +3,15 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.23.0
+ * OpenAPI spec version: 0.24.0
  */
 
 /**
- * `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap.
+ * `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there.
+`already_delivered` was REMOVED in 0.24.0. A report Dropbox already holds can now be re-filed: the copy left behind is recorded and appears in `abandoned_copies` on the report. A client that still maps the value is harmless, the server no longer sends it.
+`delivery_in_progress` means a delivery holds the report right now. It is a wait of about a minute, not a refusal of the operation.
+`delivery_backing_off` is the other half of what `delivery_in_progress` used to cover. `retry_after` carries a live lease AND a failure backoff, and while `already_delivered` refused first the ambiguity was unreachable for a delivered report. It is reachable now, and the two waits differ by up to half an hour, so they are separate values: anything further out than one whole lease is provably a backoff and is named as one.
+`moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap.
  */
 export type ReportMoveRefusedReason = typeof ReportMoveRefusedReason[keyof typeof ReportMoveRefusedReason];
 
@@ -16,7 +20,7 @@ export const ReportMoveRefusedReason = {
   report_gone: 'report_gone',
   project_gone: 'project_gone',
   same_project: 'same_project',
-  already_delivered: 'already_delivered',
   delivery_in_progress: 'delivery_in_progress',
+  delivery_backing_off: 'delivery_backing_off',
   moved_meanwhile: 'moved_meanwhile',
 } as const;
