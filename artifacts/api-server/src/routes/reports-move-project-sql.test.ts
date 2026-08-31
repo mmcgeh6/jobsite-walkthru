@@ -245,7 +245,18 @@ describe("the re-filing statements, as SQL", () => {
  * a defect this file claims to catch.
  */
 describe("this file still describes the route", () => {
-  const route = readFileSync(path.join(__dirname, "reports.ts"), "utf8");
+  const routeWithComments = readFileSync(
+    path.join(__dirname, "reports.ts"),
+    "utf8",
+  );
+  // COMMENTS STRIPPED, and this repo has the receipts for why: a source scan
+  // that reads them is satisfied by a term appearing in prose ABOUT the code
+  // rather than in the code, and this route is unusually heavily commented, so
+  // several of the fragments below are also words in the paragraphs beside
+  // them. A guard that a comment can satisfy is not a guard.
+  const route = routeWithComments
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/(^|[^:])\/\/[^\n]*/g, "$1");
 
   it.each([
     ["the report lock", '.for("update")'],
@@ -257,6 +268,18 @@ describe("this file still describes the route", () => {
       "the abandoned-copy record",
       "insert(reportAbandonedDeliveriesTable)",
     ],
+    // THE CONFLICT TARGET, not just the upsert. A mutation battery removed the
+    // whole `onConflictDoUpdate` and every test in the suite stayed green,
+    // because the builder in this file is a COPY and the drift list did not
+    // name it. Without it a path stranded twice raises a unique violation
+    // inside the move transaction and the re-filing 500s.
+    ["the upsert's conflict target", "onConflictDoUpdate({"],
+    // THE CLEARING RULE, which is a READ and therefore lives in no builder
+    // here at all. Dropping it lets the panel name the file that IS the live
+    // delivery, which is the one thing this feature must never do: it would be
+    // an instruction to delete the document the contractor is meant to hold.
+    // Same battery, same survival, same fix.
+    ["the live-path exclusion", "IS DISTINCT FROM"],
     // The condition, not just the statement. Keying the insert off the frozen
     // path instead of `synced_at` files a row for a file that was never
     // uploaded, because the path is written when it is COMPUTED.
@@ -272,7 +295,13 @@ describe("this file still describes the route", () => {
     // The positive control. A path that resolved to nothing would make every
     // assertion above vacuous, which is the failure this whole file exists to
     // refuse in the product.
-    expect(route).toContain('router.patch(\n  "/:reportId/project"');
-    expect(route.length).toBeGreaterThan(50_000);
+    expect(route).toContain('router.patch(');
+    expect(route).toContain('"/:reportId/project"');
+    expect(route.length).toBeGreaterThan(20_000);
+    // The comment stripper actually removed something, and did not remove
+    // everything. Without this the scan above could be running over an empty
+    // string and every `toContain` would fail loudly, or over an unstripped
+    // file and every one would pass vacuously.
+    expect(route.length).toBeLessThan(routeWithComments.length);
   });
 });

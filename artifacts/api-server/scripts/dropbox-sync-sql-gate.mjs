@@ -3914,6 +3914,223 @@ section(
   await q(`DELETE FROM dropbox_active_renderer WHERE id = 1`);
 }
 
+section(
+  "19. the abandoned-copy record: its constraints, and the read that clears it",
+);
+{
+  const projectA = (
+    await q(`INSERT INTO projects (name) VALUES ('Abandon A') RETURNING id`)
+  ).rows[0].id;
+  const projectB = (
+    await q(`INSERT INTO projects (name) VALUES ('Abandon B') RETURNING id`)
+  ).rows[0].id;
+  const reportX = (
+    await q(
+      `INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, revision)
+       VALUES ($1, 's', 'NOT READY', '[]'::jsonb, 1) RETURNING id`,
+      [projectA],
+    )
+  ).rows[0].id;
+
+  const PATH_A = "abandon-a-1/abandon-a-report-1.pdf";
+  const PATH_B = "abandon-b-2/abandon-b-report-1.pdf";
+
+  // ---- delivered_at NOT NULL, which is a real constraint and not tidiness.
+  //
+  // `dropbox_path` is frozen when the path is COMPUTED, before anything
+  // uploads, so a report whose upload never landed carries a path and no file.
+  // A row for that path sends a person hunting in Dropbox for something that
+  // does not exist. NOT NULL is what makes writing one a loud error.
+  let nullDelivered = null;
+  try {
+    await q(
+      `INSERT INTO report_abandoned_deliveries (report_id, dropbox_path, delivered_at)
+       VALUES ($1, $2, NULL)`,
+      [reportX, PATH_A],
+    );
+  } catch (err) {
+    nullDelivered = err.code;
+  }
+  check(
+    "a row with no delivery time is refused by the database",
+    nullDelivered === "23502",
+    `expected 23502, got ${nullDelivered}`,
+  );
+
+  // ---- the upsert, executed. The route's ON CONFLICT DO UPDATE, run twice.
+  const insertAbandoned = async (path, delivered, abandoned) =>
+    q(
+      `INSERT INTO report_abandoned_deliveries (report_id, dropbox_path, delivered_at, abandoned_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (report_id, dropbox_path)
+       DO UPDATE SET delivered_at = EXCLUDED.delivered_at,
+                     abandoned_at = EXCLUDED.abandoned_at`,
+      [reportX, path, delivered, abandoned],
+    );
+
+  await insertAbandoned(PATH_A, "2026-02-01 00:00:00", "2026-02-02 00:00:00");
+  await insertAbandoned(PATH_A, "2026-03-01 00:00:00", "2026-03-02 00:00:00");
+  // `to_char`, so POSTGRES formats the timestamp and no JavaScript timezone
+  // touches it. Reading the column raw hands back a `Date` built from a naive
+  // timestamp in the runner's local zone, so an ISO comparison passes west of
+  // UTC and fails east of it. A gate that is green on one developer's machine
+  // and red on another gets deleted rather than investigated.
+  const afterUpsert = (
+    await q(
+      `SELECT count(*)::int AS n,
+              to_char(max(delivered_at), 'YYYY-MM-DD') AS d
+         FROM report_abandoned_deliveries WHERE report_id = $1`,
+      [reportX],
+    )
+  ).rows[0];
+  check(
+    "stranding the same path twice keeps ONE row, not two",
+    afterUpsert.n === 1,
+    `${afterUpsert.n} rows`,
+  );
+  // DO UPDATE, not DO NOTHING. The dates have to be the LATEST pair or the
+  // panel says a copy went stale at a time it did not.
+  // `toISOString`, because this driver hands back a `Date` here rather than the
+  // text Postgres printed. Comparing `String(date)` matches the runtime's local
+  // rendering ("Sun Mar 01 2026 ... GMT-0300"), which starts with a weekday, so
+  // a prefix test against an ISO date fails on a correct value and would have
+  // been "fixed" by loosening the assertion instead of reading it.
+  check(
+    "and the row carries the LATEST delivery time, not the first",
+    afterUpsert.d === "2026-03-01",
+    String(afterUpsert.d),
+  );
+
+  // ---- the clearing rule, executed. THIS IS THE ONE THE UNIT TESTS CANNOT
+  // SEE: a mutation that deleted the whole exclusion survived every test in
+  // the suite, because the route tests run against a recording fake that
+  // cannot evaluate a predicate and the rendered-SQL test reads a copy.
+  const readAbandoned = async () =>
+    (
+      await q(
+        `SELECT a.dropbox_path
+           FROM report_abandoned_deliveries a
+          WHERE a.report_id = $1
+            AND a.dropbox_path IS DISTINCT FROM (
+                  SELECT s.dropbox_path FROM report_dropbox_syncs s
+                   WHERE s.report_id = $1
+                )
+          ORDER BY a.abandoned_at DESC, a.dropbox_path ASC`,
+        [reportX],
+      )
+    ).rows.map((r) => r.dropbox_path);
+
+  check(
+    "with no delivery row at all, the abandoned path is still listed",
+    JSON.stringify(await readAbandoned()) === JSON.stringify([PATH_A]),
+    JSON.stringify(await readAbandoned()),
+  );
+
+  // A live delivery to a DIFFERENT path: the old copy is still abandoned.
+  await q(
+    `INSERT INTO report_dropbox_syncs (report_id, dropbox_path, synced_at, updated_at)
+     VALUES ($1, $2, ${DB_NOW}, ${DB_NOW})`,
+    [reportX, PATH_B],
+  );
+  check(
+    "a delivery to another path leaves the abandoned one listed",
+    JSON.stringify(await readAbandoned()) === JSON.stringify([PATH_A]),
+    JSON.stringify(await readAbandoned()),
+  );
+
+  // The A -> B -> A case. A later delivery writes the previously stranded path,
+  // so the file at PATH_A is the CURRENT document again and naming it would be
+  // an instruction to delete what the contractor is meant to hold.
+  await q(
+    `UPDATE report_dropbox_syncs SET dropbox_path = $2 WHERE report_id = $1`,
+    [reportX, PATH_A],
+  );
+  check(
+    "a redelivery into the stranded path stops it being listed, with NO write",
+    JSON.stringify(await readAbandoned()) === JSON.stringify([]),
+    JSON.stringify(await readAbandoned()),
+  );
+  // AND THE ROW IS STILL THERE. The clearing is derived, so moving away again
+  // must bring it back rather than needing it to be re-inserted.
+  const stillStored = (
+    await q(
+      `SELECT count(*)::int AS n FROM report_abandoned_deliveries WHERE report_id = $1`,
+      [reportX],
+    )
+  ).rows[0].n;
+  check(
+    "the row itself survives, because nothing deletes it on the delivery path",
+    stillStored === 1,
+    `${stillStored} rows`,
+  );
+
+  // ---- the NULL trap. `IS DISTINCT FROM` and not `<>`.
+  //
+  // `dropbox_path` is null for most of a report's life, and `<> null` is null,
+  // which the WHERE reads as false. A `<>` here would filter out every
+  // abandoned row for exactly the reports that have nothing delivered, which is
+  // the population this feature is about.
+  await q(
+    `UPDATE report_dropbox_syncs SET dropbox_path = NULL WHERE report_id = $1`,
+    [reportX],
+  );
+  check(
+    "a delivery row with a NULL path does not hide the abandoned copy",
+    JSON.stringify(await readAbandoned()) === JSON.stringify([PATH_A]),
+    JSON.stringify(await readAbandoned()),
+  );
+
+  // ---- recordSuccess's row count, which is the whole orphan detector.
+  //
+  // A mutant returning a constant true survived every unit test, because the
+  // runner tests mock the store. Only a real engine can say whether the UPDATE
+  // reports what it actually touched.
+  const updateSynced = async (id) =>
+    (
+      await q(
+        `UPDATE report_dropbox_syncs SET synced_at = ${DB_NOW}, updated_at = ${DB_NOW}
+          WHERE report_id = $1 RETURNING report_id`,
+        [id],
+      )
+    ).rows.length;
+  check(
+    "recording a success against a live row reports one row",
+    (await updateSynced(reportX)) === 1,
+    "reported a row count other than 1",
+  );
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportX]);
+  check(
+    "recording a success against a DELETED row reports zero, not an error",
+    (await updateSynced(reportX)) === 0,
+    "reported a row count other than 0",
+  );
+
+  // ---- the cascade, which is the documented cost of this table.
+  //
+  // Deleting the report drops the record while the Dropbox file survives. That
+  // is the same trade `report_dropbox_syncs` already makes; it is checked here
+  // so it stays a decision rather than becoming a surprise.
+  await q(
+    `INSERT INTO report_abandoned_deliveries (report_id, dropbox_path, delivered_at, abandoned_at)
+     VALUES ($1, $2, ${DB_NOW}, ${DB_NOW})`,
+    [reportX, PATH_B],
+  );
+  await q(`DELETE FROM reports WHERE id = $1`, [reportX]);
+  const afterCascade = (
+    await q(
+      `SELECT count(*)::int AS n FROM report_abandoned_deliveries WHERE report_id = $1`,
+      [reportX],
+    )
+  ).rows[0].n;
+  check(
+    "deleting the report takes its abandoned records with it",
+    afterCascade === 0,
+    `${afterCascade} rows left`,
+  );
+
+  await q(`DELETE FROM projects WHERE id IN ($1, $2)`, [projectA, projectB]);
+}
+
 // A GATE THAT CHECKED NOTHING IS NOT A GATE THAT PASSED.
 //
 // The exit line below reads the failure counter only, so a script that reached

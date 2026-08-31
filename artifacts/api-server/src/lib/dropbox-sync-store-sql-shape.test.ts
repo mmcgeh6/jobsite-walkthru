@@ -196,6 +196,43 @@ describe("what the store records as delivered", () => {
     expect(keys.has("deliveredAt")).toBe(false);
   });
 
+  it("derives its answer from the rows the UPDATE touched, not from a constant", () => {
+    // THE ORPHAN DETECTOR'S ONLY INPUT.
+    //
+    // `syncOne` decides that an upload landed in a folder the report has left
+    // purely from this boolean, so a `recordSuccess` that always answered true
+    // would silently switch the whole detection off. A mutation battery proved
+    // it: replacing the return with `return true` survived every behavioural
+    // test in the suite, because the runner tests mock the store and the route
+    // tests run against a recording fake that cannot count rows.
+    //
+    // A source rule rather than a behavioural one, for the reason this whole
+    // file exists: exercising it needs a real engine, the manual PGlite gate
+    // does not call `recordSuccess`, and the gate DOES execute the equivalent
+    // statement (section 19) to prove that an UPDATE against a deleted row
+    // reports zero rather than raising. This assertion is the other half: that
+    // the function still reads that count instead of asserting an answer.
+    const marker = "async function recordSuccess(";
+    const start = source.indexOf(marker);
+    expect(start, "recordSuccess is gone from the store").toBeGreaterThan(-1);
+    const end = source.indexOf("\nasync function", start + marker.length);
+    const body = source.slice(start, end === -1 ? undefined : end);
+
+    // The statement has to ASK for rows back. Without `.returning`, drizzle's
+    // update resolves to something with no length and the comparison below is
+    // meaningless whatever it says.
+    expect(body).toContain(".returning({");
+    // And the return has to be computed from them. `toContain` on the whole
+    // expression rather than on "updated", which also appears in the
+    // declaration and would pass for a body that declared the variable and
+    // then ignored it.
+    expect(body).toContain("return updated.length > 0;");
+    // A literal return is the mutant this rule exists to refuse. Checked
+    // explicitly rather than left to the positive assertion above, because a
+    // body containing BOTH would satisfy it while the literal one ran first.
+    expect(body).not.toMatch(/return\s+(true|false)\s*;/);
+  });
+
   it("read the real object, rather than an empty string", () => {
     // The instrument check the rest of this file already insists on. A scan
     // that walked to the wrong brace, or over a renamed function, would pass
