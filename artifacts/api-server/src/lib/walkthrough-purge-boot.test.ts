@@ -1,10 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   announceState,
   reportPass,
   startWalkthroughPurge,
 } from "./walkthrough-purge-boot";
-import { PURGE_INTERVAL_MS, type PurgeResult } from "./walkthrough-purge";
+import {
+  MIN_ARMED_RETENTION_DAYS,
+  PURGE_INTERVAL_MS,
+  setWalkthroughPurger,
+  type PurgeResult,
+  type WalkthroughPurger,
+} from "./walkthrough-purge";
+import { setWalkthroughArchiveDestination } from "./walkthrough-archive";
 
 function result(over: Partial<PurgeResult> = {}): PurgeResult {
   return {
@@ -277,7 +284,7 @@ describe("reportPass", () => {
 describe("announcing what retention will do", () => {
   const configured = { videoFolder: "/Site Visit Videos", hasPurger: true };
 
-  it("says it is off when nothing is configured", () => {
+  it("says it is off, and points at the line that carries the reason", () => {
     const log = spyLog();
     announceState(log, { videoFolder: null, hasPurger: false }, {});
     expect(messages(log.info).join(" ")).toContain("retention is off");
@@ -286,16 +293,35 @@ describe("announcing what retention will do", () => {
     expect(log.error).not.toHaveBeenCalled();
   });
 
-  // A destination with no registered client is a half-configured deployment,
-  // and the pass would return an idle result. It must not read as running.
-  it("says it is off when the client was never registered", () => {
+  /**
+   * IT MUST NOT NAME A VARIABLE IT CANNOT SEE. `startWalkthroughArchive`
+   * refuses for four different reasons and three of them leave
+   * DROPBOX_VIDEO_FOLDER set: a folder naming the top level, missing
+   * credentials, and a collision with the report folder. An earlier version
+   * asserted "DROPBOX_VIDEO_FOLDER is not set" over all of them, which sends
+   * whoever is debugging the one thing they already did correctly.
+   */
+  it("does not blame a variable that may well be set", () => {
+    const log = spyLog();
+    announceState(log, { videoFolder: null, hasPurger: false }, {});
+    const said = JSON.stringify(log.info.mock.calls);
+    expect(said).not.toContain("DROPBOX_VIDEO_FOLDER");
+    expect(said).toContain("walkthrough archiving is off");
+  });
+
+  // A destination with no registered client is a half-wired deployment, not a
+  // configuration choice: the archive boot sets both or neither. The pass
+  // would return an idle result, which is indistinguishable from a quiet one.
+  it("calls a destination with no client a fault, not an off switch", () => {
     const log = spyLog();
     announceState(
       log,
       { videoFolder: "/Site Visit Videos", hasPurger: false },
       {},
     );
-    expect(messages(log.info).join(" ")).toContain("retention is off");
+    const said = messages(log.error).join(" ");
+    expect(said).toContain("no Dropbox client was registered");
+    expect(log.info).not.toHaveBeenCalled();
     expect(log.warn).not.toHaveBeenCalled();
   });
 
@@ -314,7 +340,7 @@ describe("announcing what retention will do", () => {
   });
 
   /**
-   * WARN rather than INFO for both configured states, matching the delivery
+   * WARN rather than INFO for the running states, matching the delivery
    * sweeper and the archiver, so the line survives a production log level.
    * "Will anything be removed from the client's Dropbox, and from where" is
    * what somebody reads first when a file goes missing.
@@ -335,11 +361,70 @@ describe("announcing what retention will do", () => {
     });
   });
 
-  // The three states are exclusive: exactly one line, every time.
+  /**
+   * ARMED IS NOT THE SAME QUESTION AS "WILL IT DELETE". `purgeExpiredWalkthroughs`
+   * refuses a retention below the floor and removes nothing, so announcing
+   * "ARMED" over that value confirms a switch that did not take effect. The
+   * boot line is only worth having if it agrees with the pass.
+   */
+  it("says armed but REFUSED when the retention is below the floor", () => {
+    const log = spyLog();
+    announceState(log, configured, {
+      WALKTHROUGH_PURGE_DELETE: "true",
+      WALKTHROUGH_RETENTION_DAYS: String(MIN_ARMED_RETENTION_DAYS - 1),
+    });
+    const said = messages(log.error).join(" ");
+    expect(said).toContain("REFUSED");
+    expect(said).toContain("nothing will be removed");
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.error.mock.calls[0]![0]).toMatchObject({
+      floor: MIN_ARMED_RETENTION_DAYS,
+      retentionDays: MIN_ARMED_RETENTION_DAYS - 1,
+    });
+  });
+
+  // The floor is a floor, not a window: the value AT it is accepted.
+  it("says ARMED at the floor exactly", () => {
+    const log = spyLog();
+    announceState(log, configured, {
+      WALKTHROUGH_PURGE_DELETE: "true",
+      WALKTHROUGH_RETENTION_DAYS: String(MIN_ARMED_RETENTION_DAYS),
+    });
+    expect(messages(log.warn).join(" ")).toContain("ARMED");
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  /**
+   * The value asked for travels with the line. `WALKTHROUGH_RETENTION_DAYS=30d`
+   * silently becomes 365, finds nothing expired, and reports a clean pass; a
+   * boot line reporting a bare 365 reads as though somebody chose it.
+   */
+  it("names a rejected retention value beside the one it fell back to", () => {
+    const log = spyLog();
+    announceState(log, configured, { WALKTHROUGH_RETENTION_DAYS: "30d" });
+    expect(log.warn.mock.calls[0]![0]).toMatchObject({
+      retentionDays: 365,
+      rejected: "30d",
+    });
+  });
+
+  it("carries no rejected field when the value was usable", () => {
+    const log = spyLog();
+    announceState(log, configured, { WALKTHROUGH_RETENTION_DAYS: "90" });
+    expect(log.warn.mock.calls[0]![0]).not.toHaveProperty("rejected");
+  });
+
+  // The states are exclusive: exactly one line, every time.
   it.each([
     ["unconfigured", { videoFolder: null, hasPurger: false }, {}],
+    ["half wired", { videoFolder: "/V", hasPurger: false }, {}],
     ["rehearsing", configured, {}],
     ["armed", configured, { WALKTHROUGH_PURGE_DELETE: "true" }],
+    [
+      "refused",
+      configured,
+      { WALKTHROUGH_PURGE_DELETE: "true", WALKTHROUGH_RETENTION_DAYS: "1" },
+    ],
   ])("prints exactly one line when %s", (_why, state, env) => {
     const log = spyLog();
     announceState(log, state, env);
@@ -368,5 +453,86 @@ describe("announcing what retention will do", () => {
       readState: () => ({ videoFolder: null, hasPurger: false }),
     });
     expect(order).toEqual(["announced", "ran"]);
+  });
+
+  /**
+   * THE ENVIRONMENT THE LINE READ IS THE ONE THE PASS RUNS AGAINST. They were
+   * two different objects: the announcement took `deps.env` and the pass was
+   * called with nothing, so it fell back to `process.env`. An injected
+   * `WALKTHROUGH_PURGE_DELETE=true` then printed ARMED over a pass that
+   * rehearsed, which is the exact disagreement this line exists to prevent.
+   */
+  it("runs the pass against the environment it announced", () => {
+    const env = { WALKTHROUGH_PURGE_DELETE: "true" };
+    const run = vi.fn(async () => result());
+    startWalkthroughPurge({
+      run,
+      setIntervalFn: fakeTimer().setIntervalFn,
+      log: spyLog(),
+      env,
+      readState: () => ({ videoFolder: "/V", hasPurger: true }),
+    });
+    expect(run).toHaveBeenCalledWith(env);
+  });
+});
+
+/**
+ * THE DEFAULT STATE READER, which every test above replaces.
+ *
+ * `readState` exists so the four states are testable, and injecting it in
+ * every test left the production reader unexercised: replacing it with
+ * `() => ({ videoFolder: null, hasPurger: false })` deletes the runtime half
+ * of this feature, makes every configured deployment announce "off", and
+ * leaves the whole suite green. That is the seam this repository keeps writing
+ * up, so it gets driven in both directions through the real module state.
+ */
+describe("the default state reader", () => {
+  afterEach(() => {
+    setWalkthroughArchiveDestination(null);
+    setWalkthroughPurger(null);
+  });
+
+  function boot(log: ReturnType<typeof spyLog>, env: NodeJS.ProcessEnv = {}) {
+    startWalkthroughPurge({
+      run: async () => result(),
+      setIntervalFn: fakeTimer().setIntervalFn,
+      log,
+      env,
+    });
+  }
+
+  it("reads the registered destination, so a configured boot says so", () => {
+    setWalkthroughArchiveDestination({
+      videoFolder: "/Site Visit Videos",
+      upload: {} as never,
+    });
+    setWalkthroughPurger({} as unknown as WalkthroughPurger);
+    const log = spyLog();
+    boot(log, { WALKTHROUGH_PURGE_DELETE: "true" });
+    const said = messages(log.warn).join(" ");
+    expect(said).toContain("ARMED");
+    expect(log.warn.mock.calls[0]![0]).toMatchObject({
+      videoFolder: "/Site Visit Videos",
+    });
+  });
+
+  it("reads the empty registry, so an unconfigured boot says off", () => {
+    const log = spyLog();
+    boot(log);
+    expect(messages(log.info).join(" ")).toContain("retention is off");
+  });
+
+  // The purger half on its own: the destination is what names the folder, and
+  // reading only one of the two registrations would report the wrong state.
+  it("reads the purger registration too", () => {
+    setWalkthroughArchiveDestination({
+      videoFolder: "/Site Visit Videos",
+      upload: {} as never,
+    });
+    const log = spyLog();
+    boot(log);
+    expect(messages(log.error).join(" ")).toContain(
+      "no Dropbox client was registered",
+    );
   });
 });
