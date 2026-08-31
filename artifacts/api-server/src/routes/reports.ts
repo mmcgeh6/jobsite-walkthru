@@ -1496,13 +1496,29 @@ router.patch(
             // abandoned row, or move it with the file untracked, and the second
             // is the failure this whole route is being changed to prevent.
             if (sync.syncedAt !== null && sync.dropboxPath !== null) {
+              // ONE `Date`, BOUND ONCE, and used by both arms of the upsert.
+              // The store's `recordSuccess` states the rule and the reason:
+              // two `new Date()` calls can straddle a millisecond, and a row
+              // whose two timestamps disagree by one is a row that has to be
+              // reasoned about later.
+              //
+              // The PROCESS clock, deliberately, and NOT `now()` even though
+              // the comparisons in this same transaction use the database's.
+              // `delivered_at` below is copied from `synced_at`, which
+              // `recordSuccess` wrote from a process clock. Taking this one
+              // from the database would put two clocks in one row, and if they
+              // disagreed the row would say it was abandoned before it was
+              // delivered. Neither column is ever compared against a database
+              // clock in a predicate; both are read for display and ordering,
+              // so agreeing with each other is what matters.
+              const abandonedAt = new Date();
               await tx
                 .insert(reportAbandonedDeliveriesTable)
                 .values({
                   reportId,
                   dropboxPath: sync.dropboxPath,
                   deliveredAt: sync.syncedAt,
-                  abandonedAt: new Date(),
+                  abandonedAt,
                 })
                 // The same path can be stranded twice: move away, redeliver
                 // into it, move away again. One row carrying the latest pair of
@@ -1514,7 +1530,7 @@ router.patch(
                   ],
                   set: {
                     deliveredAt: sync.syncedAt,
-                    abandonedAt: new Date(),
+                    abandonedAt,
                   },
                 });
             }

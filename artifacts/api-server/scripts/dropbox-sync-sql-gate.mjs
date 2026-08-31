@@ -3990,11 +3990,11 @@ section(
   );
   // DO UPDATE, not DO NOTHING. The dates have to be the LATEST pair or the
   // panel says a copy went stale at a time it did not.
-  // `toISOString`, because this driver hands back a `Date` here rather than the
-  // text Postgres printed. Comparing `String(date)` matches the runtime's local
-  // rendering ("Sun Mar 01 2026 ... GMT-0300"), which starts with a weekday, so
-  // a prefix test against an ISO date fails on a correct value and would have
-  // been "fixed" by loosening the assertion instead of reading it.
+  // Compared against the `to_char` TEXT selected above, so no driver `Date` and
+  // no local zone takes part. That is the point of formatting it in Postgres:
+  // an earlier version read the column raw, got a `Date` built from a naive
+  // timestamp in the runner's own zone, and passed west of UTC while failing
+  // east of it.
   check(
     "and the row carries the LATEST delivery time, not the first",
     afterUpsert.d === "2026-03-01",
