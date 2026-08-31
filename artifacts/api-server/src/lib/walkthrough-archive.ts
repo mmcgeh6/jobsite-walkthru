@@ -203,6 +203,17 @@ type ArchiveSubject = {
 
 export type WalkthroughArchiveDeps = {
   destination?: WalkthroughArchiveDestination | null;
+  /**
+   * INJECTED SO THE BOUND CAN BE PROVEN TO EXIST, not so it can be tuned.
+   *
+   * A mutation battery replaced `AbortSignal.timeout(ARCHIVE_DEADLINE_MS)` with
+   * a fresh `new AbortController().signal`, which never fires, and every test
+   * stayed green: the deadline was a comment rather than a bound. There is no
+   * way to watch a five minute timeout fire in a unit test, so the number
+   * becomes a parameter and a test drives a few milliseconds of it. The
+   * PRODUCTION value is still the constant below, asserted separately.
+   */
+  deadlineMs?: number;
   now?: () => Date;
   log?: Pick<typeof logger, "warn" | "info">;
   readJobsite?: (
@@ -315,7 +326,7 @@ export async function archiveWalkthrough(
     const dropboxPath = joinVideoPath(target.videoFolder, relative);
     const folderPath = dropboxPath.slice(0, dropboxPath.lastIndexOf("/"));
 
-    const signal = AbortSignal.timeout(ARCHIVE_DEADLINE_MS);
+    const signal = AbortSignal.timeout(deps.deadlineMs ?? ARCHIVE_DEADLINE_MS);
     await target.upload.ensureFolder(folderPath, signal);
     const sizeBytes = await target.upload.uploadLargeFile(
       dropboxPath,

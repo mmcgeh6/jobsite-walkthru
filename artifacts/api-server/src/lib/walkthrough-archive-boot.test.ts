@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "fs/promises";
+import path from "path";
+import { VIDEOS_DIR } from "./storage-paths";
 import { startWalkthroughArchive } from "./walkthrough-archive-boot";
 import {
   isWalkthroughArchiveRunning,
@@ -59,7 +62,10 @@ describe("startWalkthroughArchive", () => {
    * reached through the guard.
    */
   it("arms the video folder it was given, and the credentials behind it", async () => {
-    const upload = { ensureFolder: vi.fn(), uploadLargeFile: vi.fn() };
+    const upload = {
+      ensureFolder: vi.fn(async () => {}),
+      uploadLargeFile: vi.fn(async () => 1),
+    };
     const create = vi.fn(() => upload) as unknown as Parameters<
       typeof startWalkthroughArchive
     >[0]["createClient"];
@@ -80,26 +86,43 @@ describe("startWalkthroughArchive", () => {
       refreshToken: "refresh",
     });
 
-    // Drive one archive through the armed singleton and read where it aimed.
-    // A destination is only knowable by what it does.
-    const { archiveWalkthrough } = await import("./walkthrough-archive");
-    await archiveWalkthrough(
-      {
-        jobId: 1,
-        reportId: 2,
-        videoPath: "/nowhere/x.mp4",
-        originalFilename: "x.mp4",
-      },
-      {
-        readJobsite: async () => ({ projectId: 4, projectName: "Willow Bend" }),
-        record: async () => {},
-        log: { warn: vi.fn(), info: vi.fn() },
-      },
-    );
-    // The containment guard refuses that path before any upload, which is
-    // correct and is asserted elsewhere. What this proves is that the singleton
-    // the boot set is the one being consulted at all.
-    expect(upload.uploadLargeFile).not.toHaveBeenCalled();
+    // A REAL FILE INSIDE THE VIDEO DIRECTORY, because the containment guard
+    // runs BEFORE the destination is read. An earlier version of this test used
+    // a path that guard refuses, so it never reached the folder at all and
+    // asserted only that the singleton was consulted: `videoFolder:
+    // reportFolder` passed it, arming the reports folder as the video
+    // destination through the very guard written to prevent that.
+    await fs.mkdir(VIDEOS_DIR, { recursive: true });
+    const videoPath = path.join(VIDEOS_DIR, `boot-test-${process.pid}.mp4`);
+    await fs.writeFile(videoPath, "not really a video");
+    try {
+      const { archiveWalkthrough } = await import("./walkthrough-archive");
+      await archiveWalkthrough(
+        { jobId: 1, reportId: 2, videoPath, originalFilename: "x.mp4" },
+        {
+          readJobsite: async () => ({
+            projectId: 4,
+            projectName: "Willow Bend",
+          }),
+          record: async () => {},
+          log: { warn: vi.fn(), info: vi.fn() },
+        },
+      );
+
+      // WHERE IT AIMED. This is the assertion the whole test exists for.
+      expect(upload.uploadLargeFile).toHaveBeenCalledWith(
+        "/Site Visit Videos/willow-bend-4/willow-bend-report-2-walkthrough.mp4",
+        videoPath,
+        expect.any(Number),
+        expect.anything(),
+      );
+      expect(upload.ensureFolder).toHaveBeenCalledWith(
+        "/Site Visit Videos/willow-bend-4",
+        expect.anything(),
+      );
+    } finally {
+      await fs.rm(videoPath, { force: true });
+    }
   });
 
   it("refuses a folder that names the top level of the account", () => {

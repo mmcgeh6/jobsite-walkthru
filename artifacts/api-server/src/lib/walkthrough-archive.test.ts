@@ -4,6 +4,7 @@ import fs from "fs/promises";
 import os from "os";
 import {
   archiveWalkthrough,
+  ARCHIVE_DEADLINE_MS,
   describeFolderCollision,
   isWalkthroughArchiveRunning,
   joinVideoPath,
@@ -88,6 +89,27 @@ describe("describeFolderCollision", () => {
   it("does not mistake a shared name prefix for nesting", () => {
     expect(describeFolderCollision("/Reports", "/ReportsArchive")).toBeNull();
     expect(describeFolderCollision("/ReportsArchive", "/Reports")).toBeNull();
+  });
+
+  /**
+   * TWO SPELLINGS OF THE SAME FOLDER. Dropbox normalises paths to NFC, so a
+   * reports folder typed with a precomposed e-acute and a video folder typed
+   * with a combining accent are ONE folder to Dropbox and two different strings
+   * to a naive comparison. Without the normalisation the guard returns null,
+   * the boot arms, and walkthroughs are filed where the general contractor
+   * reads. A mutation battery deleted the `.normalize` call and nothing went
+   * red until this existed.
+   */
+  it("sees through two Unicode spellings of one folder name", () => {
+    const precomposed = "/R\u00e9ports"; // é as one code point
+    const decomposed = "/Re\u0301ports"; // e + combining acute
+    expect(precomposed).not.toBe(decomposed);
+    expect(describeFolderCollision(precomposed, decomposed)).toMatch(
+      /same folder/,
+    );
+    expect(
+      describeFolderCollision(precomposed, `${decomposed}/Videos`),
+    ).toMatch(/inside DROPBOX_ROOT_FOLDER/);
   });
 
   it("ignores leading and trailing slashes and case", () => {
@@ -259,6 +281,54 @@ describe("archiveWalkthrough", () => {
     }
   });
 
+  /**
+   * THE OTHER THREE ANSWERS. `containedIn` reports four kinds, and refusing
+   * only `outside` was a real bug in the sibling module, which says so at
+   * length. `absent` is an ordinary race with the reclamation sweep;
+   * `relocated` is a symlinked DIRECTORY component, which `O_NOFOLLOW` does not
+   * cover because it refuses only the final one. Both must refuse, and a
+   * battery narrowing the guard to `=== "outside"` walked past a test that
+   * drove only a foreign path.
+   */
+  // A MISSING FILE IS NOT THIS GUARD'S JOB, and finding that out is worth a
+  // line. `containedIn` realpaths the PARENT and never inspects the final
+  // component, so a path naming nothing inside a real directory answers
+  // `inside` and walks straight through here. What refuses it is
+  // `openRegularFile` inside the uploader, which is covered in
+  // `dropbox-client.test.ts`. Asserting a refusal here would have been an
+  // assertion about a path the product does not take.
+
+  it("refuses a walkthrough reached through a linked directory", async () => {
+    const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "elsewhere-"));
+    const target = path.join(elsewhere, "x.mp4");
+    await fs.writeFile(target, "not really a video");
+    const link = path.join(VIDEOS_DIR, `linked-${process.pid}`);
+    await fs.rm(link, { force: true });
+    await fs.symlink(elsewhere, link, "dir");
+    try {
+      const upload = uploaderSpy([]);
+      const outcome = await archiveWalkthrough(
+        {
+          jobId: 9,
+          reportId: 7,
+          videoPath: path.join(link, "x.mp4"),
+          originalFilename: "clip.mp4",
+        },
+        {
+          destination: destinationFor(upload),
+          readJobsite: jobsite,
+          record: async () => {},
+          log: silentLog,
+        },
+      );
+      expect(outcome).toBe("failed");
+      expect(upload.uploadLargeFile).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(link, { force: true });
+      await fs.rm(elsewhere, { recursive: true, force: true });
+    }
+  });
+
   it("does not record when the upload failed", async () => {
     await withVideoFile(async (videoPath) => {
       const record = vi.fn(async () => {});
@@ -417,6 +487,52 @@ describe("archiveWalkthrough", () => {
       expect(seen[0]).toBeInstanceOf(AbortSignal);
       expect(seen[0]!.aborted).toBe(false);
     });
+  });
+
+  /**
+   * THE DEADLINE FIRES. The test above proves both calls share ONE signal and
+   * proves nothing about whether that signal can ever abort: a fresh
+   * `new AbortController().signal` satisfies "is an AbortSignal" and "is not
+   * aborted yet", which is what a mutation battery used to walk straight past.
+   * Five minutes cannot be waited out, so the bound is driven at five
+   * milliseconds and the production number is pinned separately below.
+   */
+  it("gives up when the deadline passes", async () => {
+    await withVideoFile(async (videoPath) => {
+      const outcome = await archiveWalkthrough(
+        { jobId: 9, reportId: 7, videoPath, originalFilename: "clip.mp4" },
+        {
+          deadlineMs: 5,
+          destination: destinationFor({
+            ensureFolder: async () => {},
+            uploadLargeFile: async (_p, _l, _m, signal) => {
+              // What a real uploader does: waits on the network, and is
+              // abandoned when the caller's signal fires.
+              await new Promise((resolve, reject) => {
+                signal.addEventListener("abort", () =>
+                  reject(signal.reason as Error),
+                );
+                setTimeout(resolve, 5_000);
+              });
+              return 1;
+            },
+          }),
+          readJobsite: jobsite,
+          record: async () => {},
+          log: silentLog,
+        },
+      );
+      expect(outcome).toBe("failed");
+    });
+  });
+
+  it("holds the report queue for five minutes at the most", () => {
+    // A PIN, and it is only worth anything beside the test above. That one
+    // proves the mechanism is a real deadline; this one makes changing how long
+    // the job queue can be held a deliberate edit rather than a quiet one. The
+    // queue's concurrency is 1, so this number is time no other project
+    // manager's report is being built.
+    expect(ARCHIVE_DEADLINE_MS).toBe(300_000);
   });
 
   it("freezes the destination before it touches the network", async () => {
