@@ -831,9 +831,28 @@ section("0. the statements here still match the ones the server runs");
       "isNull(walkthroughArchivesTable.purgedAt)",
     ],
     ["purge: oldest first", ".orderBy(walkthroughArchivesTable.archivedAt)"],
+    // ONE ANCHOR PER ARM, not one contiguous string across all five.
+    //
+    // This was a single fragment spanning the whole OR, and adding a clause in
+    // the MIDDLE of it failed the gate for a product change that was correct:
+    // the executed half agreed, and only the anchor had not caught up. A
+    // contiguous anchor over a list asserts the list's ORDER and its
+    // ADJACENCY, neither of which anyone means to pin, and it breaks on every
+    // insertion. Per-arm anchors say what each is actually for and survive a
+    // sixth arm being added beside them.
+    ["purge: unreachable counts a row with no id", "dropboxId} is null"],
     [
-      "purge: the unreachable count is an OR of every fence failure",
-      "dropboxId} is null or ${walkthroughArchivesTable.dropboxId} not like 'id:%' or ${walkthroughArchivesTable.dropboxRev} is null or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from",
+      "purge: unreachable counts a row whose id is the wrong shape",
+      "dropboxId} not like 'id:%'",
+    ],
+    ["purge: unreachable counts a row with no revision", "dropboxRev} is null"],
+    [
+      "purge: unreachable counts a row whose revision is empty",
+      "btrim(${walkthroughArchivesTable.dropboxRev}) = ''",
+    ],
+    [
+      "purge: unreachable counts a row from another namespace",
+      "dropboxPathRoot} is distinct from ${pathRoot}",
     ],
     [
       "purge: the mark is fenced on the frozen path as well as the id",
