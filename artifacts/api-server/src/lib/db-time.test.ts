@@ -529,6 +529,47 @@ describe("the scanner reports what it is supposed to", () => {
     expect(bareNowInSql(source)).toEqual([5]);
   });
 
+  /**
+   * THE COLUMN WALK ITSELF, driven over fixtures.
+   *
+   * Found by mutation: dropping `"defaultNow"` from the accepted helper names
+   * left the whole suite green, and stayed green with a NEW
+   * `timestamp("last_seen_at").defaultNow()` column added on top, which emits a
+   * bare `DEFAULT now()` into the database. The population check above is a
+   * floor, so it catches a column leaving the count and is blind to one that
+   * was never in it. Nothing else drives this function directly, so this is
+   * where that gap closes.
+   */
+  it("collects drizzle's bare helper, not only .default", () => {
+    expect(
+      timestampDefaults('const c = timestamp("a").defaultNow().notNull();'),
+    ).toEqual([{ helper: "defaultNow", argument: null, line: 1 }]);
+  });
+
+  it("collects .default with the argument it was given", () => {
+    expect(
+      timestampDefaults('const c = timestamp("a").default(DB_NOW_NAIVE);'),
+    ).toEqual([{ helper: "default", argument: "DB_NOW_NAIVE", line: 1 }]);
+  });
+
+  // Through a longer builder chain, and after the default rather than before,
+  // since either order is valid and both appear in this schema.
+  it("finds it wherever it sits in the chain", () => {
+    expect(
+      timestampDefaults('const c = timestamp("a").notNull().defaultNow();'),
+    ).toHaveLength(1);
+  });
+
+  // And does not collect defaults on columns that are not timestamps, which is
+  // what made an earlier line-based version report `integer(...).default(0)`.
+  it.each([
+    ["an integer", 'const c = integer("a").default(0);'],
+    ["a text column", 'const c = text("a").default("queued");'],
+    ["a bare call to a function of the same name", "const c = defaultNow();"],
+  ])("does not collect %s", (_why, source) => {
+    expect(timestampDefaults(source)).toEqual([]);
+  });
+
   it.each([
     ["a bare default", "alter table t alter column c set default now();"],
     ["a backfill", "update t set c = now();"],
