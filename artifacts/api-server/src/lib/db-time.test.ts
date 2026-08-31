@@ -4,6 +4,10 @@ import { fileURLToPath } from "url";
 import { describe, expect, it } from "vitest";
 import { DB_NOW_NAIVE } from "@workspace/db/schema";
 import { PgDialect } from "drizzle-orm/pg-core";
+// The compiler itself, rather than a hand-rolled tokenizer. It is not a
+// declared dependency of this package, which already relies on the same
+// hoisting for the `tsc` in its own typecheck script.
+import * as ts from "typescript";
 
 /**
  * ONE CONVENTION FOR THE DATABASE CLOCK, HELD BY READING THE SOURCE.
@@ -47,134 +51,118 @@ const SCHEMA_DIR = join(DB_SRC, "schema");
 const MIGRATIONS = join(HERE, "../../../../lib/db/drizzle");
 
 /**
- * The `sql` template literals in a TypeScript source, and nothing else.
+ * Every piece of SQL TEXT this source hands to drizzle.
  *
- * SCOPED, because a bare `now()` is only wrong in SQL. An earlier version of
- * this scanned whole files and reported eight offenders on its first run, every
- * one of them a JavaScript function named `now`: the monotonic clock in
+ * PARSED BY THE TYPESCRIPT COMPILER, not by a tokenizer written here. The first
+ * version was written here, and review broke it in both directions within
+ * minutes, which is the honest argument against hand-rolling one:
+ * `total / /'/.test(s)` is a regular expression after a division, and a
+ * hand-rolled reader takes that quote as a string and swallows the rest of the
+ * file along with every violation in it; `/sql`now()/` is a regular expression
+ * that the same reader takes as a SQL template and reports; and `\x6eow()` is
+ * `now()` after an escape only a real scanner resolves. The compiler gets all
+ * three right, and it is already what this package's own typecheck script runs.
+ *
+ * SCOPED TO SQL, because a bare `now()` is only wrong there. An earlier version
+ * scanned whole files and reported eight offenders on its first run, every one
+ * of them a JavaScript function named `now`: the monotonic clock in
  * `db-health.ts` and the injectable clock in `dropbox-folder-link.ts`. A guard
  * that fires on correct code is deleted rather than obeyed, which is how a rule
- * stops applying.
+ * quietly stops applying, so all eight are kept as cases below.
  *
- * `${...}` interpolations drop back to code, so a `now()` inside one is a
- * JavaScript call and is not reported. Comments and ordinary strings are
- * skipped, and a `//` is only a comment when it is not inside one: it also
- * begins the authority of every `https://` URL in this tree, and a regex for
- * `//.*$` would eat the rest of those lines, hiding a violation rather than
- * reporting it.
+ * FOUR WAYS SQL REACHES DRIZZLE, and all four are collected:
+ *
+ *  - a tagged template, `` sql`...` ``;
+ *  - `sql.raw(...)`, whose argument is a plain STRING and so is invisible to
+ *    anything that only looks at templates;
+ *  - either of those reached through an import alias, `import { sql as q }`,
+ *    resolved from the import declaration rather than assumed;
+ *  - a string handed to `sql.join` or `sql.append`.
+ *
+ * Interpolations are not collected, because `${now()}` is a JavaScript call. A
+ * `${}` containing its own `sql` template still is, since the walk reaches that
+ * template as a node in its own right.
  */
-export function sqlRegions(source: string): { start: number; text: string }[] {
-  interface Frame {
-    kind: "sql" | "plain";
-    start: number;
-    text: string;
-    /** True while inside a `${...}`, where the content is code, not SQL. */
-    interpolating: boolean;
-    /** Nesting of plain braces inside that interpolation. */
-    depth: number;
-  }
-  const regions: { start: number; text: string }[] = [];
-  const stack: Frame[] = [];
-  let i = 0;
-  let mode: "code" | "line" | "block" | "'" | '"' = "code";
+export function sqlTexts(source: string): { text: string; line: number }[] {
+  const file = ts.createSourceFile(
+    "scanned.ts",
+    source,
+    ts.ScriptTarget.ESNext,
+    true,
+  );
 
-  const isSqlTagged = (at: number): boolean =>
-    /(?:^|[^A-Za-z0-9_$.])sql(?:\.raw\()?\s*$/.test(source.slice(0, at));
-
-  while (i < source.length) {
-    const c = source[i]!;
-    const next = source[i + 1];
-    const top = stack[stack.length - 1];
-
-    if (mode === "line") {
-      if (c === "\n") mode = "code";
-      i += 1;
-      continue;
-    }
-    if (mode === "block") {
-      if (c === "*" && next === "/") {
-        mode = "code";
-        i += 2;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (mode === "'" || mode === '"') {
-      if (c === "\\") {
-        i += 2;
-        continue;
-      }
-      if (c === mode) mode = "code";
-      i += 1;
-      continue;
-    }
-
-    // Inside a template literal, unless an interpolation put us back in code.
-    if (top && !top.interpolating) {
-      if (c === "\\") {
-        top.text += "  ";
-        i += 2;
-        continue;
-      }
-      if (c === "$" && next === "{") {
-        top.interpolating = true;
-        top.depth = 0;
-        top.text += "  ";
-        i += 2;
-        continue;
-      }
-      if (c === "`") {
-        const done = stack.pop()!;
-        if (done.kind === "sql") {
-          regions.push({ start: done.start, text: done.text });
+  // Drizzle's `sql` under whatever local name it was imported as. Seeded with
+  // the usual spelling so a fragment carrying no import still scans.
+  const tags = new Set<string>(["sql"]);
+  const collectAliases = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) {
+      const named = node.importClause?.namedBindings;
+      if (named && ts.isNamedImports(named)) {
+        for (const el of named.elements) {
+          if ((el.propertyName ?? el.name).text === "sql")
+            tags.add(el.name.text);
         }
-        i += 1;
-        continue;
       }
-      top.text += c;
-      i += 1;
-      continue;
     }
+    ts.forEachChild(node, collectAliases);
+  };
+  collectAliases(file);
 
-    // Ordinary code, which is also where an interpolation's body lives.
-    if (c === "/" && next === "/") {
-      mode = "line";
-      i += 2;
-      continue;
-    }
-    if (c === "/" && next === "*") {
-      mode = "block";
-      i += 2;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      mode = c;
-      i += 1;
-      continue;
-    }
-    if (c === "`") {
-      stack.push({
-        kind: isSqlTagged(i) ? "sql" : "plain",
-        start: i + 1,
-        text: "",
-        interpolating: false,
-        depth: 0,
+  const isTag = (node: ts.Node): boolean =>
+    ts.isIdentifier(node) && tags.has(node.text);
+  const isTagMember = (node: ts.Node): boolean =>
+    ts.isPropertyAccessExpression(node) &&
+    isTag(node.expression) &&
+    ["raw", "join", "append"].includes(node.name.text);
+
+  const found: { text: string; line: number }[] = [];
+  const lineOf = (node: ts.Node) =>
+    file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
+
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isTaggedTemplateExpression(node) &&
+      (isTag(node.tag) || isTagMember(node.tag))
+    ) {
+      const t = node.template;
+      // The COOKED text, so `\x6eow()` is read as the `now()` it becomes. The
+      // spans are joined with a space rather than concatenated, so two halves
+      // of an interpolation cannot spell a `now()` neither of them contains.
+      found.push({
+        text: ts.isNoSubstitutionTemplateLiteral(t)
+          ? t.text
+          : [t.head.text, ...t.templateSpans.map((s) => s.literal.text)].join(
+              " ",
+            ),
+        line: lineOf(node),
       });
-      i += 1;
-      continue;
     }
-    if (top?.interpolating) {
-      if (c === "{") top.depth += 1;
-      else if (c === "}") {
-        if (top.depth === 0) {
-          top.interpolating = false;
-        } else top.depth -= 1;
+    if (ts.isCallExpression(node) && isTagMember(node.expression)) {
+      for (const arg of node.arguments) {
+        if (ts.isStringLiteralLike(arg)) {
+          found.push({ text: arg.text, line: lineOf(arg) });
+        }
       }
     }
-    i += 1;
-  }
-  return regions;
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+/**
+ * SQL with SQL's own comments removed.
+ *
+ * Postgres has two comment forms and prose in either of them is not a
+ * statement. Reporting `` sql`select 1 /* now() *' + '/` `` would be a false
+ * positive of exactly the kind that gets a guard deleted.
+ */
+export function stripSqlComments(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split("\n")
+    .map((line) => line.replace(/--.*$/, ""))
+    .join("\n");
 }
 
 /**
@@ -213,23 +201,83 @@ function scanText(text: string): number[] {
 /** Bare `now()` inside a SQL template, with the line it is on. */
 export function bareNowInSql(source: string): number[] {
   const lines: number[] = [];
-  for (const region of sqlRegions(source)) {
-    for (const at of scanText(region.text)) {
-      lines.push(source.slice(0, region.start + at).split("\n").length);
-    }
+  for (const chunk of sqlTexts(source)) {
+    for (const _ of scanText(stripSqlComments(chunk.text)))
+      lines.push(chunk.line);
   }
   return lines;
 }
 
 /** Bare `now()` in a migration, whose only comment syntax is `--`. */
 export function bareNowInMigration(source: string): number[] {
-  const stripped = source
-    .split("\n")
-    .map((l) => (l.trimStart().startsWith("--") ? "" : l))
-    .join("\n");
+  const stripped = stripSqlComments(source);
   return scanText(stripped).map(
     (at) => stripped.slice(0, at).split("\n").length,
   );
+}
+
+/**
+ * Every column default declared on a `timestamp(...)` column, as source text.
+ *
+ * ON THE AST, because the text version could be walked past. Review found that
+ * `timestamp("created_at").defaultNow /* session clock *' + '/ ().notNull()` is
+ * valid TypeScript in which the substring `.defaultNow(` never appears, so the
+ * prohibition missed it, and the two counts it was paired against BOTH fell by
+ * one together and still agreed. The compiler sees a call to `defaultNow`
+ * whatever is written between the name and the parenthesis.
+ */
+export function timestampDefaults(
+  source: string,
+): { helper: string; argument: string | null; line: number }[] {
+  const file = ts.createSourceFile(
+    "schema.ts",
+    source,
+    ts.ScriptTarget.ESNext,
+    true,
+  );
+  const out: { helper: string; argument: string | null; line: number }[] = [];
+
+  /** Whether a builder chain starts at `timestamp(...)`. */
+  const startsAtTimestamp = (node: ts.Expression): boolean => {
+    let cur: ts.Expression = node;
+    for (;;) {
+      if (ts.isCallExpression(cur)) {
+        if (
+          ts.isIdentifier(cur.expression) &&
+          cur.expression.text === "timestamp"
+        ) {
+          return true;
+        }
+        cur = cur.expression;
+        continue;
+      }
+      if (ts.isPropertyAccessExpression(cur)) {
+        cur = cur.expression;
+        continue;
+      }
+      return false;
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      (node.expression.name.text === "default" ||
+        node.expression.name.text === "defaultNow") &&
+      startsAtTimestamp(node.expression.expression)
+    ) {
+      const arg = node.arguments[0];
+      out.push({
+        helper: node.expression.name.text,
+        argument: arg ? arg.getText(file) : null,
+        line: file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1,
+      });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return out;
 }
 
 function tsFilesUnder(dir: string): string[] {
@@ -325,35 +373,37 @@ describe("the database clock is written one way", () => {
     expect([...GRANDFATHERED].filter((n) => !present.has(n))).toEqual([]);
   });
 
-  // The other direction. `defaultNow()` is drizzle's own helper and it emits a
-  // bare `DEFAULT now()`, which no scan of `.ts` for `now()` would ever see:
-  // the string never appears in the source. Deleting the import and reaching
-  // for the helper again is the shortest route back to this bug.
-  it("declares no column default with drizzle's bare helper", () => {
-    const offenders = tsFilesUnder(SCHEMA_DIR)
-      .filter((f) => readFileSync(f, "utf8").includes(".defaultNow("))
-      .map((f) => basename(f));
-    expect(offenders).toEqual([]);
+  /**
+   * THE OTHER DIRECTION, and it is the one a text scan cannot cover at all.
+   * `defaultNow()` emits the bare `DEFAULT now()` without the string `now()`
+   * ever appearing in the source, so no amount of scanning `.ts` for `now()`
+   * would see it. Deleting the import and reaching for drizzle's helper again
+   * is the shortest route back to this bug.
+   */
+  it("gives every timestamp default the shared constant, and nothing else", () => {
+    const wrong: string[] = [];
+    for (const file of tsFilesUnder(SCHEMA_DIR)) {
+      for (const d of timestampDefaults(readFileSync(file, "utf8"))) {
+        if (d.helper !== "default" || d.argument !== "DB_NOW_NAIVE") {
+          wrong.push(`${basename(file)}:${d.line} .${d.helper}(${d.argument})`);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
   });
 
-  it("gives every timestamp default the shared constant", () => {
-    const sources = tsFilesUnder(SCHEMA_DIR).map((f) =>
-      readFileSync(f, "utf8"),
+  /**
+   * AND THE POPULATION IS NOT EMPTY. Every assertion here expects an absence,
+   * which a walk that matched no columns satisfies perfectly. Thirteen is the
+   * count today; the assertion is that the walk found the columns at all, and
+   * found one in each of the eight files that declares any.
+   */
+  it("found the timestamp defaults it is asserting about", () => {
+    const perFile = tsFilesUnder(SCHEMA_DIR).map(
+      (f) => timestampDefaults(readFileSync(f, "utf8")).length,
     );
-    const timestampDefaults = sources
-      .flatMap((s) => s.split("\n"))
-      .filter((l) => /timestamp\(\s*"/.test(l) && l.includes(".default("));
-    const constantUses =
-      sources.join("\n").split(".default(DB_NOW_NAIVE)").length - 1;
-
-    expect(constantUses).toBeGreaterThan(0);
-    expect(
-      timestampDefaults.filter((l) => !l.includes(".default(DB_NOW_NAIVE)")),
-    ).toEqual([]);
-    // The line matcher goes blind if prettier ever wraps a declaration, and a
-    // blind matcher reports zero offenders. Pairing the two counts is what
-    // makes that a failure instead of a pass.
-    expect(timestampDefaults).toHaveLength(constantUses);
+    expect(perFile.reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(13);
+    expect(perFile.filter((n) => n > 0)).toHaveLength(8);
   });
 
   it("renders the constant as the UTC-cast clock", () => {
@@ -424,6 +474,54 @@ describe("the scanner reports what it is supposed to", () => {
     expect(
       bareNowInSql('const d = "https://example.com/x"; sql`now()`;'),
     ).toHaveLength(1);
+  });
+
+  /**
+   * THE ESCAPES REVIEW FOUND IN THE HAND-ROLLED VERSION, every one of which is
+   * a real bare `now()` reaching the database while the guard said clean. They
+   * are cases rather than a note because each is a way the rule stops applying
+   * silently, and the compiler is what closes them rather than a longer regex.
+   */
+  it.each([
+    [
+      "an import alias",
+      'import { sql as q } from "drizzle-orm";\nq`update reports set updated_at = now()`;',
+    ],
+    [
+      "a raw string, not a template",
+      'sql.raw("update reports set updated_at = now()");',
+    ],
+    ["a string handed to join", 'sql.join([sql.raw("select now()")]);'],
+    [
+      "a string handed to append",
+      'sql.empty().append(sql.raw("select now()"));',
+    ],
+    [
+      "a hex escape spelling it",
+      "sql`update reports set updated_at = \\x6eow()`;",
+    ],
+    [
+      "a violation after a regex that follows a division",
+      "const ratio = total / /'/.source.length;\nsql`select now()`;",
+    ],
+  ])("reports %s", (_why, source) => {
+    expect(bareNowInSql(source)).toHaveLength(1);
+  });
+
+  /**
+   * AND THE FALSE POSITIVES IT FOUND, which matter more. A guard that fires on
+   * correct code is removed, and then it catches nothing at all.
+   */
+  it.each([
+    ["a SQL block comment", "sql`select 1 /* now() */`;"],
+    ["a SQL line comment", "sql`select 1 -- now()\n`;"],
+    [
+      "a regular expression that looks like a tag",
+      "const r = /sql`now()/;\nconst s = `ok`;",
+    ],
+    ["two spans that only together spell it", "sql`select n${x}ow()`;"],
+  ])("does not report %s", (_why, source) => {
+    expect(bareNowInSql(source)).toEqual([]);
   });
 
   it("reports the line the violation is on", () => {
