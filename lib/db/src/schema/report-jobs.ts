@@ -11,6 +11,7 @@ import {
 import { usersTable } from "./users";
 import { projectsTable } from "./projects";
 import { reportsTable } from "./reports";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 /**
  * The check that says a row recorded as failed holds no report.
@@ -213,8 +214,8 @@ export const reportJobsTable = pgTable(
     // migration's backfill, which spells the cast out.
     heartbeatAt: timestamp("heartbeat_at"),
 
-    createdAt: timestamp("created_at").defaultNow().notNull(),
-    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
+    updatedAt: timestamp("updated_at").default(DB_NOW_NAIVE).notNull(),
   },
   (table) => [
     // The runner picks the oldest queued job that is not held back by

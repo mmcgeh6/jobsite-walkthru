@@ -331,14 +331,22 @@ describe("PATCH /:reportId", () => {
       .patch("/5")
       .send({ expected_revision: 2, summary: "corrected" });
 
-    // now(), not `new Date()`. The column default and the migration backfill
-    // both come from Postgres, and this value is printed on the PDF beside the
-    // revision, so an API clock that has stepped (or a second instance with a
-    // different one) could make revision 3 carry an earlier timestamp than
-    // revision 2 and read as the older document.
+    // The database clock, not `new Date()`. The column default and the
+    // migration backfill both come from Postgres, and this value is printed on
+    // the PDF beside the revision, so an API clock that has stepped (or a
+    // second instance with a different one) could make revision 3 carry an
+    // earlier timestamp than revision 2 and read as the older document.
+    //
+    // AND THE UTC CAST, not a bare `now()`, which this asserted until the
+    // convention landed. `now()` is a `timestamptz` and the column is naive, so
+    // a bare one is stored through the SESSION time zone while delivery reads
+    // it back as UTC. Asserting only "a database clock" passes on the spelling
+    // that reintroduces that.
     const written = setOn("");
     expect(written?.updatedAt).not.toBeInstanceOf(Date);
-    expect(describeCondition(written?.updatedAt)).toBe("now()");
+    expect(describeCondition(written?.updatedAt)).toBe(
+      "(now() AT TIME ZONE 'UTC')",
+    );
   });
 
   it("filters the update to the report in the URL", async () => {
@@ -542,9 +550,12 @@ describe("PATCH /:reportId/findings/:findingId", () => {
     expect(describeCondition(reportSet?.values.revision)).toBe(
       "reports.revision + 1",
     );
-    // now(), for the same reason the report route uses it: one clock writes
-    // this column, and it is printed on the PDF.
-    expect(describeCondition(reportSet?.values.updatedAt)).toBe("now()");
+    // The database clock, for the same reason the report route uses it: one
+    // clock writes this column, and it is printed on the PDF. The UTC cast is
+    // part of the assertion; see the report route's own case.
+    expect(describeCondition(reportSet?.values.updatedAt)).toBe(
+      "(now() AT TIME ZONE 'UTC')",
+    );
   });
 
   it("writes only the finding fields the caller sent", async () => {

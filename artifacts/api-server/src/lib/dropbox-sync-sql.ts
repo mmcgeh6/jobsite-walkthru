@@ -3,7 +3,10 @@ import { sql } from "drizzle-orm";
 // without DATABASE_URL and opens a pool at module load; the subpath does
 // neither, which is what keeps this module importable by the suite. That
 // importability is the entire reason this file exists.
-import { MAX_PERMANENT_SYNC_FAILURES } from "@workspace/db/schema";
+import {
+  DB_NOW_NAIVE,
+  MAX_PERMANENT_SYNC_FAILURES,
+} from "@workspace/db/schema";
 
 /**
  * Every SQL expression the Dropbox sweeper uses to talk about TIME.
@@ -20,16 +23,6 @@ import { MAX_PERMANENT_SYNC_FAILURES } from "@workspace/db/schema";
  * it, is the TIMEZONE CONVENTION header in `dropbox-sync-store.ts`. Read that
  * before changing anything here.
  */
-
-/**
- * The database clock, as a value safe to WRITE into a naive column.
- *
- * Every timestamp column in this schema is `timestamp` without a zone. A bare
- * `now()` is `timestamptz`, and assigning one to a naive column converts it
- * using the SESSION timezone, so it lands as a wall clock reading rather than
- * an instant. `AT TIME ZONE 'UTC'` is what makes it the instant it claims to be.
- */
-export const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`;
 
 /** The database clock as epoch milliseconds, for sending to the process. */
 export const DB_NOW_EPOCH_MS = sql`(EXTRACT(EPOCH FROM now()) * 1000)`;
