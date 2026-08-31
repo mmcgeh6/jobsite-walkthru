@@ -859,10 +859,17 @@ section("0. the statements here still match the ones the server runs");
     ],
   ];
   for (const [name, fragment] of purgeFragments) {
+    // THE DETAIL ONLY ON FAILURE. `check` prints it either way, so a
+    // failure-phrased string made eleven PASSING lines read as
+    // "ok ... (not found in ...)", which is exactly the shape a reader scores
+    // as a red gate. The message is worth keeping for a real failure, where the
+    // fragment is the thing you need; the loop above passes none at all and is
+    // harder to act on when it does fail.
+    const found = purgeHaystack.includes(squash(fragment));
     check(
       name,
-      purgeHaystack.includes(squash(fragment)),
-      `not found in walkthrough-purge-store.ts: ${fragment}`,
+      found,
+      found ? "" : `not found in walkthrough-purge-store.ts: ${fragment}`,
     );
   }
 
