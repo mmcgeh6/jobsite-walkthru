@@ -73,6 +73,10 @@ describe("expiredArchiveQuery", () => {
     const { sql } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
     expect(sql).toMatch(/"dropbox_id"\s+like\s+'id:%'/i);
     expect(sql).toMatch(/"dropbox_rev"\s+is\s+not\s+null/i);
+    // NON-EMPTY, not merely non-null. `deleteFile` refuses an empty revision,
+    // so selecting one hands it to that refusal on every tick and the row keeps
+    // its slot in this ordered window for ever.
+    expect(sql).toMatch(/btrim\((?:"[a-z_]+"\.)?"dropbox_rev"\)\s*<>\s*''/i);
   });
 
   /**
@@ -127,6 +131,9 @@ describe("unfencedArchiveCountQuery", () => {
     // row there must include it here. A row excluded by both is invisible.
     expect(sql).toMatch(/"dropbox_id"\s+not\s+like\s+'id:%'/i);
     expect(sql).toMatch(/"dropbox_rev"\s+is\s+null/i);
+    // The exact complement of the window: a row it refuses for an empty
+    // revision must be counted here, or it is invisible in both directions.
+    expect(sql).toMatch(/btrim\((?:"[a-z_]+"\.)?"dropbox_rev"\)\s*=\s*''/i);
     expect(sql).toMatch(/"dropbox_path_root"\s+is\s+distinct\s+from/i);
     expect(sql).toMatch(/"purged_at"\s+is\s+null/i);
     expect(sql).toMatch(/"archived_at"\s*<\s*\$\d/);
@@ -260,5 +267,48 @@ describe("the row-count adapters", () => {
       });
       expect(seen).toEqual([CUTOFF, ROOT]);
     });
+  });
+});
+
+/**
+ * The window and the count must be exact complements.
+ *
+ * A row the window refuses and the count ignores is invisible in both
+ * directions: nothing deletes it and nothing reports that nothing can. This is
+ * asserted as a property over the fence conditions rather than one example at a
+ * time, because the pair drifted once already: the empty-revision case was
+ * refused by the client, selected by the window, and counted by neither.
+ */
+describe("the window and the unreachable count are complements", () => {
+  const conditions = [
+    "dropbox_id",
+    "dropbox_rev",
+    "dropbox_path_root",
+    "purged_at",
+    "archived_at",
+  ];
+
+  it.each(conditions)("both statements mention %s", (column) => {
+    const window = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500)).sql;
+    const count = sqlOf(unfencedArchiveCountQuery(CUTOFF, ROOT)).sql;
+    expect(window).toContain(`"${column}"`);
+    expect(count).toContain(`"${column}"`);
+  });
+
+  // Every emptiness test in one is an emptiness test in the other. A `btrim`
+  // on only one side is exactly how the pair came apart.
+  it("tests the revision for emptiness on both sides", () => {
+    const window = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500)).sql;
+    const count = sqlOf(unfencedArchiveCountQuery(CUTOFF, ROOT)).sql;
+    expect(window.match(/btrim/gi) ?? []).toHaveLength(1);
+    expect(count.match(/btrim/gi) ?? []).toHaveLength(1);
+  });
+
+  // And the id's shape, the other condition that lives only in SQL.
+  it("tests the id's shape on both sides", () => {
+    const window = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500)).sql;
+    const count = sqlOf(unfencedArchiveCountQuery(CUTOFF, ROOT)).sql;
+    expect(window).toMatch(/like\s+'id:%'/i);
+    expect(count).toMatch(/not\s+like\s+'id:%'/i);
   });
 });

@@ -28,8 +28,11 @@ import type { ExpiredArchive } from "./walkthrough-purge";
  *
  *   - `archived_at < cutoff`: the retention itself.
  *   - `purged_at IS NULL`: not already done.
- *   - `dropbox_id LIKE 'id:%'` and `dropbox_rev IS NOT NULL`: the fence, BOTH
- *     halves. Rows written before these columns existed can never be addressed
+ *   - `dropbox_id LIKE 'id:%'` and a non-empty `dropbox_rev`: the fence, BOTH
+ *     halves. The revision is tested for emptiness rather than only for null,
+ *     because an empty `parent_rev` is the same request as none and the client
+ *     refuses it, which would put the row back at the head of this window on
+ *     every tick. Rows written before these columns existed can never be addressed
  *     safely and are excluded rather than deleted by path. The SHAPE of the id
  *     is checked here rather than only in the client: the client refuses a
  *     malformed one as a failure of that row, and a row that fails after the
@@ -66,6 +69,13 @@ export function expiredArchiveQuery(
         isNull(walkthroughArchivesTable.purgedAt),
         sql`${walkthroughArchivesTable.dropboxId} like 'id:%'`,
         isNotNull(walkthroughArchivesTable.dropboxRev),
+        // NON-EMPTY, not merely non-null, and the two are not the same guard.
+        // `deleteFile` refuses an empty revision because an empty `parent_rev`
+        // is the same request as none. Selecting such a row anyway would hand
+        // it to that refusal every tick, and since a row refused AFTER the
+        // window is drawn keeps its slot in the ordering for ever, this is the
+        // precise wedge the id-shape clause was moved in here to prevent.
+        sql`btrim(${walkthroughArchivesTable.dropboxRev}) <> ''`,
         sql`${walkthroughArchivesTable.dropboxPathRoot} is not distinct from ${pathRoot}`,
       ),
     )
@@ -108,6 +118,7 @@ export function unfencedArchiveCountQuery(
         sql`(${walkthroughArchivesTable.dropboxId} is null
           or ${walkthroughArchivesTable.dropboxId} not like 'id:%'
           or ${walkthroughArchivesTable.dropboxRev} is null
+          or btrim(${walkthroughArchivesTable.dropboxRev}) = ''
           or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from ${pathRoot})`,
       ),
     );

@@ -354,6 +354,7 @@ const PURGE_EXPIRED = `
      and "walkthrough_archives"."purged_at" is null
      and "walkthrough_archives"."dropbox_id" like 'id:%'
      and "walkthrough_archives"."dropbox_rev" is not null
+     and btrim("walkthrough_archives"."dropbox_rev") <> ''
      and "walkthrough_archives"."dropbox_path_root" is not distinct from $2)
    order by "walkthrough_archives"."archived_at"
    limit $3`;
@@ -366,6 +367,7 @@ const PURGE_UNFENCED = `
      and ("walkthrough_archives"."dropbox_id" is null
        or "walkthrough_archives"."dropbox_id" not like 'id:%'
        or "walkthrough_archives"."dropbox_rev" is null
+       or btrim("walkthrough_archives"."dropbox_rev") = ''
        or "walkthrough_archives"."dropbox_path_root" is distinct from $2))`;
 
 const PURGE_MARK = `
@@ -844,6 +846,10 @@ section("0. the statements here still match the ones the server runs");
     [
       "purge: the revision is required, so a delete always sends parent_rev",
       "isNotNull(walkthroughArchivesTable.dropboxRev)",
+    ],
+    [
+      "purge: an EMPTY revision is refused in the window, not just a null one",
+      "btrim(${walkthroughArchivesTable.dropboxRev}) <> ''",
     ],
     [
       "purge: the mark is fenced on the revision too",
@@ -4293,6 +4299,9 @@ section(
     // An id with no revision would delete whatever is at that id now, and
     // recursively if it names a folder.
     ["expired-no-revision", "2026-01-01", "id:ggg", null, ROOT, null],
+    // An EMPTY revision passes every null test on the way to the delete, and an
+    // empty parent_rev is the same request as none.
+    ["expired-empty-revision", "2026-01-01", "id:hhh", "", ROOT, null],
     ["expired-other-namespace", "2026-01-01", "id:ddd", "rev5", OTHER, null],
     [
       "expired-already-purged",
@@ -4341,11 +4350,11 @@ section(
   );
 
   const unfenced = await q(PURGE_UNFENCED, [CUT, ROOT]);
-  // Unfenced, malformed id, no revision, foreign namespace, and the
-  // null-namespace row (which is a different namespace from ROOT). Five.
+  // Unfenced, malformed id, no revision, EMPTY revision, foreign namespace, and
+  // the null-namespace row (a different namespace from ROOT). Six.
   check(
     "purge: the unreachable count is every expired row the window refuses",
-    Number(unfenced.rows[0].count) === 5,
+    Number(unfenced.rows[0].count) === 6,
     `got ${unfenced.rows[0].count}`,
   );
 
