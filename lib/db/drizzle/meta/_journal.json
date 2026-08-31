@@ -183,6 +183,13 @@
       "when": 1788186841272,
       "tag": "0025_walkthrough_archives",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1788194222197,
+      "tag": "0026_mushy_frog_thor",
+      "breakpoints": true
     }
   ]
 }

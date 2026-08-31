@@ -9,6 +9,7 @@ import {
   MAX_WALKTHROUGH_BYTES,
   videoExtensionOf,
 } from "@workspace/video-upload";
+import type { WalkthroughUploadResult } from "./dropbox-client";
 import { MAX_SLUG_SEGMENT, slugifyProjectName } from "./report-filenames";
 import { containedIn } from "./report-artifacts";
 import { VIDEOS_DIR } from "./storage-paths";
@@ -67,7 +68,7 @@ export type WalkthroughArchiveDestination = {
   upload: WalkthroughUploader;
 };
 
-/** The one method this needs from the Dropbox client. */
+/** The methods this needs from the Dropbox client. */
 export interface WalkthroughUploader {
   ensureFolder(folderPath: string, signal: AbortSignal): Promise<void>;
   uploadLargeFile(
@@ -75,7 +76,7 @@ export interface WalkthroughUploader {
     localPath: string,
     maxBytes: number,
     signal: AbortSignal,
-  ): Promise<number>;
+  ): Promise<WalkthroughUploadResult>;
 }
 
 export function setWalkthroughArchiveDestination(
@@ -87,6 +88,19 @@ export function setWalkthroughArchiveDestination(
 /** Whether a finished job's walkthrough will be sent anywhere. */
 export function isWalkthroughArchiveRunning(): boolean {
   return destination !== null;
+}
+
+/**
+ * Where the archiver writes, for a reader that needs the folder itself.
+ *
+ * The retention purge is the caller: it compares each recorded path against the
+ * folder currently configured, and that folder must be the one the archiver
+ * validated at boot rather than a fresh read of `process.env`. A half
+ * configured deployment would otherwise let the purge answer questions about a
+ * destination nothing had checked.
+ */
+export function walkthroughArchiveDestination(): WalkthroughArchiveDestination | null {
+  return destination;
 }
 
 /**
@@ -107,6 +121,32 @@ export function isWalkthroughArchiveRunning(): boolean {
 export const ARCHIVE_DEADLINE_MS = 5 * 60_000;
 
 /**
+ * One Dropbox folder path, reduced to what a comparison may look at.
+ *
+ * NFC BEFORE ANYTHING ELSE. Dropbox normalises paths to NFC, so "/Réports"
+ * typed with a precomposed e-acute and "/Réports/Videos" typed with a combining
+ * accent are the SAME folder to Dropbox and two different strings here. Without
+ * this the collision guard returns null on that pair, the boot arms, and
+ * walkthroughs are filed inside the folder a general contractor reads, which is
+ * the exact outcome that guard exists to prevent.
+ *
+ * Lower-cased because Dropbox is case-insensitive, so a difference in case is
+ * not a difference in folder.
+ *
+ * EXPORTED SO THERE IS ONE COPY. The retention purge compares a recorded path
+ * against the configured folder and needs the identical rule; a second
+ * hand-written normaliser is the drift this repository has been bitten by
+ * before, and the failure would be silent in the direction that deletes things.
+ */
+export function normaliseDropboxFolder(value: string): string {
+  return value
+    .normalize("NFC")
+    .trim()
+    .replace(/^\/+|\/+$/g, "")
+    .toLowerCase();
+}
+
+/**
  * Refuse a video destination that collides with the report destination.
  *
  * BOTH ARE HAND-TYPED INTO THE RENDER DASHBOARD, because the blueprint has never
@@ -125,20 +165,8 @@ export function describeFolderCollision(
   reportFolder: string,
   videoFolder: string,
 ): string | null {
-  // NFC BEFORE ANYTHING ELSE. Dropbox normalises paths to NFC, so "/Réports"
-  // typed with a precomposed e-acute and "/Réports/Videos" typed with a
-  // combining accent are the SAME folder to Dropbox and two different strings
-  // here. Without this the guard returns null on that pair, the boot arms, and
-  // walkthroughs are filed inside the folder a general contractor reads, which
-  // is the exact outcome this function exists to prevent.
-  const normalise = (value: string): string =>
-    value
-      .normalize("NFC")
-      .trim()
-      .replace(/^\/+|\/+$/g, "")
-      .toLowerCase();
-  const reports = normalise(reportFolder);
-  const videos = normalise(videoFolder);
+  const reports = normaliseDropboxFolder(reportFolder);
+  const videos = normaliseDropboxFolder(videoFolder);
 
   if (reports === "" || videos === "") return null;
   if (reports === videos) {
@@ -219,13 +247,7 @@ export type WalkthroughArchiveDeps = {
   readJobsite?: (
     reportId: number,
   ) => Promise<{ projectId: number; projectName: string | null } | null>;
-  record?: (row: {
-    jobId: number;
-    reportId: number;
-    dropboxPath: string;
-    sizeBytes: number;
-    archivedAt: Date;
-  }) => Promise<void>;
+  record?: (row: ArchiveRecord) => Promise<void>;
 };
 
 /**
@@ -328,7 +350,7 @@ export async function archiveWalkthrough(
 
     const signal = AbortSignal.timeout(deps.deadlineMs ?? ARCHIVE_DEADLINE_MS);
     await target.upload.ensureFolder(folderPath, signal);
-    const sizeBytes = await target.upload.uploadLargeFile(
+    const uploaded = await target.upload.uploadLargeFile(
       dropboxPath,
       subject.videoPath,
       MAX_WALKTHROUGH_BYTES,
@@ -347,7 +369,15 @@ export async function archiveWalkthrough(
         jobId: subject.jobId,
         reportId: subject.reportId,
         dropboxPath,
-        sizeBytes,
+        sizeBytes: uploaded.sizeBytes,
+        // THE FENCE, recorded in the same statement as the path. The retention
+        // purge deletes by this id and refuses a row without one, so a record
+        // written without it names a file nothing can ever remove. The upload
+        // itself already refuses to return without one, so this cannot be
+        // partially populated.
+        dropboxId: uploaded.id,
+        dropboxRev: uploaded.rev,
+        dropboxPathRoot: uploaded.pathRoot,
         archivedAt: (deps.now ?? (() => new Date()))(),
       });
     } catch (err) {
@@ -359,7 +389,11 @@ export async function archiveWalkthrough(
     }
 
     log.info(
-      { jobId: subject.jobId, reportId: subject.reportId, sizeBytes },
+      {
+        jobId: subject.jobId,
+        reportId: subject.reportId,
+        sizeBytes: uploaded.sizeBytes,
+      },
       "archived a walkthrough to Dropbox",
     );
     return "archived";
@@ -376,12 +410,18 @@ export async function archiveWalkthrough(
   }
 }
 
-async function recordArchiveInDb(row: {
+/** One row of `walkthrough_archives`, as this module writes it. */
+export type ArchiveRecord = {
   jobId: number;
   reportId: number;
   dropboxPath: string;
   sizeBytes: number;
+  dropboxId: string;
+  dropboxRev: string;
+  dropboxPathRoot: string | null;
   archivedAt: Date;
-}): Promise<void> {
+};
+
+async function recordArchiveInDb(row: ArchiveRecord): Promise<void> {
   await db.insert(walkthroughArchivesTable).values(row);
 }

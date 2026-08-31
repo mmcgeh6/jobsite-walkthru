@@ -7,6 +7,7 @@ import {
   setWalkthroughArchiveDestination,
   type WalkthroughArchiveDestination,
 } from "./walkthrough-archive";
+import { setWalkthroughPurger } from "./walkthrough-purge";
 import { logger } from "./logger";
 
 export type WalkthroughArchiveBootDeps = {
@@ -58,6 +59,7 @@ export function startWalkthroughArchive(
       : "DROPBOX_VIDEO_FOLDER is not set";
     log.info({ reason }, "walkthrough archiving is off");
     setWalkthroughArchiveDestination(null);
+    setWalkthroughPurger(null);
     return { started: false, reason };
   }
 
@@ -67,6 +69,7 @@ export function startWalkthroughArchive(
       "DROPBOX_VIDEO_FOLDER is set but DROPBOX_APP_KEY, DROPBOX_APP_SECRET and DROPBOX_REFRESH_TOKEN are not all set";
     log.error({ reason }, "walkthrough archiving is off");
     setWalkthroughArchiveDestination(null);
+    setWalkthroughPurger(null);
     return { started: false, reason };
   }
 
@@ -75,15 +78,22 @@ export function startWalkthroughArchive(
   if (collision) {
     log.error({ reason: collision }, "walkthrough archiving is off");
     setWalkthroughArchiveDestination(null);
+    setWalkthroughPurger(null);
     return { started: false, reason: collision };
   }
 
   const createClient = deps.createClient ?? createDropboxClient;
+  const client = createClient(credentials);
   const destination: WalkthroughArchiveDestination = {
     videoFolder,
-    upload: createClient(credentials),
+    upload: client,
   };
   setWalkthroughArchiveDestination(destination);
+  // THE SAME CLIENT, registered twice under two narrow types. The archiver may
+  // upload; the retention pass may delete. Neither can reach the other's
+  // methods through its own registration, and both share one token cache and
+  // one path-root cache because there is only ever one object.
+  setWalkthroughPurger(client);
 
   // WARN so it survives a production log level, exactly as `startDropboxSync`
   // does: "where does the client's footage go" is the line somebody reads first

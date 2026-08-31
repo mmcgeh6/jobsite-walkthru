@@ -1,0 +1,362 @@
+import { DropboxRowError } from "./dropbox-client";
+import {
+  normaliseDropboxFolder,
+  type WalkthroughArchiveDestination,
+} from "./walkthrough-archive";
+import { logger } from "./logger";
+
+/**
+ * Remove an archived walkthrough from the client's Dropbox once its retention
+ * is up.
+ *
+ * THIS IS THE ONLY CODE IN THE PRODUCT THAT DELETES FROM THE CLIENT'S OWN
+ * ACCOUNT, and every shape below follows from that rather than from taste.
+ *
+ * IT DELETES BY IDENTITY, NEVER BY PATH, which is the decision the rest of the
+ * file rests on. The recorded path is up to a year old; `render.yaml` says in
+ * as many words that these folders belong to the client to reorganise; the
+ * archive's file names are deterministic in the report and project ids; and
+ * `files/delete_v2` is recursive on a folder. Put together, a jobsite folder
+ * renamed aside and recreated gives the client a file at the same generated
+ * name, and a path-addressed delete removes THAT file, marks the row purged and
+ * never retries. `walkthrough_archives.dropbox_id` is the fence; this module
+ * refuses any row that lacks one.
+ *
+ * EVERY REFUSAL THAT CAN BE KNOWN FROM A ROW IS EXPRESSED IN SQL, not in the
+ * loop below. The population is a queue ordered by age with a bound on how many
+ * one pass takes, so a row refused after the window is drawn occupies a slot in
+ * that window on every tick for ever, and nothing behind it is ever reached. A
+ * refusal in the WHERE clause cannot do that.
+ *
+ * A FAILURE MEANS "DO NOT DELETE", everywhere. There is no path here where
+ * being wrong destroys something: the unhappy outcome is always that a file
+ * lives longer than its retention, which is a leak of the client's storage and
+ * recoverable, rather than footage that is gone.
+ */
+
+/** The Dropbox methods this needs. */
+export interface WalkthroughPurger {
+  currentPathRoot(signal: AbortSignal): Promise<string | null>;
+  deleteFile(
+    fileId: string,
+    parentRev: string | undefined,
+    signal: AbortSignal,
+  ): Promise<"deleted" | "already-gone">;
+}
+
+/**
+ * The client this deletes through, registered at boot beside the archiver's
+ * destination and from the SAME `createDropboxClient` call.
+ *
+ * Held here rather than reached for through the archive's destination because
+ * that destination is typed as an uploader, and widening it so the purge could
+ * reach a delete would hand delete-from-the-client's-account to every holder of
+ * an uploader. The two registrations come from one client, so there is still
+ * one access-token cache and one path-root cache, which is the property
+ * `createDropboxClient`'s docblock says must not be broken.
+ *
+ * Null means the archiver is not configured, and a purge with no archiver has
+ * no folder to check paths against.
+ */
+let purger: WalkthroughPurger | null = null;
+
+export function setWalkthroughPurger(next: WalkthroughPurger | null): void {
+  purger = next;
+}
+
+export function walkthroughPurger(): WalkthroughPurger | null {
+  return purger;
+}
+
+/**
+ * How often the pass runs.
+ *
+ * Six hours, matching `ORPHAN_SWEEP_INTERVAL_MS`, and the cadence is not
+ * load-bearing: retention is measured in months, so any interval under a day
+ * would do. What it is chosen against is the opposite end, a pass so rare that
+ * a misconfiguration is discovered weeks late.
+ */
+export const PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+/** One year, confirmed by the client on 2026-07-28. */
+export const DEFAULT_RETENTION_DAYS = 365;
+
+/**
+ * The shortest retention an ARMED pass will accept.
+ *
+ * The retention has to be configurable so the pass can be exercised without
+ * waiting a year, and that same configurability is how one mistyped character
+ * empties the client's archive. `0` is not the realistic typo; `1`, `3` and
+ * `30` typed over `365` are, and every one of them is a valid positive integer
+ * that a floor-less check accepts.
+ *
+ * Both needs hold at once because the floor applies ONLY when armed. A one day
+ * retention with the switch off rehearses against real rows and deletes
+ * nothing, which is exactly the end to end exercise that is wanted. A one day
+ * retention with the switch on is refused, because at that point the difference
+ * between a test and the client's footage is one environment variable.
+ */
+export const MIN_ARMED_RETENTION_DAYS = 30;
+
+/** How long one delete may take. */
+export const PURGE_DEADLINE_MS = 30_000;
+
+/**
+ * A sanity bound on one pass, deliberately far above the real population.
+ *
+ * Production ran eight jobs in twenty four days, so a year's worth of expiring
+ * walkthroughs is on the order of a hundred rows. A cap that cannot bind on a
+ * healthy system is not a budget, and a cap that CAN bind is a way for the
+ * oldest few rows to hide every row behind them. This is here only so a
+ * corrupted table cannot make one pass unbounded.
+ */
+export const MAX_DELETES_PER_PASS = 500;
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/** One row, as the pass reads it. */
+export type ExpiredArchive = {
+  id: number;
+  dropboxPath: string;
+  dropboxId: string;
+  dropboxRev: string | null;
+};
+
+export type PurgeResult = {
+  armed: boolean;
+  /** Paths removed from the client's account. */
+  deleted: string[];
+  /** Paths Dropbox reported as already absent. Marked purged; see below. */
+  alreadyGone: string[];
+  /** What an armed pass would have taken. Populated only when disarmed. */
+  wouldDelete: string[];
+  /** Rows with no fence, or written under another namespace. Never deletable. */
+  unfenced: number;
+  /** Rows Dropbox refused for a reason of their own. The pass continued. */
+  rowFailures: string[];
+  /** The configured folder disagrees with the rows. The pass did nothing. */
+  folderMismatch: boolean;
+  /** An account-wide failure ended the pass early. */
+  stoppedEarly: boolean;
+  /** A mark that changed no row, meaning the row moved under the pass. */
+  lostMarks: number;
+};
+
+export type PurgeDeps = {
+  destination?: WalkthroughArchiveDestination | null;
+  purger: WalkthroughPurger;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+  deadlineMs?: number;
+  log?: Pick<typeof logger, "warn" | "error" | "info">;
+  selectExpired: (
+    cutoff: Date,
+    pathRoot: string | null,
+    limit: number,
+  ) => Promise<ExpiredArchive[]>;
+  countUnfenced: (cutoff: Date, pathRoot: string | null) => Promise<number>;
+  /** Returns whether a row was actually stamped. See `markPurged`'s fence. */
+  markPurged: (row: ExpiredArchive, at: Date) => Promise<boolean>;
+};
+
+/**
+ * How many days a walkthrough is kept.
+ *
+ * A PLAIN POSITIVE DECIMAL INTEGER, and nothing else. `Number()` accepts
+ * `0x10`, `1e2`, `3.5`, `Infinity` and a leading-plus string, and this
+ * repository has already been bitten by exactly that in query validation. The
+ * cost of being loose here is measured in the client's footage, so the check is
+ * on the spelling rather than on what the runtime will coerce.
+ *
+ * An unusable value falls back to the default rather than refusing to run: the
+ * default is the safe direction (keep things longer), and a pass that stops
+ * entirely on a bad variable would silently stop purging.
+ */
+export function retentionDays(env: NodeJS.ProcessEnv): number {
+  const raw = env["WALKTHROUGH_RETENTION_DAYS"];
+  if (raw === undefined || raw.trim() === "") return DEFAULT_RETENTION_DAYS;
+  if (!/^[0-9]+$/.test(raw.trim())) return DEFAULT_RETENTION_DAYS;
+  const days = Number(raw.trim());
+  if (!Number.isSafeInteger(days) || days < 1) return DEFAULT_RETENTION_DAYS;
+  return days;
+}
+
+/** Whether the configured retention is a value this pass may DELETE against. */
+export function retentionIsUsableArmed(days: number): boolean {
+  return days >= MIN_ARMED_RETENTION_DAYS;
+}
+
+/**
+ * Whether this deployment may actually delete.
+ *
+ * EXACTLY `"true"`, the same rule and for the same reason as
+ * `ORPHAN_SWEEP_DELETE`: `=false` and `=0` are both truthy strings, which is
+ * the shape that turns a variable meant to disarm something into the thing that
+ * armed it.
+ */
+export function purgeArmed(env: NodeJS.ProcessEnv): boolean {
+  return env["WALKTHROUGH_PURGE_DELETE"] === "true";
+}
+
+/**
+ * Whether a recorded path is inside the folder the archiver is configured for.
+ *
+ * Expressed against `joinVideoPath`, whose inverse it is, and normalised with
+ * the archiver's own rule rather than a second copy of it.
+ *
+ * IT PROVES LOCATION, NOT PROVENANCE, and that limit is why it is not the thing
+ * keeping this module safe. A path inside the video folder can still name
+ * something that is no longer our file; only the id fence answers that. What
+ * this catches is the configuration having moved out from under the rows, which
+ * is a different failure and is handled by stopping the pass rather than by
+ * skipping a row.
+ */
+export function pathIsInsideVideoFolder(
+  videoFolder: string,
+  dropboxPath: string,
+): boolean {
+  const folder = normaliseDropboxFolder(videoFolder);
+  if (folder === "") return false;
+  const candidate = normaliseDropboxFolder(dropboxPath);
+  if (!candidate.startsWith(`${folder}/`)) return false;
+  const relative = candidate.slice(folder.length + 1);
+  if (relative === "") return false;
+  // A traversal or an empty segment means the string does not describe the
+  // place it appears to. Dropbox would not produce one, so its presence says
+  // the row was written by something other than the archiver.
+  return !relative
+    .split("/")
+    .some((segment) => segment === "" || segment === "." || segment === "..");
+}
+
+/**
+ * One pass.
+ *
+ * IT DOES NOT SWALLOW ARBITRARY ERRORS. `archiveWalkthrough` does, and is right
+ * to: it runs on the path a project manager is waiting at the end of, and a
+ * rejection there stalls the job queue. Nothing waits on this. A blanket catch
+ * would turn a bug in the pass into a silent no-op indistinguishable from a
+ * healthy quiet pass, so an unexpected throw goes to the boot wrapper's
+ * `.catch` instead, exactly as the orphan sweep handles its own.
+ */
+export async function purgeExpiredWalkthroughs(
+  deps: PurgeDeps,
+): Promise<PurgeResult> {
+  const env = deps.env ?? process.env;
+  const log = deps.log ?? logger;
+  const armed = purgeArmed(env);
+  const result: PurgeResult = {
+    armed,
+    deleted: [],
+    alreadyGone: [],
+    wouldDelete: [],
+    unfenced: 0,
+    rowFailures: [],
+    folderMismatch: false,
+    stoppedEarly: false,
+    lostMarks: 0,
+  };
+
+  const target = deps.destination ?? null;
+  // With no configured destination there is nothing to compare a recorded path
+  // against, and inventing one is how a guard becomes decoration.
+  if (target === null) return result;
+
+  const days = retentionDays(env);
+  if (armed && !retentionIsUsableArmed(days)) {
+    log.error(
+      { days, floor: MIN_ARMED_RETENTION_DAYS },
+      "WALKTHROUGH_RETENTION_DAYS is below the floor an armed purge accepts; nothing was removed",
+    );
+    return result;
+  }
+
+  const signal = AbortSignal.timeout(deps.deadlineMs ?? PURGE_DEADLINE_MS);
+
+  // THE NAMESPACE, BEFORE ANY ROW IS BELIEVED. A Dropbox file id lives inside
+  // one namespace, and an `id:` delete against the wrong one answers
+  // `path_lookup/not_found`, character for character what a deleted file
+  // answers. Without this comparison a regression in root resolution would walk
+  // the whole table, get not_found on every row, and mark every one purged
+  // while every file sat untouched in the client's account. Rows written under
+  // another root are excluded in SQL below, so this value is a filter rather
+  // than an assertion.
+  const pathRoot = await deps.purger.currentPathRoot(signal);
+
+  const now = (deps.now ?? (() => new Date()))();
+  const cutoff = new Date(now.getTime() - days * MS_PER_DAY);
+
+  const rows = await deps.selectExpired(cutoff, pathRoot, MAX_DELETES_PER_PASS);
+  result.unfenced = await deps.countUnfenced(cutoff, pathRoot);
+
+  if (rows.length === 0) return result;
+
+  // A PASS-LEVEL STOP, NOT A PER-ROW SKIP. If the configured folder has moved,
+  // every row is outside it, and skipping them one at a time would fill the
+  // ordered window with permanent refusals so nothing behind them ever ran
+  // again. One edited variable is also one fact to report, not N bad rows.
+  const stray = rows.find(
+    (row) => !pathIsInsideVideoFolder(target.videoFolder, row.dropboxPath),
+  );
+  if (stray) {
+    result.folderMismatch = true;
+    log.error(
+      { videoFolder: target.videoFolder, recorded: stray.dropboxPath },
+      "an archived walkthrough sits outside the configured video folder, so the folder has moved or a row is not the archiver's; nothing was purged this pass",
+    );
+    return result;
+  }
+
+  for (const row of rows) {
+    if (!armed) {
+      result.wouldDelete.push(row.dropboxPath);
+      continue;
+    }
+
+    let outcome: "deleted" | "already-gone";
+    try {
+      outcome = await deps.purger.deleteFile(
+        row.dropboxId,
+        row.dropboxRev ?? undefined,
+        signal,
+      );
+    } catch (err) {
+      // A ROW FAILURE CONTINUES, AN ACCOUNT FAILURE STOPS, and the split is the
+      // whole reason `deleteFile` classifies rather than reusing
+      // `classifyDropboxFailure`, which answers `transient` on every branch it
+      // has. Treating a row's own refusal as account-wide would wedge the pass
+      // on the oldest row for ever, with a log line as its only symptom.
+      if (err instanceof DropboxRowError) {
+        result.rowFailures.push(row.dropboxPath);
+        continue;
+      }
+      log.warn(
+        { err, dropboxPath: row.dropboxPath },
+        "could not reach Dropbox to purge an archived walkthrough; ending this pass",
+      );
+      result.stoppedEarly = true;
+      break;
+    }
+
+    // THE MARK COMES AFTER A 2xx OR A PROVEN not_found, never before and never
+    // on any other outcome. A crash between the delete and the mark leaves a
+    // row the next pass heals through `already-gone`, which is sound only
+    // because the namespace above was checked first.
+    const stamped = await deps.markPurged(row, now);
+    if (!stamped) {
+      // Zero rows changed means the row moved after this pass selected it, so a
+      // delete has happened that no row now records. Nothing to repair
+      // automatically; an operator needs to know.
+      result.lostMarks += 1;
+      log.error(
+        { id: row.id, dropboxPath: row.dropboxPath },
+        "removed an archived walkthrough but the row it came from had changed, so nothing records the deletion",
+      );
+    }
+
+    if (outcome === "deleted") result.deleted.push(row.dropboxPath);
+    else result.alreadyGone.push(row.dropboxPath);
+  }
+
+  return result;
+}

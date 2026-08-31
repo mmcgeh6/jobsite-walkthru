@@ -39,6 +39,20 @@ async function withVideoFile<T>(
   }
 }
 
+/**
+ * What a real `uploadLargeFile` returns: the size plus the fence the retention
+ * purge deletes by. The fence is not decoration in a fixture, because
+ * `archiveWalkthrough` records it and a row without one can never be purged.
+ */
+function uploaded(sizeBytes: number) {
+  return {
+    sizeBytes,
+    id: "id:abc123",
+    rev: "0123456789ab",
+    pathRoot: '{".tag":"root","root":"3232789171"}',
+  };
+}
+
 function uploaderSpy(calls: string[]) {
   return {
     ensureFolder: vi.fn(async () => {
@@ -46,7 +60,7 @@ function uploaderSpy(calls: string[]) {
     }),
     uploadLargeFile: vi.fn(async () => {
       calls.push("uploadLargeFile");
-      return 1234;
+      return uploaded(1234);
     }),
   };
 }
@@ -372,7 +386,7 @@ describe("archiveWalkthrough", () => {
               ensureFolder: async () => {
                 throw new Error("boom");
               },
-              uploadLargeFile: async () => 0,
+              uploadLargeFile: async () => uploaded(0),
             }),
             readJobsite: jobsite,
             record: async () => {},
@@ -479,7 +493,7 @@ describe("archiveWalkthrough", () => {
             },
             uploadLargeFile: async (_p, _l, _m, signal) => {
               seen.push(signal);
-              return 1;
+              return uploaded(1);
             },
           }),
           readJobsite: jobsite,
@@ -523,7 +537,7 @@ describe("archiveWalkthrough", () => {
                 );
                 setTimeout(resolve, 5_000);
               });
-              return 1;
+              return uploaded(1);
             },
           }),
           readJobsite: jobsite,
@@ -556,7 +570,7 @@ describe("archiveWalkthrough", () => {
             },
             uploadLargeFile: async (dropboxPath) => {
               order.push(`upload:${dropboxPath}`);
-              return 1;
+              return uploaded(1);
             },
           }),
           readJobsite: jobsite,

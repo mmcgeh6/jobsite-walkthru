@@ -3231,7 +3231,12 @@ describe("filing a finished walkthrough before the video is discarded", () => {
     videoFolder: "/Site Visit Videos",
     upload: {
       ensureFolder: async () => {},
-      uploadLargeFile: async () => 1,
+      uploadLargeFile: async () => ({
+        sizeBytes: 1,
+        id: "id:abc123",
+        rev: "0123456789ab",
+        pathRoot: null,
+      }),
     },
   };
 

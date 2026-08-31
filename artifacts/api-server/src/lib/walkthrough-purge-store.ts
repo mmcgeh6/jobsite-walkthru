@@ -1,0 +1,164 @@
+import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { db, walkthroughArchivesTable } from "@workspace/db";
+import type { ExpiredArchive } from "./walkthrough-purge";
+
+/**
+ * The statements the retention purge runs, each exported on its own.
+ *
+ * SEPARATE AND EXPORTED so a test can render them through the real dialect with
+ * no database, the way `orphan-artifact-sweep-sql.test.ts` and
+ * `projects-count-sql.test.ts` do. That is not testability for its own sake:
+ * these statements decide which files are about to be removed from the client's
+ * Dropbox, and a wrong one fails silently in the dangerous direction. The
+ * PGlite gate executes them too, but that gate is manual, so a rendered
+ * assertion is what CI actually has.
+ *
+ * Building a drizzle query is lazy, so calling one of these connects to nothing
+ * until it is awaited.
+ */
+
+/**
+ * The rows one pass may delete.
+ *
+ * FOUR CONDITIONS, and three of them are refusals that could have been written
+ * in the loop instead. They are here on purpose. The pass reads a window
+ * ordered by age with a limit on it, so a row refused after the window is drawn
+ * takes a slot in that window on every tick for ever, and nothing behind it is
+ * ever reached. A refusal in the WHERE clause cannot wedge the queue.
+ *
+ *   - `archived_at < cutoff`: the retention itself.
+ *   - `purged_at IS NULL`: not already done.
+ *   - `dropbox_id IS NOT NULL`: the fence. Rows written before the id column
+ *     existed can never be addressed safely and are excluded rather than
+ *     deleted by path.
+ *   - `dropbox_path_root IS NOT DISTINCT FROM $root`: written under the same
+ *     Dropbox namespace this session resolves. A file id means nothing in
+ *     another namespace, and an `id:` delete there answers `not_found`, which
+ *     the pass treats as "already gone" and marks purged. Without this clause a
+ *     changed root would mark the whole table purged with every file untouched.
+ *
+ * `IS NOT DISTINCT FROM` rather than `=`, because the resolved root is null on
+ * a personal account and `null = null` is null, which would exclude every row
+ * on precisely the account where the comparison should trivially pass.
+ */
+export function expiredArchiveQuery(
+  cutoff: Date,
+  pathRoot: string | null,
+  limit: number,
+) {
+  return db
+    .select({
+      id: walkthroughArchivesTable.id,
+      dropboxPath: walkthroughArchivesTable.dropboxPath,
+      dropboxId: walkthroughArchivesTable.dropboxId,
+      dropboxRev: walkthroughArchivesTable.dropboxRev,
+    })
+    .from(walkthroughArchivesTable)
+    .where(
+      and(
+        lt(walkthroughArchivesTable.archivedAt, cutoff),
+        isNull(walkthroughArchivesTable.purgedAt),
+        isNotNull(walkthroughArchivesTable.dropboxId),
+        sql`${walkthroughArchivesTable.dropboxPathRoot} is not distinct from ${pathRoot}`,
+      ),
+    )
+    .orderBy(walkthroughArchivesTable.archivedAt)
+    .limit(limit);
+}
+
+/**
+ * The expired rows this pass may NOT delete: no fence, or another namespace.
+ *
+ * Counted rather than listed because the number is what an operator acts on and
+ * the population is unbounded in principle. A non-zero count is permanent: no
+ * pass will ever remove these, so they are a standing leak of the client's
+ * storage and want a person, not a retry.
+ *
+ * `db.$count` rather than a `count(*)` inside a raw template. CLAUDE.md records
+ * that drizzle renders a column reference in a raw `sql` template UNQUALIFIED
+ * when it is also a selected field, which silently produced a correlated
+ * subquery comparing a foreign key to its own id.
+ */
+export function unfencedArchiveCountQuery(cutoff: Date, pathRoot: string | null) {
+  return db.$count(
+    walkthroughArchivesTable,
+    and(
+      lt(walkthroughArchivesTable.archivedAt, cutoff),
+      isNull(walkthroughArchivesTable.purgedAt),
+      sql`(${walkthroughArchivesTable.dropboxId} is null or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from ${pathRoot})`,
+    ),
+  );
+}
+
+/**
+ * Stamp one row as purged, FENCED ON EVERYTHING THAT SELECTED IT.
+ *
+ * `id` alone does not prove this is the row the pass acted on.
+ * `recordSuccess` in `dropbox-sync-store.ts` makes the same argument for the
+ * delivery sweeper and is the precedent this copies: a row can change under a
+ * pass that already read it. Support code editing `dropbox_path` between the
+ * select and this write would otherwise stamp `purged_at` on a row now naming a
+ * file that was never deleted, and the file it did delete would have no record
+ * at all.
+ *
+ * `purged_at IS NULL` is in the fence too, so a second stamp is zero rows
+ * rather than a silently overwritten timestamp.
+ *
+ * THE ROW COUNT IS READ, which is why this returns a boolean rather than void.
+ * Zero rows is reachable and it is not benign: it means a delete happened that
+ * nothing now records. The caller logs it under its own sentence.
+ */
+export function markPurgedQuery(row: ExpiredArchive, at: Date) {
+  return db
+    .update(walkthroughArchivesTable)
+    .set({ purgedAt: at })
+    .where(
+      and(
+        eq(walkthroughArchivesTable.id, row.id),
+        eq(walkthroughArchivesTable.dropboxPath, row.dropboxPath),
+        eq(walkthroughArchivesTable.dropboxId, row.dropboxId),
+        isNull(walkthroughArchivesTable.purgedAt),
+      ),
+    )
+    .returning({ id: walkthroughArchivesTable.id });
+}
+
+export async function selectExpiredArchives(
+  cutoff: Date,
+  pathRoot: string | null,
+  limit: number,
+): Promise<ExpiredArchive[]> {
+  const rows = await expiredArchiveQuery(cutoff, pathRoot, limit);
+  // `dropbox_id` is nullable in the schema and non-null in the window, because
+  // the WHERE excludes nulls. The narrowing is asserted rather than assumed so
+  // a future edit that drops the clause fails here instead of handing
+  // `id:null` to a delete.
+  return rows.map((row) => {
+    if (row.dropboxId === null) {
+      throw new Error(
+        "the expired-archive window returned a row with no Dropbox id; its fence clause has been removed",
+      );
+    }
+    return {
+      id: row.id,
+      dropboxPath: row.dropboxPath,
+      dropboxId: row.dropboxId,
+      dropboxRev: row.dropboxRev,
+    };
+  });
+}
+
+export async function countUnfencedArchives(
+  cutoff: Date,
+  pathRoot: string | null,
+): Promise<number> {
+  return unfencedArchiveCountQuery(cutoff, pathRoot);
+}
+
+export async function markArchivePurged(
+  row: ExpiredArchive,
+  at: Date,
+): Promise<boolean> {
+  const stamped = await markPurgedQuery(row, at);
+  return stamped.length === 1;
+}
