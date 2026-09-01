@@ -147,38 +147,73 @@ export function normaliseDropboxFolder(value: string): string {
 }
 
 /**
- * Refuse a video destination that collides with the report destination.
+ * The tail every walkthrough filename carries, and nothing else this product
+ * writes to Dropbox does.
  *
- * BOTH ARE HAND-TYPED INTO THE RENDER DASHBOARD, because the blueprint has never
- * synced, so a copy-paste that leaves them equal, or that nests one inside the
- * other, is the expected mistake rather than an exotic one. What it would do is
- * file 500MB walkthroughs into the folders a general contractor reads, beside
- * the reports, with every layer reporting success: `ensureFolder` creates the
- * tree, `finish` returns 200, and the recorded path matches what was asked for.
- *
- * PREFIX IN BOTH DIRECTIONS, not just equality, and not a bare `startsWith`.
- * `/Reports` is not a parent of `/ReportsArchive`, so the comparison is on whole
- * segments. Equality is checked separately so the message can say which mistake
- * was made.
+ * `walkthroughRelativePath` below builds `<stem>-walkthrough` and then appends
+ * an extension only when `videoExtensionOf` recognised one, so BOTH the
+ * extensionless form and the `.mov`/`.mp4`/... forms are real output and the
+ * check has to accept both. `dropboxRelativePdfPath`, the only other generator
+ * pointed at this account, always ends `.pdf`, and `pdf` is not a key of
+ * `VIDEO_EXTENSION_MIME_TYPES`, so no PDF can satisfy this.
  */
-export function describeFolderCollision(
-  reportFolder: string,
-  videoFolder: string,
-): string | null {
-  const reports = normaliseDropboxFolder(reportFolder);
-  const videos = normaliseDropboxFolder(videoFolder);
+const WALKTHROUGH_STEM_SUFFIX = "-walkthrough";
 
-  if (reports === "" || videos === "") return null;
-  if (reports === videos) {
-    return "DROPBOX_VIDEO_FOLDER is the same folder as DROPBOX_ROOT_FOLDER, so walkthrough videos would be written among the reports the general contractor reads";
-  }
-  if (videos.startsWith(`${reports}/`)) {
-    return "DROPBOX_VIDEO_FOLDER is inside DROPBOX_ROOT_FOLDER, so walkthrough videos would be written among the reports the general contractor reads";
-  }
-  if (reports.startsWith(`${videos}/`)) {
-    return "DROPBOX_ROOT_FOLDER is inside DROPBOX_VIDEO_FOLDER, so the reports the general contractor reads would sit among the walkthrough videos";
-  }
-  return null;
+/**
+ * Whether a recorded Dropbox path names something the archiver wrote.
+ *
+ * WHAT THIS IS FOR, said exactly. The retention purge is the only code in the
+ * product that deletes from the client's account, and it used to have two
+ * independent reasons to believe a row was safe to act on: the id fence, and the
+ * fact that the video folder could not contain a report. The second one is gone,
+ * because the walkthrough now lives in the reports folder on purpose, and
+ * "inside the configured folder" therefore excludes nothing it used to exclude.
+ *
+ * So the boundary moves to the axis that did NOT move. A path's FOLDER is now
+ * shared; a path's FILENAME still tells the two generators apart, and it does so
+ * no matter where the client moves their folders next.
+ *
+ * IT IS A CORRUPTION TRIPWIRE, NOT PROOF OF PROVENANCE, and the difference
+ * matters enough to say. `walkthrough_archives` has no foreign keys, so a row
+ * can name anything; this rejects a row whose path was never shaped by
+ * `walkthroughRelativePath`, which is the realistic corruption, and it cannot
+ * tell you that the Dropbox object at that id is still the file the row meant.
+ * Only `dropbox_id` plus `parent_rev` answers that, and both are still required.
+ *
+ * IT IS CHECKED BESIDE CONTAINMENT, NEVER INSTEAD OF IT. The two answer
+ * different questions and neither implies the other:
+ * `/Elsewhere/site-4/site-report-7-walkthrough.mp4` has a perfect filename and
+ * points nowhere near the configured folder. Containment says WHERE, this says
+ * WHAT, and the pass counts and reports them separately so a corrupt row can
+ * never be logged as the folder having moved.
+ *
+ * IT IS EXPRESSED HERE AND NOT IN THE SQL, deliberately, against this module's
+ * own general rule that a refusal knowable from a row belongs in the query. The
+ * extension set lives in `@workspace/video-upload` and is the single closure
+ * that keeps `.mkv` out rather than mapped to a container it is not; a Postgres
+ * regex spelling of it would be a second hand-written rule that must agree with
+ * the first, and this repository has already had a pair like that disagree
+ * (`btrim` strips spaces, `trim` strips tabs, and a tab-only revision passed one
+ * and was refused by the other). What makes a JavaScript refusal affordable here
+ * is the gap the module already relies on for strays: the read window is ten
+ * times the delete window, so rows refused after selection do not starve the
+ * valid rows behind them.
+ */
+export function isWalkthroughFilename(dropboxPath: string): boolean {
+  const name = dropboxPath.slice(dropboxPath.lastIndexOf("/") + 1);
+  if (name === "") return false;
+  // The extension is stripped through the SAME closure that put it there, so
+  // the accepted set cannot drift from the emitted set. A name with a dot whose
+  // extension is not a known video extension keeps the dot, and then fails the
+  // suffix test below rather than being quietly accepted.
+  const extension = videoExtensionOf(name);
+  const stem =
+    extension === null ? name : name.slice(0, -(extension.length + 1));
+  // ON THE WHOLE TAIL, never a `includes`. A guard written as a search for
+  // something good is satisfied by any value that merely contains it, so
+  // `report-7-walkthrough-notes.pdf` would pass a containment-style test and is
+  // refused by this one.
+  return stem.endsWith(WALKTHROUGH_STEM_SUFFIX);
 }
 
 /**

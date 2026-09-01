@@ -1,6 +1,7 @@
 import { DropboxRowError } from "./dropbox-client";
 import { DropboxSyncError } from "./dropbox-sync-runner";
 import {
+  isWalkthroughFilename,
   normaliseDropboxFolder,
   type WalkthroughArchiveDestination,
 } from "./walkthrough-archive";
@@ -171,6 +172,18 @@ export type PurgeResult = {
   rowFailures: string[];
   /** Rows recorded outside the configured folder. Skipped, never deleted. */
   strays: string[];
+  /**
+   * Rows inside the folder whose filename the archiver could not have written.
+   * Skipped, never deleted.
+   *
+   * SEPARATE FROM `strays` ON PURPOSE. A stray means the CONFIGURATION moved;
+   * this means the ROW is wrong. They call for opposite responses, and the
+   * pass-wide "the folder has moved" error is read by somebody deciding whether
+   * to change a dashboard value. Folding these into `strays` would have that
+   * message fire for a corrupt row and send a reader to edit a folder that is
+   * perfectly correct.
+   */
+  malformed: string[];
   /** The configured folder disagrees with the rows. The pass did nothing. */
   folderMismatch: boolean;
   /** An account-wide failure ended the pass early. */
@@ -272,6 +285,14 @@ export function purgeArmed(env: NodeJS.ProcessEnv): boolean {
  * this catches is the configuration having moved out from under the rows, which
  * is a different failure and is handled by stopping the pass rather than by
  * skipping a row.
+ *
+ * IT ALSO PROVES LESS THAN IT ONCE DID, and that is worth knowing before
+ * trusting it. The configured folder used to be a video-only folder, so being
+ * outside it was a second, independent reason a report PDF could never be
+ * reached. The walkthrough now shares the reports folder deliberately, so this
+ * excludes nothing it used to exclude within that tree. `isWalkthroughFilename`
+ * is what replaced that half, on the axis a folder change cannot move, and the
+ * pass asks both.
  */
 export function pathIsInsideVideoFolder(
   videoFolder: string,
@@ -315,6 +336,7 @@ export async function purgeExpiredWalkthroughs(
     unfenced: 0,
     rowFailures: [],
     strays: [],
+    malformed: [],
     folderMismatch: false,
     stoppedEarly: false,
     lostMarks: 0,
@@ -407,6 +429,11 @@ export async function purgeExpiredWalkthroughs(
     .filter((row) => !inside.includes(row))
     .map((row) => row.dropboxPath);
 
+  // THE FOLDER TEST RUNS BEFORE THE FILENAME TEST, and the order is what keeps
+  // the pass-wide error honest. `folderMismatch` means "the configuration moved
+  // out from under every row", and it is decided on containment alone. Deciding
+  // it after the filename filter would let a population that is entirely inside
+  // the right folder, but entirely corrupt, report that the folder had moved.
   if (inside.length === 0 && rows.length > 0) {
     result.folderMismatch = true;
     log.error(
@@ -416,6 +443,25 @@ export async function purgeExpiredWalkthroughs(
     return result;
   }
 
+  // THE SECOND, INDEPENDENT REASON TO BELIEVE A ROW IS OURS TO DELETE.
+  // Containment answered where the row points; this answers what it points at,
+  // and since the walkthrough now shares a folder with the report it names, the
+  // filename is the only thing left that tells the two generators apart. See
+  // `isWalkthroughFilename` for why it lives there and not in the SQL.
+  //
+  // Counted and named on its own, never folded into `strays`: those two states
+  // send a reader to fix opposite things.
+  const ours = inside.filter((row) => isWalkthroughFilename(row.dropboxPath));
+  result.malformed = inside
+    .filter((row) => !ours.includes(row))
+    .map((row) => row.dropboxPath);
+  if (result.malformed.length > 0) {
+    log.error(
+      { count: result.malformed.length, recorded: result.malformed[0] },
+      "an archived walkthrough row past its retention names a file the archiver could not have written; it was skipped rather than deleted, and the row needs looking at",
+    );
+  }
+
   // THE REHEARSAL IS NOT CAPPED, and the delete is. `MAX_DELETES_PER_PASS`
   // bounds work against the client's account; a printed list is not work. The
   // whole point of running disarmed is for somebody to read the list against
@@ -423,11 +469,11 @@ export async function purgeExpiredWalkthroughs(
   // hundred without saying so is worse than no list, because it reads as
   // complete.
   if (!armed) {
-    result.wouldDelete = inside.map((row) => row.dropboxPath);
+    result.wouldDelete = ours.map((row) => row.dropboxPath);
     return result;
   }
 
-  for (const row of inside.slice(0, MAX_DELETES_PER_PASS)) {
+  for (const row of ours.slice(0, MAX_DELETES_PER_PASS)) {
     let outcome: "deleted" | "already-gone";
     try {
       outcome = await deps.purger.deleteFile(
