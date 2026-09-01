@@ -1326,3 +1326,22 @@ is receiving no PDFs. Accepted rather than prevented: the PDF arrives in that
 same folder once the epoch is fixed, so co-location is reached late rather than
 lost, and making the archiver depend on the sweeper boot would let one mistyped
 epoch silently disable archiving too.
+
+**A project renamed in the five minutes after a report is built splits the two
+apart.** The walkthrough path is computed at job finalise. The PDF path is
+computed and frozen at FIRST DELIVERY, which is at least `SYNC_QUIET_PERIOD_MS`
+later, from `projects.name` as it reads then. `PATCH /projects/:projectId`
+updates the name and touches nothing else. So a project manager fixing a typo in
+the jobsite name while reading the report they just generated puts the video
+under the old slug and the PDF under the new one. Every guard passes: both are
+inside the configured folder, both have well-formed filenames, and
+`walkthrough_archives.dropbox_path` is frozen. Nothing logs it.
+
+This is the same class as the move route above, and more likely, because the
+window is exactly when a PM is looking at the report. It is not closed here. The
+real fix is one frozen folder segment that both writers read, rather than one
+computed twice at two different times, and that needs the archive to reach a row
+the delivery sweeper has not created yet. Worth knowing when verifying by hand:
+a check that generates one report and looks at the folder immediately cannot see
+this, so do not rename a project between generating a test report and its
+delivery.
