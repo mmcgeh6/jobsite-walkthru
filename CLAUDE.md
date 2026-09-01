@@ -349,20 +349,7 @@ the long entries were 65% of it when the split was made.
   file's own harness and never in `src/test/utils.tsx`: putting it there would
   make a tree that forgot it pass every component test.
 
-  **It also CANCELS that key before it seeds, and that reaches other people's
-  requests.** `cancelQueries` is scoped to the key, not to the caller, so a
-  successful save anywhere on the page kills a reload another editor has in
-  flight. A cancelled refetch RESOLVES rather than rejects, so the waiting
-  editor sees its update count unmoved and reported "Could not load the latest
-  version" while the report on the page was in fact fresher than at the tap.
-  `refetchReport` now tells that apart from a real failure with
-  `errorUpdateCount` and asks once more, and it cancels only on the offline
-  path, where a parked request really is waiting to resume. A comparison cannot
-  fix this from the other side and was tried: the give-up check runs BEFORE the
-  seeding write, so neither the count nor the revision has moved yet when it
-  looks. Every test of this drives TWO editors on one page through
-  `bothEditors` in `report-editors.test.tsx`, because one editor cannot
-  interfere with itself and a single-editor test of it proves nothing.
+- **A save anywhere on the page can make another editor's reload report a failure it did not have.** [Full entry](docs/GOTCHAS.md#a-save-cancels-another-editors-reload-and-a-cancelled-refetch-resolves)
 
 - **Anything that renders a report editor uses the signed-in render helper, not
   the bare one.** The draft stash keys on the signed-in person, and these

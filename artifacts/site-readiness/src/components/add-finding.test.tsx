@@ -519,6 +519,68 @@ describe("AddFindingSection", () => {
       ).toBeInTheDocument();
     });
 
+    it("does not report a failure when a save elsewhere cancels the refresh", async () => {
+      // THE SECOND CONSUMER of `refetchReport`, and its outcome CHANGED. A
+      // refresh cancelled by a write on the same page used to settle "server"
+      // and now settles "done", because the report the refresh wanted is
+      // arriving by that write rather than by its own request. Every other test
+      // of that behaviour renders section editors; this path is the add form's,
+      // and it reads only resolve against reject, so nothing else covers it.
+      //
+      // The cancel is staged through the query client with the same two calls
+      // `useCommitOwnWrite` makes, in the same order. Driving a real second
+      // editor would test that editor's wiring rather than this form's.
+      let creates = 0;
+      let gets = 0;
+      let release!: (value: Response) => void;
+      const held = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return errorResponse(409, "This report changed");
+        }
+        gets += 1;
+        return gets === 1 ? jsonResponse(report) : held;
+      });
+      const user = userEvent.setup();
+      const { queryClient } = renderInPage(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+      await waitFor(() => expect(gets).toBe(2));
+
+      // Somebody's save lands while the refresh is still out.
+      const queryKey = getGetReportQueryKey(report.id);
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData(queryKey, { ...report, revision: 9 });
+
+      // The refresh is DONE, not failed, and the form still holds what the PM
+      // typed so the retry saves it.
+      expect(
+        await screen.findByText(/this page is up to date now/i),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText(/could not load the latest version/i),
+      ).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/^title$/i)).toHaveValue("Missing handrail");
+      // And no request of its own went out to discover that.
+      expect(gets).toBe(2);
+      expect(creates).toBe(1);
+
+      release(jsonResponse(report));
+      await waitFor(() => expect(gets).toBe(2));
+    });
+
     it("says it is the connection, not the server, when the phone is offline", async () => {
       // The offline branch of the refresh. Without this the two causes are
       // untested against each other and collapsing them to one constant is

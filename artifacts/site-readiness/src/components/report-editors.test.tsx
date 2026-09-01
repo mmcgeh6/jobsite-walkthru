@@ -1961,7 +1961,22 @@ describe("whether their edit was in THIS section", () => {
     );
   };
 
-  /** Refuse only the summary, so one editor gets a reload button. */
+  /**
+   * Refuse every summary save, accept every other one.
+   *
+   * UNCONDITIONAL on purpose, and worth saying because a comment here used to
+   * claim the first action-item save was what refused the summary. It is not:
+   * any summary PATCH is refused at any revision. What that first save really
+   * contributes is a cache advance and an own-write, which is what a test needs
+   * when it wants the reload button and a moved revision without depending on
+   * the server to model one.
+   *
+   * The accepted save answers with its OWN section changed and the summary
+   * untouched, which is what such a save really does. An earlier version of
+   * this helper let a test move the summary from an action-items save to make
+   * the outcome easier to assert; that fixture was a lie, and the honest one
+   * separates the outcomes better anyway. See the verdict assertions below.
+   */
   const refuseTheSummaryOnly = (
     onGet: (n: number) => Response | Promise<Response>,
   ) => {
@@ -1978,7 +1993,11 @@ describe("whether their edit was in THIS section", () => {
         if (body.summary !== undefined) {
           return jsonResponse({ error: "conflict" }, { status: 409 });
         }
-        return jsonResponse({ ...baseReport, revision: 2 + patches });
+        return jsonResponse({
+          ...baseReport,
+          action_items_for_gc: ["Cure the slab", "Chase the electrician"],
+          revision: 2 + patches,
+        });
       }
       gets += 1;
       return onGet(gets);
@@ -2006,7 +2025,25 @@ describe("whether their edit was in THIS section", () => {
     await screen.findByRole("alert");
   };
 
-  it("does not report a failure for a reload a sibling's save cancelled", async () => {
+  it("delivers the write that cancelled it, and reports nothing", async () => {
+    // ONE test where there were two, and the merge is what makes it mean
+    // something. The pair asserted an absence and a request count separately,
+    // and a mutation battery walked through both: deleting the cache
+    // subscription outright, so the reload can NEVER settle, left all of them
+    // green. Two reasons, both worth keeping in mind when editing this file.
+    //
+    // `waitFor` runs its callback synchronously before it starts polling, so an
+    // absence that is already true resolves in the first tick, at t=0. The
+    // failure this forbids arrives at the deadline, 100ms later, so the
+    // assertion was looking before the thing it forbids could exist.
+    //
+    // And the sibling's response used to carry the same summary as the report
+    // already on screen, so a reload that resolved with the seed, with stale
+    // data, or with nothing at all rendered identically. Nothing separated
+    // "did not fail" from "delivered".
+    //
+    // So: a DISTINCT summary, a positive assertion that it reached the panel,
+    // and the absence checked after the grace period has had time to fire.
     const user = userEvent.setup();
     let release!: (value: Response) => void;
     const held = new Promise<Response>((resolve) => {
@@ -2017,8 +2054,6 @@ describe("whether their edit was in THIS section", () => {
     );
 
     renderInPage(<LiveHarness render={bothEditors} />);
-    // Somebody else's edit lands first, which is what freezes the summary's
-    // revision and gets its save refused.
     await saveActionItemsHere(user, "Chase the electrician");
     await openAndRefuseTheSummary(user);
 
@@ -2028,54 +2063,44 @@ describe("whether their edit was in THIS section", () => {
     );
     await waitFor(() => expect(counts.gets()).toBe(2));
 
-    // And now the next section saves, successfully, while it is in flight.
-    // This is the cancel that is not scoped to its caller.
+    // And now the next section saves, successfully, while it is in flight. This
+    // is the cancel that is not scoped to its caller.
     await saveActionItemsHere(user, "Book the crane");
 
-    // The seed arrives, so the reload has nothing to report as a failure, and
-    // NO second request went out to discover that.
-    await waitFor(() =>
-      expect(
-        screen.queryByText(/could not load the latest version/i),
-      ).not.toBeInTheDocument(),
-    );
-    expect(counts.gets()).toBe(2);
-
-    release(jsonResponse({ ...baseReport, revision: 9 }));
-  });
-
-  it("waits for the write rather than spending a second request on it", async () => {
-    // The cost half of the test above, asserted on its own so a change that
-    // reintroduces the retry goes red here even if the message stays absent.
-    const user = userEvent.setup();
-    let release!: (value: Response) => void;
-    const held = new Promise<Response>((resolve) => {
-      release = resolve;
-    });
-    const counts = refuseTheSummaryOnly((n) =>
-      n === 1 ? jsonResponse(baseReport) : held,
-    );
-
-    renderInPage(<LiveHarness render={bothEditors} />);
-    await saveActionItemsHere(user, "Chase the electrician");
-    await openAndRefuseTheSummary(user);
-    await user.click(
-      screen.getByRole("button", { name: /load the latest version/i }),
-    );
-    await waitFor(() => expect(counts.gets()).toBe(2));
-    await saveActionItemsHere(user, "Book the crane");
-
-    // Long enough that a retry would have had every chance to fire.
+    // IT SETTLED, and this verdict is the proof. "This section did not change"
+    // is written only on the SUCCESS path, where the arriving report is
+    // compared against the frozen baseline; the failure path renders the
+    // "could not load" message instead and no verdict at all. So this sentence
+    // cannot appear unless the reload resolved with a report.
+    //
+    // It is also the TRUE verdict here, which is why it is the right assertion
+    // rather than a weaker stand-in for "Their version": the write that
+    // cancelled this reload was a save of the action items, so it did not touch
+    // the summary, and a panel claiming otherwise would be the defect.
+    expect(
+      await screen.findByText("This section did not change"),
+    ).toBeInTheDocument();
+    // And the page really did advance onto the write, rather than the reload
+    // resolving over the copy it already had.
+    expect(screen.getByText(/chase the electrician/i)).toBeInTheDocument();
+    // Well past the deadline, so a failure would have had every chance.
     await new Promise((r) => setTimeout(r, SEED_GRACE_MS * 3));
+    expect(
+      screen.queryByText(/could not load the latest version/i),
+    ).not.toBeInTheDocument();
+    // And it cost no request of its own: two GETs is the page load and the
+    // reload. Asking again was the first version of this fix and it spends a
+    // GET on a metered connection to fetch what was already arriving.
     expect(counts.gets()).toBe(2);
 
-    release(jsonResponse({ ...baseReport, revision: 9 }));
+    release(jsonResponse(baseReport));
+    await waitFor(() => expect(counts.gets()).toBe(2));
   });
 
   it("reports the failure when the write it waited for never comes", async () => {
-    // THE DEADLINE, driven rather than reasoned about. The cache is cancelled
-    // with nothing seeding behind it, which is the shape that would otherwise
-    // leave a reload spinning for ever.
+    // THE DEADLINE, driven rather than reasoned about. The query is cancelled
+    // with nothing seeding and nothing fetching behind it, which is the shape
+    // that would otherwise leave a reload spinning for ever.
     const user = userEvent.setup();
     let release!: (value: Response) => void;
     const held = new Promise<Response>((resolve) => {
@@ -2092,8 +2117,8 @@ describe("whether their edit was in THIS section", () => {
     );
     await waitFor(() => expect(counts.gets()).toBe(2));
 
-    // A cancel with no write behind it, which no code path in the product
-    // produces today and every future one might.
+    // A cancel with no write and no request behind it, which no code path in
+    // the product produces today and every future one might.
     await queryClient.cancelQueries({
       queryKey: getGetReportQueryKey(baseReport.id),
     });
@@ -2104,23 +2129,214 @@ describe("whether their edit was in THIS section", () => {
     // Told to wait, not to go and fix a signal that is fine.
     expect(screen.getByText(/try again in a moment/i)).toBeInTheDocument();
     expect(screen.queryByText(/check your signal/i)).not.toBeInTheDocument();
-    // And still no second request.
     expect(counts.gets()).toBe(2);
 
-    release(jsonResponse({ ...baseReport, revision: 9 }));
+    release(jsonResponse(baseReport));
   });
 
-  it("reports a server failure without asking twice", async () => {
-    // The other half this must not trade away. A server that answered badly is
-    // this reload's own failure, and it is reported without a second request on
-    // a connection that has just failed a save.
+  it("keeps waiting while a request the cancel started is still out", async () => {
+    // THE 204 PATH, and it is the same defect through a second door.
     //
-    // The test name does NOT claim "at once", because that is not asserted.
-    // Deleting the errorUpdateCount branch would send this path through the
-    // grace period instead and produce the same message, the same absence of a
-    // second request, and a hundred milliseconds nobody can perceive. The
-    // branch is there so the reason is named where the decision is made, not
-    // because a clock assertion would be worth its flakiness.
+    // `useCommitOwnWrite` has two branches. It SEEDS when the server sent a
+    // body, and it INVALIDATES when the server answered 204, which the contract
+    // documents for straightening a photo and for choosing a different frame.
+    // An invalidation is not a cache write, it is a fresh GET, so the update
+    // count moves only when that request lands, and a report over jobsite LTE
+    // does not land in a tenth of a second. A fixed deadline would report
+    // "Could not load the latest version" and then replace the report
+    // underneath a message that never clears.
+    //
+    // Staged through the query client with the same two calls that branch
+    // makes, in the same order, rather than through a photo control: the
+    // mechanism under test is the reload's, and reaching it through a second
+    // component would test that component's wiring instead.
+    const user = userEvent.setup();
+    let releaseSecond!: (value: Response) => void;
+    let releaseThird!: (value: Response) => void;
+    const second = new Promise<Response>((r) => {
+      releaseSecond = r;
+    });
+    const third = new Promise<Response>((r) => {
+      releaseThird = r;
+    });
+    const counts = refuseTheSummaryOnly((n) =>
+      n === 1 ? jsonResponse(baseReport) : n === 2 ? second : third,
+    );
+
+    const { queryClient } = renderInPage(<LiveHarness render={bothEditors} />);
+    await openAndRefuseTheSummary(user);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await waitFor(() => expect(counts.gets()).toBe(2));
+
+    const queryKey = getGetReportQueryKey(baseReport.id);
+    await queryClient.cancelQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey });
+    await waitFor(() => expect(counts.gets()).toBe(3));
+
+    // THREE deadlines past, with the answer still on its way. Nothing is
+    // reported, because nothing has failed: a fixed number of deadlines would
+    // have given up by now, and that is the bug this asserts against.
+    await new Promise((r) => setTimeout(r, SEED_GRACE_MS * 3));
+    expect(
+      screen.queryByText(/could not load the latest version/i),
+    ).not.toBeInTheDocument();
+
+    releaseThird(
+      jsonResponse({
+        ...baseReport,
+        summary: "Marcus corrected this from the office.",
+        revision: 3,
+      }),
+    );
+
+    // And it lands as an arrival rather than a failure.
+    expect(await screen.findByText("Their version")).toBeInTheDocument();
+    expect(
+      screen.getByText(/marcus corrected this from the office/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/could not load the latest version/i),
+    ).not.toBeInTheDocument();
+    // Still no request of this function's own: three GETs is the page load, the
+    // reload, and the invalidation's.
+    expect(counts.gets()).toBe(3);
+
+    releaseSecond(jsonResponse(baseReport));
+  });
+
+  it("reports the failure when that request errors instead", async () => {
+    // THE TERMINATION PROOF for the branch above. Waiting out a live request
+    // rather than a count of deadlines is only safe if a request that FAILS
+    // ends the wait, and the fetch going idle is what does it.
+    const user = userEvent.setup();
+    let releaseSecond!: (value: Response) => void;
+    let releaseThird!: (value: Response) => void;
+    const second = new Promise<Response>((r) => {
+      releaseSecond = r;
+    });
+    const third = new Promise<Response>((r) => {
+      releaseThird = r;
+    });
+    const counts = refuseTheSummaryOnly((n) =>
+      n === 1 ? jsonResponse(baseReport) : n === 2 ? second : third,
+    );
+
+    const { queryClient } = renderInPage(<LiveHarness render={bothEditors} />);
+    await openAndRefuseTheSummary(user);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await waitFor(() => expect(counts.gets()).toBe(2));
+
+    const queryKey = getGetReportQueryKey(baseReport.id);
+    await queryClient.cancelQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey });
+    await waitFor(() => expect(counts.gets()).toBe(3));
+
+    releaseThird(jsonResponse({ error: "upstream is down" }, { status: 503 }));
+
+    expect(
+      await screen.findByText(/could not load the latest version/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/try again in a moment/i)).toBeInTheDocument();
+    expect(counts.gets()).toBe(3);
+    // Their draft survived the whole thing, which is the point of reporting a
+    // failure rather than swallowing it.
+    expect(screen.getAllByRole("textbox")[0]).toHaveValue("My version.");
+
+    releaseSecond(jsonResponse(baseReport));
+  });
+
+  it("names the signal when it goes while the reload is waiting", async () => {
+    // The cause is read at the GIVE-UP, not at the tap, and up to a deadline
+    // separates the two. A phone that drops during the wait used to be told to
+    // try again in a moment, which is advice that cannot work, and the parked
+    // fetch was left to resume later and write somebody else's report under the
+    // message.
+    const user = userEvent.setup();
+    let release!: (value: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const counts = refuseTheSummaryOnly((n) =>
+      n === 1 ? jsonResponse(baseReport) : held,
+    );
+
+    const { queryClient } = renderInPage(<LiveHarness render={bothEditors} />);
+    await openAndRefuseTheSummary(user);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await waitFor(() => expect(counts.gets()).toBe(2));
+
+    const queryKey = getGetReportQueryKey(baseReport.id);
+    // Online at the tap, gone by the time the wait gives up.
+    await queryClient.cancelQueries({ queryKey });
+    onlineManager.setOnline(false);
+    try {
+      expect(
+        await screen.findByText(/could not load the latest version/i),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/check your signal/i)).toBeInTheDocument();
+      expect(
+        screen.queryByText(/try again in a moment/i),
+      ).not.toBeInTheDocument();
+      // And the parked request went with it, rather than being left to resume.
+      await waitFor(() =>
+        expect(queryClient.getQueryState(queryKey)?.fetchStatus).toBe("idle"),
+      );
+    } finally {
+      onlineManager.setOnline(true);
+    }
+
+    release(jsonResponse(baseReport));
+  });
+
+  it("is not settled by another query's traffic", async () => {
+    // The subscription is on the whole cache, not on this key: query-core fans
+    // every event for every query to every listener. `arrived()` is the only
+    // thing scoping it, and the product fires cross-key events inside exactly
+    // this window, because deleting a finding invalidates the report LIST right
+    // after its own write. Without the scope the reload resolves on somebody
+    // else's traffic and opens the panel over the PM's own text.
+    const user = userEvent.setup();
+    let release!: (value: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const counts = refuseTheSummaryOnly((n) =>
+      n === 1 ? jsonResponse(baseReport) : held,
+    );
+
+    const { queryClient } = renderInPage(<LiveHarness render={bothEditors} />);
+    await openAndRefuseTheSummary(user);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await waitFor(() => expect(counts.gets()).toBe(2));
+
+    // Traffic on a different key, during the wait. It must move nothing here.
+    queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+    queryClient.setQueryData(["/api/reports/stats"], { total: 1 });
+
+    // Not "Their version" and not the PM's own text under it: the reload is
+    // still waiting, so the panel has not opened at all.
+    await new Promise((r) => setTimeout(r, SEED_GRACE_MS / 2));
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+    expect(counts.gets()).toBe(2);
+
+    release(jsonResponse(baseReport));
+  });
+
+  it("reports a server failure without asking again itself", async () => {
+    // NAMED FOR WHAT IS ASSERTED. The title used to say "without asking twice",
+    // which is false of the product: the app's own query client retries a 503
+    // three times with backoff (src/App.tsx), while this harness runs
+    // retry: false and App.tsx says in as many words that no component test can
+    // observe the real policy. What IS asserted is that this function adds no
+    // request of its own on top of whatever the retry policy does.
     const user = userEvent.setup();
     const counts = refuseTheSummaryOnly((n) =>
       n === 1
@@ -2139,8 +2355,46 @@ describe("whether their edit was in THIS section", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/try again in a moment/i)).toBeInTheDocument();
     expect(counts.gets()).toBe(2);
-    // Their draft is still in front of them, which is the whole reason the
-    // failure is reported rather than swallowed.
+    expect(screen.getAllByRole("textbox")[0]).toHaveValue("My version.");
+  });
+
+  it("reports a server failure even when a sibling's save lands in the wait", async () => {
+    // WHY THE ERROR BRANCH IS LOAD-BEARING, and this is the input that shows it.
+    // A comment here once called that branch a naming convenience worth only a
+    // hundred milliseconds. It is not.
+    //
+    // The reload's own request FAILED, and a sibling's save then seeds the cache
+    // inside the grace window. Deciding on the error first reports the failure,
+    // which is the truth: this PM's reload did not land. Falling through to the
+    // wait instead would find the seed, resolve, and present somebody else's
+    // report as the answer to a request that errored, so the PM could discard
+    // their draft against a report the server never gave them.
+    const user = userEvent.setup();
+    const counts = refuseTheSummaryOnly((n) =>
+      n === 1
+        ? jsonResponse(baseReport)
+        : jsonResponse({ error: "upstream is down" }, { status: 503 }),
+    );
+
+    renderInPage(<LiveHarness render={bothEditors} />);
+    await openAndRefuseTheSummary(user);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await waitFor(() => expect(counts.gets()).toBe(2));
+    // The sibling's save lands right behind the failed reload.
+    await saveActionItemsHere(user, "Chase the electrician");
+
+    expect(
+      await screen.findByText(/could not load the latest version/i),
+    ).toBeInTheDocument();
+    // And NO verdict, which is what separates the two implementations. Falling
+    // through to the wait would find the sibling's seed, resolve, and write
+    // "This section did not change" as the answer to a request that errored.
+    expect(
+      screen.queryByText("This section did not change"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
     expect(screen.getAllByRole("textbox")[0]).toHaveValue("My version.");
   });
 
@@ -2149,6 +2403,12 @@ describe("whether their edit was in THIS section", () => {
     // reaches through SEED_GRACE_MS can never see SEED_GRACE_MS change, which
     // is a defect this repository has found twice.
     expect(SEED_GRACE_MS).toBe(100);
+    // And the CEILING, against a literal rather than against the constant, so
+    // this says something the line above does not: the wait it bounds is a
+    // cache handoff, and anything approaching a second would be holding the
+    // spinner over a real failure. A ceiling read through SEED_GRACE_MS would
+    // be true of every value it could ever hold.
+    expect(SEED_GRACE_MS).toBeLessThanOrEqual(250);
   });
 
   for (const editor of editors) {

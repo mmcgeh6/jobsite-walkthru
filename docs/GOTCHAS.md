@@ -1160,3 +1160,68 @@ skipping the quiet period once. That exit-without-a-write class predates the
 fence (a rename and a rename-back does the same), is bounded to one early
 upload, and self-heals on delivery; it is recorded here rather than fixed
 because the fix is an anchor-reconcile statement with its own race surface.
+
+## A save cancels another editor's reload, and a cancelled refetch resolves.
+
+`useCommitOwnWrite` cancels the report's query key before it seeds, so an
+in-flight fetch cannot land on top of the value it just wrote. `cancelQueries`
+is scoped to the KEY, not to the caller, and all four section editors plus the
+add-finding form share that key. So a successful save anywhere on the page kills
+a reload another editor has in flight, and a cancelled refetch RESOLVES rather
+than rejects: the waiting editor saw its `dataUpdateCount` unmoved, concluded
+nothing arrived, and reported "Could not load the latest version" while the
+report on the page was in fact fresher than it had been at the tap. On a jobsite
+that is an ordinary sequence, a project manager correcting several sections with
+one refused and the next one saved while the reload is still going out.
+
+**It is not what the card describing it said**, which was two reloads failing
+each other. That does not reproduce: `cancelRefetch: false` makes a second tap
+JOIN the one request rather than start another, measured with a held-open GET,
+so two taps always get the same answer.
+
+`refetchReport` now treats "nothing arrived" as several outcomes rather than
+one. `errorUpdateCount` names a real server failure and reports it at once.
+Offline reports the signal and keeps the cancel, because React Query parks a
+paused fetch rather than dropping it and it would otherwise resume minutes later
+and write the other person's report under a message saying the reload did not
+land. Anything else online is a cancellation, and the answer is to WAIT for the
+write on a deadline and send nothing.
+
+**Four things about that wait are load-bearing.**
+
+A live request is waited out for as long as it takes, not for a fixed number of
+deadlines. The commit helper's other branch invalidates instead of seeding, which
+the contract documents for a 204 from straightening a photo and from choosing a
+frame, and an invalidation is a fresh GET rather than a cache write. "A report
+does not arrive in a tenth of a second" is equally true of two tenths, so a
+counted re-arm is the same false failure with a longer fuse.
+
+Which cause to name is read at the GIVE-UP, not at the tap, because up to a
+deadline separates them and a phone that drops in between would otherwise be
+told to try again in a moment.
+
+The cache subscription hears EVERY query's events, not just this key's, and the
+arrival check is the only thing scoping it. The product fires cross-key events
+inside exactly that window, because deleting a finding invalidates the report
+list right after its own write.
+
+The arrival check requires the data to be PRESENT as well as the count to have
+moved. A query dropped from the cache reports no state at all, so the count
+reads zero and any non-zero baseline compares unequal: an eviction would
+otherwise look exactly like an arrival and resolve with nothing.
+
+**Two fixes do not work, and both were tried.** Comparing the report before and
+after cannot see the seeding write, because the give-up check runs first. And
+asking again spends a GET on a metered connection to fetch what was already
+arriving: `refetchQueries` never reads the cache, it always fetches an active
+query, and the cancelled refetch's continuation runs before the commit helper's
+own continuation after `await cancelQueries`, measured against query-core
+5.100.9.
+
+**Every test of this drives TWO editors on one page** through `bothEditors` in
+`report-editors.test.tsx`, because one editor cannot interfere with itself. Each
+asserts the VERDICT the panel writes rather than the absence of the failure
+message, and that is not a style preference: `waitFor` runs its callback before
+it starts polling, so an absence that is already true resolves in the first
+tick, before a deadline can paint anything. A mutation battery deleted the whole
+waiting mechanism and every one of those tests stayed green.

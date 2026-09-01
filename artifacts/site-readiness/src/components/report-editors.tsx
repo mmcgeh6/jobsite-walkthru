@@ -1389,14 +1389,20 @@ class ReloadFailure extends Error {
  * IT BOUNDS A HANDOFF, NOT A NETWORK CALL, which is what makes a number this
  * small honest. `useCommitOwnWrite` cancels this key first and seeds it last,
  * with a broadcast in between, so by the time a cancelled reload notices, the
- * write is already resolved and its remaining steps are microtasks. A tenth of
- * a second is orders of magnitude more than that needs and still far below
- * what a PM would read as a stall, on a control that already says "Loading…".
+ * write is already resolved. What the wait then depends on is the cache
+ * notification, and that is a `setTimeout`-zero macrotask through
+ * `notifyManager`, not a microtask: a timer due at zero always fires before one
+ * due at a hundred, however long the main thread was blocked, which is what
+ * makes this immune to a loaded machine rather than merely likely to work.
  *
- * Too LONG is the direction that costs something: this holds the PM's reload
- * spinner open while a real failure waits to be reported. Too short reports a
- * failure over a write that then lands, which the page corrects on its next
- * render, so the two errors are not symmetrical and the bound leans short.
+ * NEITHER DIRECTION IS CHEAP, and an earlier version of this paragraph claimed
+ * that being too short was, on the grounds that the page would correct itself.
+ * It does not. `setOutcome` is cleared only by the next save and by the
+ * success-path effect, so a failure reported here sits on screen beside the
+ * report that then arrived, which is the trap this file names elsewhere: the PM
+ * reads "could not load" next to text that did load and cannot tell which run
+ * it belongs to. Too long holds the spinner over a real failure. The number is
+ * chosen for what it bounds, and the request case is not bounded by it at all.
  *
  * Exported so a test asserts the literal. Reading it through the constant
  * proves nothing about its value, which is the defect this repository has
@@ -1463,10 +1469,13 @@ interface ReloadResult {
  * it. invalidate resolves before the request does, so rendering off the back of
  * it displays the value the PM already had for one frame.
  *
- * REJECTS unless data actually arrived, because a resolved promise does not
- * mean that. `refetchQueries` resolves without fetching anything in four
- * separate cases, and every one of them used to open the panel over unchanged
- * cached data, showing the PM their own text under "Their version":
+ * DOES NOT RESOLVE MERELY BECAUSE `refetchQueries` DID, because a resolved
+ * promise does not mean data arrived. It resolves when the cache holds a newer
+ * report, WHOEVER fetched it, and rejects when it does not; the waiting branch
+ * below is why "whoever" is in that sentence. `refetchQueries` resolves without
+ * fetching anything in FIVE separate cases, and every one of them used to open
+ * the panel over unchanged cached data, showing the PM their own text under
+ * "Their version":
  *
  *   the refetch errored     the likely one, since the save that produced the
  *                           conflict just failed over the same connection.
@@ -1474,12 +1483,22 @@ interface ReloadResult {
  *                           query function is never called and nothing errors.
  *   the query is disabled   `refetchQueries` filters those out before starting.
  *   there is no such query  nothing matches the key, so there is nothing to do.
+ *   somebody cancelled it   the case this list was missing, and the one the
+ *                           waiting branch below exists for. A cancelled
+ *                           refetch RESOLVES rather than rejects.
  *
- * So the check is on the ARRIVAL, not on the ways it can fail to happen.
- * `dataUpdateCount` moves on every successful fetch, including one returning a
- * byte-identical payload, and stays put for all four cases above. Enumerating
- * failure states instead is what the first version did, and it caught two of
- * the four while reading as though it caught everything.
+ * So WHETHER anything arrived is answered by the ARRIVAL and never by the ways
+ * it can fail to happen. `dataUpdateCount` moves on every successful fetch,
+ * including one returning a byte-identical payload, and stays put for all four
+ * cases above. Deciding arrival by enumerating failure states is what the first
+ * version did, and it caught two of the four while reading as though it caught
+ * everything.
+ *
+ * WHY nothing arrived is a second question, asked only after the first answers
+ * no, and it does enumerate. That is not a return to the mistake above: those
+ * four cases do not deserve the same answer, and treating them as one is what
+ * made a reload report a failure that belonged to another form. The branches
+ * below say which is which and what each one costs.
  *
  * Deliberately NOT `throwOnError`. It would make the first case reject, which
  * the count already covers, and it costs something real: query-core skips its
@@ -1487,10 +1506,13 @@ interface ReloadResult {
  * refetch, so the parked request later rejects into nothing and Sentry files an
  * unhandled crash for a failure this component caught and explained.
  *
- * `cancelQueries` is the other half. A paused fetch is parked, not dropped, and
- * would otherwise resume when signal returns and write the other person's
- * report into the cache minutes later, underneath a message still saying the
- * reload did not land.
+ * `cancelQueries` is the other half, and it runs on the OFFLINE path only. A
+ * paused fetch is parked, not dropped, and would otherwise resume when signal
+ * returns and write the other person's report into the cache minutes later,
+ * underneath a message still saying the reload did not land. On every other
+ * path there is nothing of this call's own left parked, so a cancel there could
+ * only reach somebody else's request, which is the defect the offline guard
+ * exists to stop.
  */
 function refetchReport(
   queryClient: ReturnType<typeof useQueryClient>,
@@ -1523,17 +1545,23 @@ function refetchReport(
     if (offline) await queryClient.cancelQueries({ queryKey });
     throw new ReloadFailure(offline);
   };
-  // A MUTATION BATTERY CANNOT KILL THE `offline` GUARD, and that is recorded
-  // here rather than left for somebody to rediscover as a coverage win.
-  // Removing it restores the unconditional cancel this function was changed to
-  // stop, and the whole suite stays green, because every route to the harm now
-  // runs through a fetch that a second caller JOINS rather than starts: there
-  // is only ever one request on this key, so on the error path the cancel has
-  // nothing of anybody else's left to reach. What it could still reach is a
-  // fetch begun after the error by the commit helper's no-body branch, which
-  // invalidates rather than seeds, and this suite has no honest way to stage
-  // that ordering. Same standing as the cancel's own justification in
-  // `report-editors.test.tsx`: kept for a stated reason, not credited to a test.
+  // NO TEST KILLS THE `offline` GUARD, and "does not" is the honest wording
+  // rather than "cannot". Recorded here rather than left for somebody to
+  // rediscover as a coverage win, because removing it restores the
+  // unconditional cancel this function was changed to stop.
+  //
+  // Two mutation batteries left it green. What makes it hard to reach is that
+  // `cancelRefetch: false` makes a second caller JOIN the one request on this
+  // key rather than start another, so on the error path the cancel has nothing
+  // of anybody else's left to reach. What it CAN still reach is a fetch begun
+  // by the commit helper's no-body branch, which invalidates rather than seeds
+  // and so starts a request nobody joined; cancelling that one resolves it
+  // without advancing the cache, and the PM keeps a stale revision with
+  // nothing reported. Staging it needs a two-path interleaving and the branch
+  // that produces it is a 204 read-back failure, so the practical risk is
+  // small and the guard is one word. Same standing as the cancel's own
+  // justification in `report-editors.test.tsx`: kept for a stated reason, not
+  // credited to a test.
 
   /**
    * NOTHING ARRIVED IS NOT ONE OUTCOME, and treating it as one is what made a
@@ -1561,56 +1589,134 @@ function refetchReport(
    * again was tried first. A second `refetchQueries` never reads the cache: it
    * always fetches an active query. And the cancelled refetch's continuation
    * runs BEFORE the continuation after `useCommitOwnWrite`'s own
-   * `await cancelQueries`, measured against the installed query-core, so the
-   * second request goes out ahead of the seed it was meant to pick up. That
-   * spends a second GET on a metered jobsite connection to fetch what was
-   * already arriving, which is the exact cost `cancelRefetch: false` exists to
-   * avoid, coming back in through another door.
+   * `await cancelQueries`, measured against query-core 5.100.9, so the second
+   * request goes out ahead of the seed it was meant to pick up. That spends a
+   * second GET on a metered jobsite connection to fetch what was already
+   * arriving, which is the exact cost `cancelRefetch: false` exists to avoid,
+   * coming back in through another door. The version is named because
+   * continuation ordering inside `Query.fetch` is not a public contract and the
+   * catalog range is a caret: that ordering justifies the REJECTED alternative,
+   * so a bump invalidates the recorded reason rather than the shipped
+   * behaviour, which is why it is a named version rather than a pinned one.
+   *
+   * WHY NOT THE OWN-WRITE BROADCAST, which is the in-repo signal for "this page
+   * just wrote the report" and is already imported into this file. Three
+   * reasons, and the third is decisive. The cache diff catches ANY advance,
+   * including a plain `cancelQueries` from something that is not the commit
+   * helper and the query-never-ran case; the broadcast would catch own-writes
+   * only. `refetchReport` is deliberately a plain function shared with the
+   * add-finding path, and the broadcast is context-bound. And the commit helper
+   * PUBLISHES BEFORE IT SEEDS, so a broadcast-based wait would resolve while
+   * `getQueryData` still returned the pre-write report: it would need a
+   * microtask hop and a fresh correctness argument to be no better than this.
    *
    * So this waits for the cache to advance instead, on a deadline, and sends
-   * nothing. The write that cancelled us is already in flight by construction:
-   * cancelling is the first thing the commit helper does and seeding is the
-   * last. If the deadline passes with no write, there was nothing coming and
-   * the failure is real.
+   * nothing.
    *
-   * The DEADLINE is the bound, in place of a retry count, and that is the
-   * better shape for a second reason: a count is a number a mutation can
-   * change without any test noticing, while a deadline that never fires shows
-   * up as a reload that never settles.
+   * THE DEADLINE IS NOT THE END OF THE WAIT WHEN A FETCH IS STILL RUNNING, and
+   * that exception is the whole difference between this and a version that
+   * reports a false failure of its own. The commit helper has two branches: it
+   * SEEDS when the server sent a body, and it INVALIDATES when the server
+   * answered 204, which the contract documents for straightening a photo and
+   * for choosing a different frame. An invalidation is not a cache write, it is
+   * a fresh GET, so `dataUpdateCount` moves only when that request lands, and a
+   * report over jobsite LTE does not land in a tenth of a second. Waiting a
+   * fixed deadline and then giving up would put "Could not load the latest
+   * version" on screen and then quietly replace the report underneath it, which
+   * is the defect this function exists to remove, arriving through a second
+   * door. So the deadline asks whether anything is still in flight before it
+   * calls the failure real, and waits again if so.
+   *
+   * ONE re-arm, and the bound is what makes it safe: a fetch is either running
+   * or it is not, and a second deadline is not a better guess than the first:
+   * "a report over LTE does not land in a tenth of a second" is equally true of
+   * two tenths, so a fixed number of deadlines is the same false failure with a
+   * longer fuse. A REQUEST IN FLIGHT IS WAITED OUT, however long it takes, and
+   * the request's own settling decides. That is not a new unbounded state: the
+   * reload's FIRST request is already awaited with no timeout of its own, so a
+   * hung connection can already hold this control, and the PM sees the same
+   * "Loading…" either way.
+   *
+   * A DEADLINE rather than a retry count, and that shape earns its place: a
+   * count is a number a mutation can raise without any assertion noticing,
+   * which a battery proved by raising it.
    */
   const waitForTheWrite = (dataBefore: number): Promise<Report | undefined> => {
-    const cache = queryClient.getQueryCache();
+    const data = () => queryClient.getQueryData<Report>(queryKey);
+    // BOTH HALVES, and the data half is not defensive. A query dropped from the
+    // cache reports no state at all, so the count reads 0 and any non-zero
+    // `dataBefore` compares unequal: an eviction would otherwise look exactly
+    // like an arrival and resolve with nothing, which the caller reads as the
+    // other person's version of an empty section.
+    const arrived = (): boolean =>
+      (queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0) !==
+        dataBefore && data() !== undefined;
+    // Hoisted above the promise so the already-arrived case creates no timer
+    // and no subscription at all, rather than making both and tearing them
+    // down on the next line.
+    if (arrived()) return Promise.resolve(data());
+
     return new Promise<Report | undefined>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let unsubscribe: (() => void) | undefined;
-      // Declared before either is assigned, and both are assigned
-      // synchronously below, so neither read here can hit an unset binding.
+      let deadlinePassed = false;
       const stop = () => {
         if (timer !== undefined) clearTimeout(timer);
         unsubscribe?.();
       };
-      const arrived = (): boolean =>
-        (queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0) !==
-        dataBefore;
-      const settle = () => {
+      /**
+       * Every wake-up, from the deadline and from the cache alike.
+       *
+       * `unsubscribe` is read here and assigned below, and what makes that safe
+       * is a LIBRARY guarantee rather than the ordering: query-core's
+       * `Subscribable.subscribe` adds the listener and returns, never calling
+       * it, verified in the installed 5.100.9. If that ever changed, this would
+       * run with `unsubscribe` unset, the optional call would silently do
+       * nothing, and the listener would leak for the life of the page behind an
+       * already-settled promise. A leak, not a crash, and therefore invisible,
+       * which is why the guarantee is written down.
+       */
+      const decide = () => {
+        if (arrived()) {
+          stop();
+          resolve(data());
+          return;
+        }
+        if (!deadlinePassed) return;
+        // ASKED, NOT ASSUMED, and only "fetching" buys more time. A live
+        // request's answer is what decides, so waiting for it is not a guess.
+        // "paused" is NOT waited out: a parked fetch means the phone has no
+        // signal, and that is a failure to report now rather than one to sit
+        // on, with the cancel that stops it resuming later and writing the
+        // other person's report under the message.
+        if (queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
+          return;
+        }
         stop();
-        resolve(queryClient.getQueryData<Report>(queryKey));
-      };
-      timer = setTimeout(() => {
-        stop();
+        // READ HERE, not at the top of the reload. Up to a deadline has passed
+        // since the outer check, and the whole point of naming the cause is
+        // that it is true when the PM reads it. This is also what restores the
+        // cancel on the parked path: the guard on it is not decoration once
+        // this function can give up on a fetch it did not start.
+        //
         // Rejects through `abandon` so the caller's catch sees the same
         // ReloadFailure it sees on every other give-up, rather than a second
-        // shape to handle.
-        abandon(false).catch(reject);
+        // shape to handle. `abandon` returns `Promise<never>`, which is what
+        // guarantees this settles the outer promise at all: widen that return
+        // type and add an early return, and this waits for ever.
+        abandon(!onlineManager.isOnline()).catch(reject);
+      };
+      timer = setTimeout(() => {
+        deadlinePassed = true;
+        decide();
       }, SEED_GRACE_MS);
-      unsubscribe = cache.subscribe(() => {
-        if (arrived()) settle();
-      });
-      // The write can land between the check that sent us here and the
-      // subscription above, and a subscriber never hears an event from before
-      // it subscribed. Without this the reload waits the whole deadline and
-      // then reports a failure over data that is already on the page.
-      if (arrived()) settle();
+      unsubscribe = queryClient.getQueryCache().subscribe(decide);
+      // KEPT AS INSURANCE, not because the race is live. There is no await
+      // between the count read that sent us here and the subscribe above, so
+      // the cache cannot advance in that window today and this line cannot
+      // fire. It is one call, and it is what an `await` added anywhere on that
+      // path would need.
+      if (arrived()) decide();
     });
   };
 
