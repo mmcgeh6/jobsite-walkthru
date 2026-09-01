@@ -37,10 +37,15 @@ describe("the walkthrough and its report share one folder", () => {
    */
   const cases = [
     ["an ordinary name", "Willow Bend", "willow-bend-4"],
+    // `obrien-sons`, ONE dash, not two. The apostrophe, the ampersand and the
+    // bang are stripped first, which leaves a RUN of whitespace where the
+    // ampersand was, and `\s+` collapses a run to a single dash. Writing this
+    // literal by hand is what caught the wrong assumption; deriving it from the
+    // generator would have agreed with whatever the generator did.
     [
       "a name with punctuation the slug strips",
       "O'Brien & Sons!",
-      "obrien--sons-4",
+      "obrien-sons-4",
     ],
     ["a name that slugifies to nothing", "中文", "project-4"],
     ["an empty name", "", "project-4"],
