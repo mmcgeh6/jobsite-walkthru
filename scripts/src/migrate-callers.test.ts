@@ -97,30 +97,51 @@ describe("every caller of the migration command", () => {
   });
 
   /**
-   * Comments come off first. Both PGlite callers EXPLAIN the opt-out in a
-   * comment beside it, so a scan of the raw text is satisfied by the
-   * explanation and stays green with the code deleted. Measured: the first
-   * version of this test did exactly that.
+   * The lines of a file on which the opt-out is really SET, rather than talked
+   * about.
+   *
+   * Both PGlite callers explain the opt-out in a comment beside it, so a scan
+   * of the raw text is satisfied by the explanation and stays green with the
+   * code deleted. Measured: the first version of this test did exactly that,
+   * and a control that commented the line out left it passing.
+   *
+   * Stripping whole comment LINES fixes that and leaves one asymmetry, also
+   * measured: a trailing `// MIGRATE_...: "off",` after real code still
+   * satisfied it, so the PGlite side failed OPEN while the real-database side
+   * failed closed. Hence per line, and per OCCURRENCE: a marker anywhere before
+   * the name on its own line means this one is commented out. Nothing here has
+   * a `//` before the name for an innocent reason, a URL included, because the
+   * name is what is being looked for.
    */
-  function code(file: string): string {
-    return readFileSync(path.join(REPO_ROOT, file), "utf8")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^\s*(\/\/|#).*$/gm, "");
+  function settingLines(file: string): string[] {
+    const withoutBlocks = readFileSync(
+      path.join(REPO_ROOT, file),
+      "utf8",
+    ).replace(/\/\*[\s\S]*?\*\//g, "");
+    return withoutBlocks.split("\n").filter((line) => {
+      const at = line.indexOf(OPT_OUT);
+      if (at === -1) return false;
+      for (const marker of ["//", "#"]) {
+        const marked = line.indexOf(marker);
+        if (marked !== -1 && marked < at) return false;
+      }
+      return true;
+    });
   }
 
   it.each(PGLITE_CALLERS)(
     "%s runs against PGlite, so it switches the refusal off",
     (file) => {
-      expect(code(file)).toMatch(
-        new RegExp(`${OPT_OUT}\\s*:\\s*"off"|${OPT_OUT}=off`),
-      );
+      const set = settingLines(file);
+      expect(set).toHaveLength(1);
+      expect(set[0]).toMatch(new RegExp(`${OPT_OUT}\\s*(:\\s*"off"|=off)`));
     },
   );
 
   it.each(REAL_POSTGRES_CALLERS)(
     "%s runs against a real database, so it must NOT switch the refusal off",
     (file) => {
-      expect(code(file)).not.toContain(OPT_OUT);
+      expect(settingLines(file)).toEqual([]);
     },
   );
 
