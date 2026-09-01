@@ -255,7 +255,7 @@ describe("the runner's source", () => {
    * ZERO. Without this branch a killed migration reports a successful deploy.
    */
   it("treats a signalled child as a failure", () => {
-    expect(code).toMatch(/child\.signal\s*!==\s*null/);
+    expect(code).toMatch(/signal\s*!==\s*null/);
   });
 
   /**
@@ -265,7 +265,21 @@ describe("the runner's source", () => {
    * successful pre-deploy.
    */
   it("falls back to a failing exit code, not a passing one", () => {
-    expect(code).toMatch(/process\.exit\(\s*child\.status\s*\?\?\s*1\s*\)/);
+    expect(code).toMatch(/process\.exit\(\s*code\s*\?\?\s*1\s*\)/);
+  });
+
+  /**
+   * `spawnSync` BLOCKS the event loop, and the preflight has just closed a
+   * connection whose FIN is queued rather than written. Blocking on the same
+   * tick means the child connects while our socket is still open, and any
+   * endpoint that accepts one connection terminates it. Measured: 8 of 8 runs
+   * died with "Connection terminated unexpectedly" and applied no migration,
+   * which broke both local harnesses while this suite stayed green. Awaiting an
+   * async child lets the loop turn by construction.
+   */
+  it("does not block the event loop across the spawn", () => {
+    expect(code).not.toContain("spawnSync");
+    expect(code).toMatch(/child\.once\("close"/);
   });
 
   /**

@@ -21,7 +21,7 @@
  * everything shared for that reason, and a test pins the absence of the import.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -112,7 +112,21 @@ async function preflight(migrateUrl: string): Promise<void> {
 /**
  * Run the migration itself.
  *
- * Four things here are load-bearing and each was a way to get this wrong:
+ * IT IS `spawn` AND NOT `spawnSync`, AND THAT IS THE WHOLE OF A REAL BUG rather
+ * than a style preference. `spawnSync` BLOCKS the event loop, and the preflight
+ * above has just closed a connection: `pool.end()` resolving means the FIN has
+ * been queued, not that libuv has written it. Blocking the loop on the same
+ * tick means the child dials in while our socket is still open. Against a
+ * server with connections to spare that is merely untidy; against any endpoint
+ * that accepts ONE, the child is the second connection and is terminated.
+ *
+ * Measured, because it is invisible from the suite: with `spawnSync` the child
+ * died with "Connection terminated unexpectedly" on 8 of 8 runs and applied
+ * nothing, which broke both of the local harnesses that run this command. The
+ * fix is to let the loop turn, and awaiting the child does that by
+ * construction, rather than by inserting a delay and hoping one turn is enough.
+ *
+ * Four more things are load-bearing and each was a way to get this wrong:
  *
  * The environment SPREADS `process.env`. A bare `{ DATABASE_URL }` drops `PATH`
  * and the child dies with ENOENT.
@@ -125,25 +139,31 @@ async function preflight(migrateUrl: string): Promise<void> {
  * command was invoked. `drizzle.config.ts` records that its relative `schema`
  * and `out` paths only resolve with the working directory at this package.
  *
- * A SIGNALLED child must not report success. `status` is `null` when a child is
+ * A SIGNALLED child must not report success. `code` is `null` when a child is
  * killed, and `process.exit(null)` exits ZERO, which would report a killed
  * migration as a successful preDeploy.
  */
-function runDrizzleKit(migrateUrl: string): never {
+async function runDrizzleKit(migrateUrl: string): Promise<never> {
   const bin = path.join(packageRoot, "node_modules", ".bin", "drizzle-kit");
-  const child = spawnSync(bin, buildDrizzleKitArgv(), {
+  const child = spawn(bin, buildDrizzleKitArgv(), {
     cwd: packageRoot,
     stdio: "inherit",
     env: { ...process.env, DATABASE_URL: migrateUrl },
   });
 
-  if (child.error) {
-    fail(`could not run drizzle-kit: ${child.error.message}`);
+  const [code, signal] = await new Promise<
+    [number | null, NodeJS.Signals | null]
+  >((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (c, s) => resolve([c, s]));
+  }).catch((err: Error): never =>
+    fail(`could not run drizzle-kit: ${err.message}`),
+  );
+
+  if (signal !== null) {
+    fail(`drizzle-kit was killed by ${signal}`);
   }
-  if (child.signal !== null) {
-    fail(`drizzle-kit was killed by ${child.signal}`);
-  }
-  process.exit(child.status ?? 1);
+  process.exit(code ?? 1);
 }
 
 async function main(): Promise<void> {
@@ -164,7 +184,7 @@ async function main(): Promise<void> {
 
   await preflight(migrateUrl);
   console.log(`migrate: applying migrations via ${DRIZZLE_CONFIG_PATH}`);
-  runDrizzleKit(migrateUrl);
+  await runDrizzleKit(migrateUrl);
 }
 
 await main();
