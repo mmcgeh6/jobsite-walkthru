@@ -259,10 +259,14 @@ export function stripSqlComments(text: string): {
  *
  * `clock_timestamp()` is a different function and is not matched: `now()` is
  * the TRANSACTION timestamp, which migration 0020 already relies on knowing.
+ *
+ * ALL OF IT CASE-INSENSITIVE, because SQL is. `NOW()` is the same function and
+ * the same defect, and `AT TIME ZONE 'utc'` is the same permitted spelling; a
+ * case-sensitive version missed the first and reported the second.
  */
 const ALLOWED = [
-  /\(now\(\)\s+AT TIME ZONE\s+'UTC'\)/g,
-  /EXTRACT\(EPOCH FROM now\(\)\)/g,
+  /\(now\(\)\s+AT TIME ZONE\s+'UTC'\)/gi,
+  /EXTRACT\(EPOCH FROM now\(\)\)/gi,
 ];
 /**
  * A `now()` that is not part of a longer identifier.
@@ -275,13 +279,16 @@ const ALLOWED = [
  * bodies and `sql.raw` strings, and an interpolation is dropped rather than
  * collected, so no JavaScript call reaches it.
  */
-const BARE_NOW = /(?<![A-Za-z0-9_$])now\s*\(\s*\)/g;
+const BARE_NOW = /(?<![A-Za-z0-9_$])now\s*\(\s*\)/gi;
 
 function scanText(text: string, literals: [number, number][] = []): number[] {
   const allowed = new Set<number>();
   for (const pattern of ALLOWED) {
     for (const m of text.matchAll(pattern)) {
-      allowed.add(m.index + m[0].indexOf("now("));
+      // Case-insensitively, since the patterns are: `NOW()` is the same
+      // function and `indexOf` on the raw text would miss it and record the
+      // wrong offset, which un-allows a correct write.
+      allowed.add(m.index + m[0].toLowerCase().indexOf("now("));
     }
   }
   // LITERAL RANGES ARE IN THE ORIGINAL TEXT'S COORDINATES and match offsets
@@ -650,6 +657,27 @@ describe("the scanner reports what it is supposed to", () => {
     expect(bareNowInSql(source)).toHaveLength(1);
   });
 
+  /**
+   * SQL IS CASE-INSENSITIVE and these patterns were not. An uppercase call was
+   * invisible, and a lowercase permitted spelling was reported, so the same
+   * oversight failed in both directions at once.
+   */
+  it.each([
+    ["an uppercase call", "sql`select NOW()`;"],
+    ["a mixed-case call", "sql`select Now()`;"],
+    ["an uppercase call in an update", "sql`update t set c = NOW()`;"],
+  ])("reports %s", (_why, source) => {
+    expect(bareNowInSql(source)).toHaveLength(1);
+  });
+
+  it.each([
+    ["an uppercase permitted spelling", "sql`(NOW() AT TIME ZONE 'UTC')`;"],
+    ["a lowercase one", "sql`(now() at time zone 'utc')`;"],
+    ["a mixed-case epoch read", "sql`(extract(epoch from NOW()) * 1000)`;"],
+  ])("allows %s", (_why, source) => {
+    expect(bareNowInSql(source)).toEqual([]);
+  });
+
   it.each([
     ["a longer identifier ending in it", "sql`select snow()`;"],
     ["one with an underscore", "sql`select last_now()`;"],
@@ -658,15 +686,49 @@ describe("the scanner reports what it is supposed to", () => {
   });
 
   /**
-   * The stripper does not understand dollar quoting, which would hide a
-   * violation the same way. This is what keeps that a fact about this
-   * repository rather than a hope: nothing here uses one.
+   * TWO SQL STRING FORMS THE STRIPPER DOES NOT UNDERSTAND, rejected rather than
+   * handled.
+   *
+   * A dollar-quoted body (`$$...$$` or `$tag$...$tag$`) and an escape string
+   * (`E'...\\'...'`) both delimit differently, so a `--` inside one would open
+   * a comment that is not there and carry a real violation away. Implementing
+   * them would be two more states nothing in this repository exercises.
+   *
+   * So the guard refuses them instead, over the whole corpus AND the
+   * migrations, on every run. Adding one is a failure that names the file and
+   * says the scanner cannot read it, which is the point: this stays a fact
+   * about the repository rather than a hope about it.
+   *
+   * A plain literal needs no such care. With `standard_conforming_strings` on,
+   * which has been the default since Postgres 9.1, a backslash in an ordinary
+   * literal is just a backslash, and a quote is escaped by doubling it, which
+   * the stripper does handle.
    */
-  it("scans a corpus that contains no dollar-quoted string", () => {
+  const UNREADABLE = /\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$|\bE'/;
+
+  it("scans a corpus with no dollar-quoted or escape string in its SQL", () => {
     const offenders = SCANNED.filter((f) =>
-      sqlTexts(readFileSync(f, "utf8")).some((c) => c.text.includes("$$")),
+      sqlTexts(readFileSync(f, "utf8")).some((c) => UNREADABLE.test(c.text)),
     );
     expect(offenders).toEqual([]);
+  });
+
+  it("applies the same refusal to the migrations", () => {
+    const offenders = readdirSync(MIGRATIONS)
+      .filter((n) => n.endsWith(".sql"))
+      .filter((n) =>
+        UNREADABLE.test(readFileSync(join(MIGRATIONS, n), "utf8")),
+      );
+    expect(offenders).toEqual([]);
+  });
+
+  // And the refusal itself is driven, so it cannot pass by matching nothing.
+  it.each([
+    ["an anonymous dollar quote", "sql`select $$ -- x $$`;"],
+    ["a tagged dollar quote", "sql`select $body$ -- x $body$`;"],
+    ["an escape string", "sql`select E'a\\'b'`;"],
+  ])("recognises %s as unreadable", (_why, source) => {
+    expect(sqlTexts(source).some((c) => UNREADABLE.test(c.text))).toBe(true);
   });
 
   // A `//` inside a TypeScript string is the compiler's problem, not this
