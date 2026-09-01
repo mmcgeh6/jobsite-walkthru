@@ -393,6 +393,38 @@ describe("the runner's source", () => {
    * no relay a SIGTERM to this process alone re-parents drizzle-kit to init
    * and it runs to completion against production with nobody watching.
    */
+  /**
+   * Forwarding a signal is a request, not an outcome. A child that IGNORES
+   * SIGTERM and then exits 0 would have that 0 copied straight out, reporting
+   * a cancelled deploy as a successful one, so the signal is LATCHED and the
+   * latch decides regardless of what the child eventually says.
+   */
+  it("latches a cancellation so an ignored signal cannot report success", () => {
+    expect(code).toMatch(/cancelledBy\s*=\s*sig/);
+    expect(code).toMatch(/if\s*\(cancelledBy\s*!==\s*null\)/);
+    // The failure branch must come BEFORE the exit code is taken from the child.
+    const latch = code.indexOf("cancelledBy !== null");
+    const exit = code.indexOf("process.exitCode = code");
+    expect(latch).toBeGreaterThan(-1);
+    expect(exit).toBeGreaterThan(latch);
+  });
+
+  /**
+   * A child that ignores the signal must not hold the deploy open for ever,
+   * and the escalation timer must not itself be a reason to stay alive.
+   */
+  it("escalates to SIGKILL after a bounded grace, on an unref'd timer", () => {
+    expect(code).toMatch(/child\.kill\("SIGKILL"\)/);
+    expect(code).toMatch(/SIGNAL_GRACE_MS\)\.unref\(\)/);
+  });
+
+  /**
+   * `kill` throws on a reaped pid, and the close event can land first.
+   */
+  it("survives killing a child that is already gone", () => {
+    expect(code).toMatch(/try\s*\{\s*child\.kill\(sig\);\s*\}\s*catch/);
+  });
+
   it("forwards a signal to the migration child", () => {
     expect(code).toMatch(/process\.once\("SIGTERM"/);
     expect(code).toMatch(/process\.once\("SIGINT"/);

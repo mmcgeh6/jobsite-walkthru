@@ -51,6 +51,17 @@ import {
  */
 const PREFLIGHT_DEADLINE_MS = 10_000;
 
+/**
+ * How long a signalled migration may keep running before it is killed outright.
+ *
+ * Forwarding a signal is a request. A child that ignores it would otherwise
+ * hold the deploy open indefinitely, which is the same failure this command
+ * exists to bound, arriving by a different door. Generous enough for
+ * drizzle-kit to roll back its single transaction and exit on its own terms,
+ * which is the outcome worth waiting for.
+ */
+const SIGNAL_GRACE_MS = 10_000;
+
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -213,8 +224,30 @@ async function runDrizzleKit(migrateUrl: string): Promise<void> {
   // the whole process group kills it correctly, so the exposure is the
   // single-process case, which is what stopping a container does. The old
   // command had the same hole through pnpm; this file is where it can be shut.
+  // LATCHED, not just forwarded. Delivering the signal is not the same as the
+  // child honouring it: a child that IGNORES SIGTERM and then exits 0 would
+  // otherwise have that 0 copied straight out, reporting a cancelled deploy as
+  // a successful one. Once this process has been asked to stop, the migration
+  // did not complete on its own terms, whatever the child eventually says.
+  let cancelledBy: NodeJS.Signals | null = null;
+
   const relay = (sig: NodeJS.Signals) => () => {
-    child.kill(sig);
+    cancelledBy = sig;
+    try {
+      child.kill(sig);
+    } catch {
+      // Already gone, or reaped between the close event and this handler.
+      // Nothing to do: the latch above is what decides the outcome.
+    }
+    // A child that ignores the signal must not hold the deploy open for ever.
+    // Unref'd so this timer is never itself a reason to stay alive.
+    setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Same as above.
+      }
+    }, SIGNAL_GRACE_MS).unref();
   };
   const onTerm = relay("SIGTERM");
   const onInt = relay("SIGINT");
@@ -234,13 +267,19 @@ async function runDrizzleKit(migrateUrl: string): Promise<void> {
     if (signal !== null) {
       fail(`drizzle-kit was killed by ${signal}`);
     }
+    if (cancelledBy !== null) {
+      fail(`the migration was cancelled by ${cancelledBy}`);
+    }
     // Set rather than exit, so the child's own output and ours both drain. A
     // null code with no signal cannot mean success: that fallback is the whole
     // reason it is 1.
     process.exitCode = code ?? 1;
   } finally {
-    // Left attached, these keep the event loop referenced and the process would
-    // never leave on its own.
+    // NOT because they hold the process open. Measured on Node 22: a script
+    // whose only pending work is a signal listener exits on its own in 27ms, so
+    // an earlier version of this comment was simply wrong. They come off
+    // because a relay left attached after the child is gone would fire
+    // `child.kill` at a reaped pid on the next signal.
     process.removeListener("SIGTERM", onTerm);
     process.removeListener("SIGINT", onInt);
   }
