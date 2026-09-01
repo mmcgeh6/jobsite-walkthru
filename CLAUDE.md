@@ -360,8 +360,9 @@ the long entries were 65% of it when the split was made.
   path, where a parked request really is waiting to resume. A comparison cannot
   fix this from the other side and was tried: the give-up check runs BEFORE the
   seeding write, so neither the count nor the revision has moved yet when it
-  looks. `shared-reload.test.tsx` is the only file that drives two editors on
-  one page, which is the shape all of this needs.
+  looks. Every test of this drives TWO editors on one page through
+  `bothEditors` in `report-editors.test.tsx`, because one editor cannot
+  interfere with itself and a single-editor test of it proves nothing.
 
 - **Anything that renders a report editor uses the signed-in render helper, not
   the bare one.** The draft stash keys on the signed-in person, and these
