@@ -23,10 +23,34 @@ import {
 
 const BASE = "postgresql://user:pw@host:5432/dbname";
 
+/**
+ * The name is pinned to its LITERAL, on its own, because every other assertion
+ * in this file reaches for it through the constant and therefore moves with it.
+ * A mutation battery found that: renaming it to `statement_timeout` left all 33
+ * tests green while the URL carried the wrong GUC entirely, so the lock wait
+ * stayed unbounded AND every migration statement gained a five second abort.
+ * The value has had this pin since it was written; the name had not.
+ */
+describe("the parameter name", () => {
+  it("is lock_timeout", () => {
+    expect(LOCK_TIMEOUT_PARAM).toBe("lock_timeout");
+  });
+});
+
 describe("buildMigrateUrl", () => {
   it("puts the bound on the URL as an integer of milliseconds", () => {
     const built = new URL(buildMigrateUrl(BASE, 5000));
     expect(built.searchParams.get(LOCK_TIMEOUT_PARAM)).toBe("5000");
+  });
+
+  /**
+   * Spelled out rather than read through the constant, so this one still fails
+   * if the constant is renamed. `pg` reads this exact key.
+   */
+  it("puts it under the key pg reads, spelled out", () => {
+    expect(new URL(buildMigrateUrl(BASE, 5000)).search).toBe(
+      "?lock_timeout=5000",
+    );
   });
 
   it("keeps query parameters the URL already carried", () => {
@@ -206,7 +230,11 @@ describe("the runner's source", () => {
    * stripped first: this file's docblock names the module it must not import.
    */
   it("does not import the module that opens the runtime pool", () => {
-    expect(code).not.toMatch(/from\s+"\.\/index"/);
+    // The SPECIFIER, not the `from` clause. A battery defeated the first
+    // version of this with a bare `import "./index";`, which has no `from`,
+    // still executes the module, and still opens the pool. Typecheck is green
+    // on it, so nothing else catches it either.
+    expect(code).not.toMatch(/["']\.\/index["']/);
     expect(code).toMatch(/from\s+"\.\/migrate-url"/);
   });
 
@@ -231,6 +259,16 @@ describe("the runner's source", () => {
   });
 
   /**
+   * The companion to the branch above, and the reason that fallback is `1`
+   * rather than `0`. A battery flipped it and nothing noticed: an exit status
+   * of null with no signal would then report a migration that did not run as a
+   * successful pre-deploy.
+   */
+  it("falls back to a failing exit code, not a passing one", () => {
+    expect(code).toMatch(/process\.exit\(\s*child\.status\s*\?\?\s*1\s*\)/);
+  });
+
+  /**
    * A bare env object drops PATH and the child dies with ENOENT.
    */
   it("spreads the existing environment into the child", () => {
@@ -241,5 +279,19 @@ describe("the runner's source", () => {
     expect(code).toContain("PREFLIGHT_ENV");
     expect(code).not.toContain(`"${PREFLIGHT_ENV}"`);
     expect(code).not.toContain(`"${PREFLIGHT_OFF}"`);
+  });
+
+  /**
+   * The refusal has to be DERIVED from the environment. A battery replaced the
+   * whole expression with `true` and all 33 tests stayed green, which turns the
+   * refusal into a permanent warning and lets a server that never received the
+   * parameter migrate unbounded. That is the entire failure this command
+   * exists to prevent, and it was invisible because the happy path returns
+   * before the flag is ever read.
+   */
+  it("derives the skip from the environment rather than hard-coding it", () => {
+    expect(code).toMatch(
+      /const skip\s*=\s*process\.env\[PREFLIGHT_ENV\]\s*===\s*PREFLIGHT_OFF/,
+    );
   });
 });
