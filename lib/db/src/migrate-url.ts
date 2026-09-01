@@ -98,8 +98,16 @@ export const PREFLIGHT_OFF = "off";
  * untouched: its own schema for the credentials treats it as an opaque string.
  * `pg` copies every search param onto its config and reads `lock_timeout` as a
  * first-class key, so it travels in the startup packet exactly the way
- * `statement_timeout` already does for the runtime pool. There is no other way
- * in.
+ * `statement_timeout` already does for the runtime pool. That is the whole of
+ * the route, and it is specifically drizzle-kit's URL branch: the discrete-host
+ * branch beside it builds its pool from separate fields, so a `drizzle.config`
+ * that ever stops using `url` takes this bound off the connection silently.
+ *
+ * IT TRAVELS IN THE STARTUP PACKET, which is worth knowing before
+ * `DATABASE_URL` is ever repointed. A connection pooler in front of Postgres
+ * has to accept the parameter at handshake, and one that filters it would leave
+ * the migration unbounded. That is exactly why the readback exists rather than
+ * trusting the string.
  *
  * `new URL` rather than string concatenation, because `DATABASE_URL` may
  * already carry an SSL mode or an `options` and may hold a password with
