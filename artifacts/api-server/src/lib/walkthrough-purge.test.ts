@@ -24,7 +24,24 @@ const ROOT = '{".tag":"root","root":"3232789171"}';
 
 const silentLog = { warn: () => {}, error: () => {}, info: () => {} };
 
-function row(id: number, name = `clip-${id}`): ExpiredArchive {
+/**
+ * A row whose path is a shape `walkthroughRelativePath` ACTUALLY EMITS.
+ *
+ * It used to be `clip-<id>.mov`, which no generator in this product can
+ * produce, and that was harmless only while the pass looked at the folder
+ * alone. `isWalkthroughFilename` now asks what the row points AT, so a fixture
+ * the archiver could not have written is a fixture the pass correctly refuses,
+ * and every deletion test built on one would be asserting against a code path
+ * production never reaches.
+ *
+ * Worth stating as a falsification test for whoever changes this next: if these
+ * fixtures go back to arbitrary `.mov` names and the suite stays green, the
+ * filename guard has quietly become an extension check.
+ */
+function row(
+  id: number,
+  name = `willow-bend-report-${id}-walkthrough`,
+): ExpiredArchive {
   return {
     id,
     dropboxPath: `${VIDEO_FOLDER}/willow-bend-4/${name}.mov`,
@@ -506,19 +523,76 @@ describe("purgeExpiredWalkthroughs", () => {
       expect(result.folderMismatch).toBe(false);
     });
 
-    // A report PDF among the rows is a stray, never something to delete. The
-    // check must look at every row rather than the head of the window.
-    it("never deletes a row that names the reports folder", async () => {
+    /**
+     * A REPORT PDF IS NEVER DELETED, and this test is the acceptance criterion
+     * for the guard that replaced the folder collision refusal.
+     *
+     * THE PDF IS INSIDE `VIDEO_FOLDER`, and that placement is the entire test.
+     * An earlier version put it at `/Site Visits/...` while the configured
+     * folder was `/Site Visit Videos`, so containment refused it before the
+     * filename was ever consulted: the assertion passed, and would have gone on
+     * passing after the containment check stopped excluding reports. Now that
+     * the walkthrough shares the reports folder on purpose, the only placement
+     * that exercises anything is the one production would actually produce.
+     *
+     * It lands in `malformed`, not `strays`. The row is exactly where it should
+     * be and is the wrong thing; saying "outside the configured folder" about it
+     * would send a reader to correct a dashboard value that is perfectly right.
+     */
+    it("never deletes a report PDF sitting in the same jobsite folder", async () => {
+      const pdf = `${VIDEO_FOLDER}/willow-bend-4/willow-bend-report-7.pdf`;
+      const d = deps({
+        selectExpired: async () => [row(1), { ...row(2), dropboxPath: pdf }],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.malformed).toEqual([pdf]);
+      expect(result.strays).toEqual([]);
+      expect(result.folderMismatch).toBe(false);
+      expect(d.deleteFile).toHaveBeenCalledTimes(1);
+      expect(d.deleteFile.mock.calls[0]![0]).toBe(row(1).dropboxId);
+    });
+
+    /**
+     * THE TWO REFUSALS ARE COUNTED APART, because they call for opposite fixes.
+     * A stray means somebody moved the configured folder; a malformed row means
+     * the row is wrong and the folder is fine. One pass can see both, and
+     * folding either into the other would make the log lie about half of them.
+     */
+    it("tells a stray apart from a malformed row in one pass", async () => {
+      const stray = "/Old Videos/willow-bend-4/willow-bend-report-3-walkthrough.mov";
+      const malformed = `${VIDEO_FOLDER}/willow-bend-4/notes.txt`;
       const d = deps({
         selectExpired: async () => [
           row(1),
-          { ...row(2), dropboxPath: "/Site Visits/willow-4/report-7.pdf" },
+          { ...row(2), dropboxPath: stray },
+          { ...row(3), dropboxPath: malformed },
         ],
       });
       const result = await purgeExpiredWalkthroughs(d);
-      expect(result.strays).toEqual(["/Site Visits/willow-4/report-7.pdf"]);
+      expect(result.strays).toEqual([stray]);
+      expect(result.malformed).toEqual([malformed]);
       expect(d.deleteFile).toHaveBeenCalledTimes(1);
       expect(d.deleteFile.mock.calls[0]![0]).toBe(row(1).dropboxId);
+    });
+
+    /**
+     * `folderMismatch` STAYS A STATEMENT ABOUT THE FOLDER. Every row here is
+     * inside the configured folder and every one of them is corrupt, so the
+     * configuration is not what moved. Deciding the mismatch after the filename
+     * filter instead of before it would report that the folder had moved and
+     * send somebody to edit a correct dashboard value.
+     */
+    it("does not call it a moved folder when every row is malformed but present", async () => {
+      const d = deps({
+        selectExpired: async () => [
+          { ...row(1), dropboxPath: `${VIDEO_FOLDER}/willow-bend-4/a.txt` },
+          { ...row(2), dropboxPath: `${VIDEO_FOLDER}/willow-bend-4/b.pdf` },
+        ],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.folderMismatch).toBe(false);
+      expect(result.malformed).toHaveLength(2);
+      expect(d.deleteFile).not.toHaveBeenCalled();
     });
 
     // A POSITIVE CONTROL: the same shape, in the folder, does get deleted. A

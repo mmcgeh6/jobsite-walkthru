@@ -544,12 +544,12 @@ the long entries were 65% of it when the split was made.
 
   Two consequences worth knowing on their own. The archive is awaited inside a
   queue whose concurrency is 1, so it holds the next report for up to
-  `ARCHIVE_DEADLINE_MS`. And `DROPBOX_VIDEO_FOLDER` ships UNSET on purpose:
+  `ARCHIVE_DEADLINE_MS`. And `WALKTHROUGH_ARCHIVE` ships UNSET on purpose:
   merging deploys the code and arms nothing, the way `ORPHAN_SWEEP_DELETE` does,
   because the first write of 500MB of client media into the client's own storage
-  should be a decision rather than a side effect of a merge. The boot refuses to
-  arm on a folder that collides with `DROPBOX_ROOT_FOLDER` in either direction,
-  because a general contractor reads that folder.
+  should be a decision rather than a side effect of a merge.
+
+- **The walkthrough is filed in the SAME jobsite folder as its report, so three things now hang off `DROPBOX_ROOT_FOLDER`.** [Full entry](docs/GOTCHAS.md#the-walkthrough-shares-its-reports-folder)
 
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
   plus per-route fixed messages, so `err.message` never crosses the wire.

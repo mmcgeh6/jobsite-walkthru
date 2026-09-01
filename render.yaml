@@ -121,28 +121,40 @@ services:
         # Not a secret, but not ours: it names a folder inside the client's own
         # Dropbox. They can reorganise it without asking us, and that must not
         # require a commit here.
+        #
+        # THREE THINGS HANG OFF IT, which is new and is the price of the
+        # walkthrough sharing a folder with its report. It is the destination for
+        # PDF delivery, the destination for walkthrough archiving, and the
+        # containment anchor the retention purge compares recorded paths against.
+        #
+        # CHANGING IT STOPS RETENTION, and that failure is the quiet one. PDF
+        # delivery relocates to the new tree on the next tick, loudly and by
+        # design. Every walkthrough already archived under the old name then sits
+        # outside the configured folder: if EVERY expired row does, the pass
+        # deletes nothing and logs that the folder has moved; if only SOME do,
+        # those are skipped and named and the rest are still purged. Either way
+        # the files under the old name need moving with it or removing by hand,
+        # because nothing here will find them again.
         sync: false
-      - key: DROPBOX_VIDEO_FOLDER
+      - key: WALKTHROUGH_ARCHIVE
         # THE SWITCH FOR WALKTHROUGH ARCHIVING, and unset is the shipped state.
         # Absent, the server behaves exactly as it did: a video is deleted the
-        # moment its report is built. Set, every finished walkthrough is uploaded
-        # into the client's Dropbox before that delete, which is 500MB files
-        # landing in their own storage, so the first one is a decision typed here
+        # moment its report is built. Set to exactly `true`, every finished
+        # walkthrough is uploaded into the client's Dropbox before that delete,
+        # into the same jobsite folder as its report, which is 500MB files
+        # landing in their own storage. So the first one is a decision typed here
         # rather than a side effect of a merge.
         #
-        # It names a folder inside the client's account, like DROPBOX_ROOT_FOLDER
-        # above, so it is theirs to reorganise and must not require a commit.
-        # The boot REFUSES to arm if this and DROPBOX_ROOT_FOLDER are the same
-        # folder, or if either sits inside the other: a general contractor reads
-        # the reports folder and has no business receiving raw footage.
+        # `=false` and `=0` are both truthy strings and neither arms it, and
+        # neither do `True` or ` true`: the comparison is against the raw value,
+        # with no trim and no case fold.
         #
-        # CHANGING THIS STOPS RETENTION. The purge compares each archive row's
-        # recorded path against this value. If EVERY expired row sits outside
-        # this folder the pass deletes nothing and logs an error, because the
-        # configuration has moved rather than the rows being wrong. If only SOME
-        # do, those are skipped and named as strays and the rest are still
-        # purged. Either way the walkthroughs filed under the old folder need
-        # moving with it or removing by hand: nothing here will find them again.
+        # IT CARRIES MORE WEIGHT THAN THE FOLDER VARIABLE IT REPLACED. Archiving
+        # used to be armed by naming a folder, so an unconfigured deployment was
+        # off AND had no destination. The destination is now DROPBOX_ROOT_FOLDER,
+        # which every deployment that delivers PDFs already has, so this string
+        # comparison is the whole distance between a merge and client footage
+        # moving into their account.
         sync: false
       - key: WALKTHROUGH_PURGE_DELETE
         # THE SWITCH FOR REMOVING ARCHIVED WALKTHROUGHS, and unset is the shipped

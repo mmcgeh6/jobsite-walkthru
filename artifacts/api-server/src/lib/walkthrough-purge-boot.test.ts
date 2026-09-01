@@ -22,6 +22,7 @@ function result(over: Partial<PurgeResult> = {}): PurgeResult {
     unfenced: 0,
     rowFailures: [],
     strays: [],
+    malformed: [],
     folderMismatch: false,
     stoppedEarly: false,
     lostMarks: 0,

@@ -5,15 +5,18 @@ import os from "os";
 import {
   archiveWalkthrough,
   ARCHIVE_DEADLINE_MS,
-  describeFolderCollision,
   isWalkthroughArchiveRunning,
+  isWalkthroughFilename,
   joinVideoPath,
   setWalkthroughArchiveDestination,
   walkthroughRelativePath,
   type WalkthroughArchiveDestination,
 } from "./walkthrough-archive";
 import { VIDEOS_DIR } from "./storage-paths";
-import { MAX_WALKTHROUGH_BYTES } from "@workspace/video-upload";
+import {
+  MAX_WALKTHROUGH_BYTES,
+  VIDEO_EXTENSION_MIME_TYPES,
+} from "@workspace/video-upload";
 
 const silentLog = { warn: vi.fn(), info: vi.fn() };
 
@@ -71,70 +74,128 @@ function destinationFor(
   return { videoFolder: "/Site Visit Videos", upload };
 }
 
-describe("describeFolderCollision", () => {
-  // FOUR DIRECTIONS, and each is a different mistake somebody makes typing two
-  // free-text folders into a dashboard. A single "they differ" assertion passes
-  // for three of them.
-  it("refuses the identical folder", () => {
-    expect(describeFolderCollision("/Reports", "/Reports")).toMatch(
-      /same folder/,
-    );
+/**
+ * `describeFolderCollision` and its eight tests were deleted here, not disabled,
+ * and the reason belongs beside the tests that replaced them.
+ *
+ * That guard refused to arm the archiver when the video folder was, contained,
+ * or sat inside `DROPBOX_ROOT_FOLDER`, because a general contractor reads the
+ * reports folder. Filing the walkthrough beside its report is now the
+ * requirement, so the guard went with its premise. An inverted version would
+ * only leave a reader an argument for putting it back.
+ *
+ * What it also did, without being written for it, was give the retention purge a
+ * second and independent reason to believe a row was safe to delete: a report
+ * PDF could not be inside a video-only folder. `isWalkthroughFilename` replaces
+ * THAT half, and these are its tests.
+ *
+ * The one thing worth keeping is not lost. The NFC normalisation inside
+ * `normaliseDropboxFolder` was pinned by the Unicode case above, and it is still
+ * pinned, in both directions, by `pathIsInsideVideoFolder`'s tests in
+ * `walkthrough-purge.test.ts`.
+ */
+describe("isWalkthroughFilename", () => {
+  /**
+   * THE POSITIVE CONTROL, and it comes first because without it every refusal
+   * below is equally satisfied by a guard that returns false unconditionally.
+   * Such a guard would stop the purge deleting anything at all, for ever, and
+   * would look exactly like a clean run: worse than the corruption it exists to
+   * catch, and invisible.
+   *
+   * Driven through the REAL generator over every extension the closure admits,
+   * so the accepted set cannot drift from the emitted set. `videoExtensionOf` is
+   * the same closure `walkthroughRelativePath` calls, which is the point: a
+   * container added to `@workspace/video-upload` becomes archivable and
+   * purgeable on the same day, with no second list to remember.
+   */
+  it.each(Object.keys(VIDEO_EXTENSION_MIME_TYPES))(
+    "accepts what the archiver writes for a .%s upload",
+    (extension) => {
+      const relative = walkthroughRelativePath(
+        7,
+        4,
+        "Willow Bend",
+        `clip.${extension}`,
+      );
+      expect(isWalkthroughFilename(`/Site Visits/${relative}`)).toBe(true);
+    },
+  );
+
+  /**
+   * THE OTHER SHAPE THE GENERATOR EMITS, and the one a single fixture misses.
+   * `walkthroughRelativePath` appends an extension only when `videoExtensionOf`
+   * recognised one, so an upload the closure does not know produces a name with
+   * no extension at all. A guard written as "ends in a known video extension"
+   * refuses that, and the purge would skip real archives for ever while every
+   * other test in this file stayed green.
+   */
+  it("accepts the extensionless name an unrecognised container produces", () => {
+    const relative = walkthroughRelativePath(7, 4, "Willow Bend", "clip.heic");
+    expect(relative).toBe("willow-bend-4/willow-bend-report-7-walkthrough");
+    expect(isWalkthroughFilename(`/Site Visits/${relative}`)).toBe(true);
   });
 
-  it("refuses a video folder nested inside the reports folder", () => {
-    expect(describeFolderCollision("/Reports", "/Reports/Videos")).toMatch(
-      /inside DROPBOX_ROOT_FOLDER/,
-    );
-  });
-
-  it("refuses a reports folder nested inside the video folder", () => {
-    expect(describeFolderCollision("/Media/Reports", "/Media")).toMatch(
-      /inside DROPBOX_VIDEO_FOLDER/,
-    );
-  });
-
-  it("allows two sibling folders", () => {
-    expect(describeFolderCollision("/Reports", "/Videos")).toBeNull();
-  });
-
-  // The bug a bare `startsWith` ships. `/Reports` is not a parent of
-  // `/ReportsArchive`, and refusing it would make a perfectly good pair of
-  // folders unusable with a message blaming the wrong thing.
-  it("does not mistake a shared name prefix for nesting", () => {
-    expect(describeFolderCollision("/Reports", "/ReportsArchive")).toBeNull();
-    expect(describeFolderCollision("/ReportsArchive", "/Reports")).toBeNull();
+  it("accepts the name a project that slugifies to nothing produces", () => {
+    const relative = walkthroughRelativePath(7, 4, "中文", "clip.mov");
+    expect(relative).toBe("project-4/report-7-walkthrough.mov");
+    expect(isWalkthroughFilename(`/Site Visits/${relative}`)).toBe(true);
   });
 
   /**
-   * TWO SPELLINGS OF THE SAME FOLDER. Dropbox normalises paths to NFC, so a
-   * reports folder typed with a precomposed e-acute and a video folder typed
-   * with a combining accent are ONE folder to Dropbox and two different strings
-   * to a naive comparison. Without the normalisation the guard returns null,
-   * the boot arms, and walkthroughs are filed where the general contractor
-   * reads. A mutation battery deleted the `.normalize` call and nothing went
-   * red until this existed.
+   * THE ACCEPTANCE CRITERION, and the reason this function exists at all.
+   *
+   * Written as LITERAL paths rather than driven through
+   * `dropboxRelativePdfPath`, deliberately. A refusal derived from the same
+   * generator it is meant to exclude tells you only that two pieces of code
+   * agree; writing the PDF's real shape out by hand is what lets a reader see
+   * that the thing being refused is a report.
    */
-  it("sees through two Unicode spellings of one folder name", () => {
-    const precomposed = "/R\u00e9ports"; // é as one code point
-    const decomposed = "/Re\u0301ports"; // e + combining acute
-    expect(precomposed).not.toBe(decomposed);
-    expect(describeFolderCollision(precomposed, decomposed)).toMatch(
-      /same folder/,
+  it.each([
+    ["a report PDF in the same jobsite folder", "willow-bend-report-7.pdf"],
+    ["a report PDF with no project name", "report-7.pdf"],
+    ["a PDF named to look like a walkthrough", "report-7-walkthrough.pdf"],
+    ["a name that merely contains the word", "walkthrough-notes.txt"],
+    ["a screenshot beside the report", "report-7-finding-3.png"],
+  ])("refuses %s", (_why, leaf) => {
+    expect(isWalkthroughFilename(`/Site Visits/willow-bend-4/${leaf}`)).toBe(
+      false,
     );
+  });
+
+  it("refuses a path with no leaf at all", () => {
+    expect(isWalkthroughFilename("/Site Visits/willow-bend-4/")).toBe(false);
+  });
+
+  /**
+   * ON THE WHOLE TAIL, never a substring search. This repository has already
+   * recorded a guard written as a search for something good being satisfied by
+   * any value that merely contains it, and these are that shape exactly: a naive
+   * `name.includes("-walkthrough")` accepts every one of them.
+   */
+  it.each([
+    "report-7-walkthrough-notes.pdf",
+    "report-7-walkthrough.mov.pdf",
+    "a-walkthrough-summary.docx",
+  ])("refuses %o, which a substring test would accept", (leaf) => {
+    expect(leaf).toContain("-walkthrough");
+    expect(isWalkthroughFilename(`/Site Visits/willow-bend-4/${leaf}`)).toBe(
+      false,
+    );
+  });
+
+  /**
+   * The extension is stripped by LENGTH, through the same closure that wrote it,
+   * and `videoExtensionOf` lower-cases what it returns. So a name the phone
+   * supplied in upper case, which Dropbox preserves, still resolves to the right
+   * stem. Stripping by a lower-cased comparison instead would leave `.MOV` on
+   * the stem and refuse a real archive.
+   */
+  it("accepts an upper-case extension, which a phone supplies and Dropbox keeps", () => {
     expect(
-      describeFolderCollision(precomposed, `${decomposed}/Videos`),
-    ).toMatch(/inside DROPBOX_ROOT_FOLDER/);
-  });
-
-  it("ignores leading and trailing slashes and case", () => {
-    expect(describeFolderCollision("Reports/", "/reports")).toMatch(
-      /same folder/,
-    );
-  });
-
-  it("says nothing when either folder is empty, leaving that refusal to the boot", () => {
-    expect(describeFolderCollision("", "/Videos")).toBeNull();
-    expect(describeFolderCollision("/Reports", "")).toBeNull();
+      isWalkthroughFilename(
+        "/Site Visits/willow-bend-4/report-7-walkthrough.MOV",
+      ),
+    ).toBe(true);
   });
 });
 
