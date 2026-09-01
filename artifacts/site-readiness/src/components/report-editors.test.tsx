@@ -2433,6 +2433,15 @@ describe("whether their edit was in THIS section", () => {
     // calls `removeQueries` on exactly this key, deliberately, so that nothing
     // asks the server about the id again.
     //
+    // THIS ONE TEST IS THE ONLY INSTRUMENT FOR BOTH data-presence guards, the
+    // one in the outer arrival check and the one inside the wait, measured by
+    // removing each half and watching this test and only this test go red.
+    // That is not an oversight to split: the two are the same rule at two
+    // points on one path, and a scenario reaching only one of them is
+    // observationally identical to this. It is written down because weakening
+    // this test leaves two guards unprotected rather than one, on a hole whose
+    // own history is that it already shipped once.
+    //
     // ITS OWN HARNESS, without `initialData`, and that is the whole reason this
     // test exists in this shape. `LiveHarness` seeds the query, so removing it
     // and letting the mounted observer recreate it puts the seed straight back
