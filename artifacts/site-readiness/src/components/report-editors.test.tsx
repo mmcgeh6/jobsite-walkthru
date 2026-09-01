@@ -1976,6 +1976,13 @@ describe("whether their edit was in THIS section", () => {
    * this helper let a test move the summary from an action-items save to make
    * the outcome easier to assert; that fixture was a lie, and the honest one
    * separates the outcomes better anyway. See the verdict assertions below.
+   *
+   * IT ECHOES WHAT WAS SENT rather than answering with a fixed list, and that
+   * is load-bearing rather than realism for its own sake. With a constant, the
+   * second accepted save in a test returns the FIRST one's content, so an
+   * assertion that the page advanced onto the second write is already true
+   * before that write happens and proves nothing. Caught by review after
+   * exactly that assertion went in.
    */
   const refuseTheSummaryOnly = (
     onGet: (n: number) => Response | Promise<Response>,
@@ -1989,13 +1996,15 @@ describe("whether their edit was in THIS section", () => {
         patches += 1;
         const body = JSON.parse(String(init?.body ?? "{}")) as {
           summary?: string;
+          action_items_for_gc?: string[];
         };
         if (body.summary !== undefined) {
           return jsonResponse({ error: "conflict" }, { status: 409 });
         }
         return jsonResponse({
           ...baseReport,
-          action_items_for_gc: ["Cure the slab", "Chase the electrician"],
+          action_items_for_gc:
+            body.action_items_for_gc ?? baseReport.action_items_for_gc,
           revision: 2 + patches,
         });
       }
@@ -2080,9 +2089,12 @@ describe("whether their edit was in THIS section", () => {
     expect(
       await screen.findByText("This section did not change"),
     ).toBeInTheDocument();
-    // And the page really did advance onto the write, rather than the reload
-    // resolving over the copy it already had.
-    expect(screen.getByText(/chase the electrician/i)).toBeInTheDocument();
+    // And the page really did advance onto the write that cancelled it, rather
+    // than the reload resolving over the copy it already had. The SECOND save's
+    // text, which is what makes this an assertion rather than a restatement:
+    // the first save's text was already on screen before the reload was tapped,
+    // and asserting that proved nothing.
+    expect(screen.getByText(/book the crane/i)).toBeInTheDocument();
     // Well past the deadline, so a failure would have had every chance.
     await new Promise((r) => setTimeout(r, SEED_GRACE_MS * 3));
     expect(
