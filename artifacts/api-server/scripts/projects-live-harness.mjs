@@ -172,7 +172,17 @@ try {
   await waitForPort();
   await execFileAsync("pnpm", ["--filter", "@workspace/db", "run", "migrate"], {
     cwd: REPO_ROOT,
-    env: { ...process.env, DATABASE_URL },
+    // The migrate command refuses to run unbounded: it asks the server what
+    // `lock_timeout` it applied and fails when the answer is wrong. This server
+    // is PGlite, which ACCEPTS the startup parameter and then reports it back
+    // as `0`, so that refusal fires here on correct code. The opt-out is loud:
+    // the command still reads the setting and still says it is proceeding
+    // without the bound. Nothing sets this on a deployed environment.
+    env: {
+      ...process.env,
+      DATABASE_URL,
+      MIGRATE_LOCK_TIMEOUT_PREFLIGHT: "off",
+    },
   });
   await execFileAsync(
     "pnpm",

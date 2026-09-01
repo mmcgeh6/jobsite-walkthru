@@ -60,7 +60,7 @@ required. The dev scripts export their own `PORT` regardless (from `API_PORT` /
 | `./scripts/dev-api.sh`                                        | Build + run the API locally                                                                                                                                                               | yes                                                   |
 | `./scripts/dev-web.sh`                                        | Run the Vite dev server                                                                                                                                                                   | yes                                                   |
 | `./scripts/db-push.sh`                                        | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                                                                                                                    | yes                                                   |
-| `./scripts/db-migrate.sh`                                     | `drizzle-kit migrate` — apply versioned SQL migrations                                                                                                                                    | yes                                                   |
+| `./scripts/db-migrate.sh`                                     | Apply versioned SQL migrations, through `lib/db/src/migrate.ts`, which bounds `lock_timeout`                                                                                              | yes                                                   |
 | `pnpm --filter @workspace/db run generate`                    | Generate a new SQL migration from schema changes                                                                                                                                          | yes (`drizzle.config.ts` reads `DATABASE_URL`)        |
 | `pnpm --filter @workspace/api-spec run codegen`               | Regenerate api-zod + api-client-react from openapi.yaml                                                                                                                                   | no                                                    |
 | `pnpm --filter @workspace/scripts run check:migrations`       | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)                                                                                             | no                                                    |
@@ -285,6 +285,35 @@ the long entries were 65% of it when the split was made.
   `db generate` to produce a `.sql` file under `lib/db/drizzle/`, and `db migrate`
   to apply it. Render runs `migrate` as its preDeploy step. `db push` is for fast
   local iteration only, not the versioned path.
+
+- **The `migrate` script is not `drizzle-kit` any more, and the reason is the
+  only lever this repository has over that connection.** It runs
+  `lib/db/src/migrate.ts`, which puts `lock_timeout` on the URL, asks the server
+  what it applied, and only then spawns drizzle-kit. Migration DDL needs
+  `ACCESS EXCLUSIVE`, and a QUEUED `ACCESS EXCLUSIVE` blocks every later reader
+  as well as every writer, so the risk is the WAIT rather than the DDL.
+
+  **The URL is the channel because nothing else is.** drizzle-kit, given a
+  `url`, does `new Pool({ connectionString: url, max: 1 })` and treats that
+  string as opaque; `pg` copies every search param onto its config and sends
+  `lock_timeout` in the startup packet, the same way it already sends
+  `statement_timeout` for the runtime pool. Setting it in `render.yaml` would
+  reach nothing, because that blueprint has never synced; setting it in the
+  Render dashboard would be invisible here. Building it in `drizzle.config.ts`
+  would work and would also change `generate` and `push`.
+
+  Four things about it will bite. **`pg` sends
+  `String(parseInt(value, 10))`**, so `5s` arrives as five MILLISECONDS and
+  every migration fails instantly: the constant is integer milliseconds and
+  `buildMigrateUrl` refuses anything else. **The readback reads `pg_settings`,
+  never `SHOW`**, because Postgres renders a millisecond setting in the largest
+  exact unit and `SHOW lock_timeout` answers `5s` for a setting of 5000.
+  **`MIGRATE_LOCK_TIMEOUT_PREFLIGHT=off` is what keeps the local stack
+  working**, since PGlite accepts the startup parameter and reports it back as
+  `0`; it is loud when used and must never be set on a deployed environment.
+  And **the bound is per lock ACQUISITION, not per deploy**: drizzle runs every
+  pending migration in one transaction, so a migration taking several locks can
+  wait that long several times over while holding what it already took.
 
 - **Drizzle picks migrations by timestamp, never by hash.** [Full entry](docs/GOTCHAS.md#drizzle-picks-migrations-by-timestamp)
 
