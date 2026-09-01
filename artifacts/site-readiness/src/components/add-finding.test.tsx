@@ -578,7 +578,11 @@ describe("AddFindingSection", () => {
       expect(creates).toBe(1);
 
       release(jsonResponse(report));
-      await waitFor(() => expect(gets).toBe(2));
+      // FLUSHED, then asserted. `waitFor` runs its callback before it starts
+      // polling, so a count that is already right passes at t=0 and proves
+      // nothing about what the released response goes on to do.
+      await new Promise((r) => setTimeout(r, 0));
+      expect(gets).toBe(2);
     });
 
     it("says it is the connection, not the server, when the phone is offline", async () => {

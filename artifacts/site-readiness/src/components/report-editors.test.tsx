@@ -2106,7 +2106,11 @@ describe("whether their edit was in THIS section", () => {
     expect(counts.gets()).toBe(2);
 
     release(jsonResponse(baseReport));
-    await waitFor(() => expect(counts.gets()).toBe(2));
+    // FLUSHED, then asserted. `waitFor` runs its callback before it starts
+    // polling, so a count that is already right passes at t=0 and proves
+    // nothing about what the released response goes on to do.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(counts.gets()).toBe(2);
   });
 
   it("reports the failure when the write it waited for never comes", async () => {

@@ -1579,7 +1579,13 @@ function refetchReport(
    *                          elsewhere on the page kills a reload in flight,
    *                          and the report the reload wanted is arriving by
    *                          that route instead.
-   *   there was no query     nothing to fetch, so nothing to report either.
+   *   there was no query     unreachable from an open editor, which renders
+   *                          only when the query exists. It falls into the wait
+   *                          with the cancellation case and reports a failure at
+   *                          the deadline, which is the safe answer for a state
+   *                          the product does not produce. Said exactly rather
+   *                          than as "nothing to report", which this line used
+   *                          to claim and the code does not do.
    *
    * `errorUpdateCount` is what tells the first apart from the last two, and
    * `onlineManager` tells the second from them. What is left, online with no
