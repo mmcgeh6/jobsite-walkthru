@@ -2464,6 +2464,18 @@ describe("whether their edit was in THIS section", () => {
     // and the emptied state is never reached: the first attempt at this test
     // measured the harness and passed against the defect. `report-detail.tsx`
     // passes `enabled` and a key and nothing else, so this mirrors the page.
+    //
+    // THE EDITORS STAY MOUNTED THROUGH THE REMOVAL, and knowing why is what
+    // makes this test readable. A review argued the assertion was vacuous
+    // because clearing the cache would render nothing. It does not: a mounted
+    // observer RETAINS its last successful `data`, so `getQueryData` answers
+    // undefined while the component's `data` is still the report. Measured at
+    // the assertion, with the save control and the textbox both in the DOM and
+    // the cache empty. The real page turns on the same value from the same
+    // observer, which is why `delete-report.tsx` removes rather than
+    // invalidates: its own comment says the page is still mounted when that
+    // runs and a refetch would paint the error panel over the top. So this is
+    // a production path, not a harness curiosity.
     function PageShaped() {
       const { data } = useGetReport(baseReport.id, {
         query: {
