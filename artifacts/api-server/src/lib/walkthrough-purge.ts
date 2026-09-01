@@ -438,7 +438,7 @@ export async function purgeExpiredWalkthroughs(
     result.folderMismatch = true;
     log.error(
       { videoFolder: target.videoFolder, recorded: rows[0]?.dropboxPath },
-      "every archived walkthrough past its retention sits outside the configured video folder, so the folder has moved; nothing was purged this pass",
+      "every archived walkthrough past its retention sits outside DROPBOX_ROOT_FOLDER, so the folder has moved; nothing was purged this pass",
     );
     return result;
   }

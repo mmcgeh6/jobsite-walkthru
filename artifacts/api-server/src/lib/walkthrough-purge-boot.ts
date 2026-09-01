@@ -259,7 +259,7 @@ export function reportPass(
     // it MEANT, which is that retention has stopped running entirely.
     log.error(
       {},
-      "no walkthrough was purged because the configured video folder does not match what the archive rows record; retention is not running until the two agree",
+      "no walkthrough was purged because DROPBOX_ROOT_FOLDER does not match what the archive rows record; retention is not running until the two agree",
     );
   }
 
@@ -290,7 +290,7 @@ export function reportPass(
         strays: result.strays.slice(0, MAX_NAMED_PATHS),
         strayTotal: result.strays.length,
       },
-      "archived walkthroughs are recorded outside the configured video folder and were skipped; nothing will ever purge them until somebody looks at those rows",
+      "archived walkthroughs are recorded outside DROPBOX_ROOT_FOLDER and were skipped; nothing will ever purge them until somebody looks at those rows",
     );
   }
 

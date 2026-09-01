@@ -181,11 +181,24 @@ describe("pathIsInsideVideoFolder", () => {
     ).toBe(true);
   });
 
-  // THE ACCEPTANCE CRITERION. A report PDF must be unreachable, and the sibling
-  // case is the one a bare `startsWith` gets wrong.
+  /**
+   * WHAT THIS BLOCK STILL PROVES, and what it stopped proving.
+   *
+   * It is a check on LOCATION: a sibling folder with a shared prefix, a
+   * traversal, an empty segment. The prefix case is the one a bare `startsWith`
+   * gets wrong and is the reason this is written on whole segments.
+   *
+   * It is NOT what keeps a report PDF unreachable any more, and the comment
+   * here used to say it was. Once the walkthrough shares the reports folder on
+   * purpose, a PDF inside that folder passes every case below. The `/Site
+   * Visits/...` row survives only because it names a DIFFERENT folder from
+   * `VIDEO_FOLDER`, which is a fact about these two literals rather than about
+   * production. `isWalkthroughFilename` is what refuses a PDF now, and the case
+   * that exercises it lives with the pass, where the two checks meet.
+   */
   it.each([
     ["a sibling folder with a shared prefix", `${VIDEO_FOLDER}Archive/a.mov`],
-    ["the reports folder", "/Site Visits/willow-4/report-7.pdf"],
+    ["a wholly different folder", "/Site Visits/willow-4/report-7.pdf"],
     ["the folder itself with no leaf", VIDEO_FOLDER],
     ["a traversal out of the folder", `${VIDEO_FOLDER}/../Site Visits/a.pdf`],
     ["a traversal in the middle", `${VIDEO_FOLDER}/a/../../Site Visits/b.pdf`],
@@ -404,7 +417,7 @@ describe("purgeExpiredWalkthroughs", () => {
      */
     it("names every row it would take, past the delete limit", async () => {
       const many = Array.from({ length: MAX_DELETES_PER_PASS + 25 }, (_, i) =>
-        row(i + 1, `clip-${i}`),
+        row(i + 1, `willow-bend-report-${i}-walkthrough`),
       );
       const d = deps({ env: {}, selectExpired: async () => many });
       const result = await purgeExpiredWalkthroughs(d);
@@ -417,7 +430,7 @@ describe("purgeExpiredWalkthroughs", () => {
     // cap entirely and no test would have noticed.
     it("still bounds how many an armed pass deletes", async () => {
       const many = Array.from({ length: MAX_DELETES_PER_PASS + 25 }, (_, i) =>
-        row(i + 1, `clip-${i}`),
+        row(i + 1, `willow-bend-report-${i}-walkthrough`),
       );
       const d = deps({ selectExpired: async () => many });
       const result = await purgeExpiredWalkthroughs(d);
@@ -559,7 +572,8 @@ describe("purgeExpiredWalkthroughs", () => {
      * folding either into the other would make the log lie about half of them.
      */
     it("tells a stray apart from a malformed row in one pass", async () => {
-      const stray = "/Old Videos/willow-bend-4/willow-bend-report-3-walkthrough.mov";
+      const stray =
+        "/Old Videos/willow-bend-4/willow-bend-report-3-walkthrough.mov";
       const malformed = `${VIDEO_FOLDER}/willow-bend-4/notes.txt`;
       const d = deps({
         selectExpired: async () => [

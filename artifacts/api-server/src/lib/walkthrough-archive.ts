@@ -13,6 +13,7 @@ import type { WalkthroughUploadResult } from "./dropbox-client";
 import { MAX_SLUG_SEGMENT, slugifyProjectName } from "./report-filenames";
 import { containedIn } from "./report-artifacts";
 import { VIDEOS_DIR } from "./storage-paths";
+import { captureJobError } from "./observability";
 import { logger } from "./logger";
 
 /**
@@ -213,7 +214,15 @@ export function isWalkthroughFilename(dropboxPath: string): boolean {
   // something good is satisfied by any value that merely contains it, so
   // `report-7-walkthrough-notes.pdf` would pass a containment-style test and is
   // refused by this one.
-  return stem.endsWith(WALKTHROUGH_STEM_SUFFIX);
+  //
+  // CASE FOLDED, for the reason `normaliseDropboxFolder` folds it fifty lines
+  // down: Dropbox is case-insensitive, so a difference in case is not a
+  // difference in file. Today's emitter lower-cases the slug, so this cannot be
+  // reached from `walkthroughRelativePath` and no test can make it fail. The day
+  // anything re-records a path from Dropbox's own `path_display` it becomes
+  // reachable, and the failure would be a real archive refused for ever rather
+  // than anything loud.
+  return stem.toLowerCase().endsWith(WALKTHROUGH_STEM_SUFFIX);
 }
 
 /**
@@ -435,6 +444,15 @@ export async function archiveWalkthrough(
         },
         "a walkthrough reached the client's Dropbox but could not be recorded; the file is there and nothing else names it",
       );
+      // SENT TO SENTRY, not only logged, and this is the one branch here that
+      // earns it. Everywhere else a failure means the footage was not archived,
+      // which is a bounded loss the module's docblock argues for accepting. This
+      // branch means the bytes ARE in the client's account under a path no row
+      // names, so nothing automated will ever remove them, and the realistic
+      // cause is a Postgres blip that hits every finished report at once. A
+      // grep-only trace of a correlated class of orphans in the client's storage
+      // is not a trace.
+      captureJobError(err, "walkthrough_archive_record", subject.jobId);
       return "failed";
     }
 

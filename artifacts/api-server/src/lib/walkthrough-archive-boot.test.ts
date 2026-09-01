@@ -194,6 +194,11 @@ describe("startWalkthroughArchive", () => {
       // Truthy strings that strip to nothing. Armed, they would log "archiving
       // is on" and then throw out of `joinVideoPath` on every report for ever.
       expect(result.started).toBe(false);
+      // THE REASON, not just the verdict. Every fixture in this file now has a
+      // second and dominant way to be off, because the switch defaults to off,
+      // so a test asserting only `started === false` would go on passing after
+      // this refusal was deleted outright.
+      expect(result.reason).toMatch(/DROPBOX_ROOT_FOLDER names the top level/);
       expect(isWalkthroughArchiveRunning()).toBe(false);
     }
   });
@@ -279,6 +284,8 @@ describe("startWalkthroughArchive", () => {
       createClient,
     });
     expect(result.started).toBe(false);
+    // Named, so this cannot pass because the switch happened to be off.
+    expect(result.reason).toMatch(/DROPBOX_ROOT_FOLDER is not set/);
     expect(isWalkthroughArchiveRunning()).toBe(false);
   });
 });
@@ -313,7 +320,10 @@ describe("registering the client the purge deletes through", () => {
   });
 
   it.each([
-    ["the switch unset", { ...credentials, DROPBOX_ROOT_FOLDER: "/Site Visits" }],
+    [
+      "the switch unset",
+      { ...credentials, DROPBOX_ROOT_FOLDER: "/Site Visits" },
+    ],
     [
       "the switch set to something other than true",
       {
@@ -324,7 +334,11 @@ describe("registering the client the purge deletes through", () => {
     ],
     [
       "a root folder that is only slashes",
-      { ...credentials, WALKTHROUGH_ARCHIVE: "true", DROPBOX_ROOT_FOLDER: "///" },
+      {
+        ...credentials,
+        WALKTHROUGH_ARCHIVE: "true",
+        DROPBOX_ROOT_FOLDER: "///",
+      },
     ],
     [
       "no credentials",

@@ -175,6 +175,35 @@ describe("reportPass", () => {
     expect(log.error).not.toHaveBeenCalled();
   });
 
+  /**
+   * A MALFORMED ROW REACHES AN OPERATOR, and says the folder is fine.
+   *
+   * The pass skipping such a row is only half the guard: a skip nobody hears
+   * about is a row that is never purged and never looked at, which is the
+   * client's storage leaking quietly. And the message has to separate itself
+   * from the stray one, because a reader who takes "outside the configured
+   * folder" at face value goes and edits a dashboard value that is correct.
+   */
+  it("reports a malformed row separately from a stray, and blames neither the folder", () => {
+    const log = spyLog();
+    reportPass(
+      log,
+      result({
+        malformed: ["/Site Visits/willow-bend-4/willow-bend-report-7.pdf"],
+      }),
+    );
+    const said = messages(log.error).join(" ");
+    expect(said).toContain("could not have written");
+    expect(log.error.mock.calls[0]![0]).toMatchObject({
+      malformed: ["/Site Visits/willow-bend-4/willow-bend-report-7.pdf"],
+      malformedTotal: 1,
+    });
+    // The two states send a reader to opposite places, so the wording of one
+    // must not appear on the other.
+    expect(said).not.toContain("outside DROPBOX_ROOT_FOLDER");
+    expect(said).not.toContain("folder has moved");
+  });
+
   it("names the paths a disarmed pass would have taken", () => {
     const log = spyLog();
     reportPass(
@@ -296,17 +325,30 @@ describe("announcing what retention will do", () => {
 
   /**
    * IT MUST NOT NAME A VARIABLE IT CANNOT SEE. `startWalkthroughArchive`
-   * refuses for four different reasons and three of them leave
-   * DROPBOX_VIDEO_FOLDER set: a folder naming the top level, missing
-   * credentials, and a collision with the report folder. An earlier version
-   * asserted "DROPBOX_VIDEO_FOLDER is not set" over all of them, which sends
-   * whoever is debugging the one thing they already did correctly.
+   * refuses for three different reasons and two of them leave the archive
+   * switch very much on: a root folder naming the top level of the account, and
+   * missing credentials. An earlier version asserted one hardcoded reason over
+   * all of them, which sends whoever is debugging to the one thing they already
+   * did correctly.
+   *
+   * RE-POINTED AT THE VARIABLES THAT NOW EXIST. This used to assert the absence
+   * of `DROPBOX_VIDEO_FOLDER`, and that variable was deleted repo-wide by the
+   * card that moved the walkthrough into the reports folder. A test asserting
+   * that a string which can no longer appear does not appear is vacuous: it
+   * would pass against an `announceState` that named every variable in the
+   * process. The names below are the ones a wrong version would actually reach
+   * for.
    */
-  it("does not blame a variable that may well be set", () => {
+  it.each([
+    "WALKTHROUGH_ARCHIVE",
+    "DROPBOX_ROOT_FOLDER",
+    "DROPBOX_APP_KEY",
+    "DROPBOX_REFRESH_TOKEN",
+  ])("does not blame %s, which may well be set correctly", (variable) => {
     const log = spyLog();
     announceState(log, { videoFolder: null, hasPurger: false }, {});
     const said = JSON.stringify(log.info.mock.calls);
-    expect(said).not.toContain("DROPBOX_VIDEO_FOLDER");
+    expect(said).not.toContain(variable);
     expect(said).toContain("walkthrough archiving is off");
   });
 
