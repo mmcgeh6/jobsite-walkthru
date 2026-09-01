@@ -1743,8 +1743,22 @@ function refetchReport(
     .refetchQueries({ queryKey }, { cancelRefetch: false })
     .then(() => {
       const after = queryClient.getQueryState(queryKey);
-      if ((after?.dataUpdateCount ?? 0) !== dataBefore) {
-        return queryClient.getQueryData<Report>(queryKey);
+      const report = queryClient.getQueryData<Report>(queryKey);
+      // THE DATA HALF BELONGS HERE TOO, and this one is not new caution: it is
+      // a hole this check has had since it was written, and the comment below
+      // saying no report behind a moved count "is not a state this can reach"
+      // was wrong. Deleting a report calls `removeQueries` on this key, from
+      // this page, on purpose. A removed query reports no state at all, so the
+      // count reads 0, any non-zero baseline compares unequal, and the count
+      // alone calls that an arrival and hands back nothing; the caller then has
+      // no section key to compare, takes "changed" as the safe direction, and
+      // shows the project manager their own text under somebody else's name
+      // over an empty section.
+      if (
+        (after?.dataUpdateCount ?? 0) !== dataBefore &&
+        report !== undefined
+      ) {
+        return report;
       }
       if (!onlineManager.isOnline()) return abandon(true);
       if ((after?.errorUpdateCount ?? 0) !== errorsBefore) {
@@ -1776,9 +1790,18 @@ function reloadReport(
   const askedIn = baseline.generation.current;
 
   return refetchReport(queryClient, reportId).then((arrived) => {
-    // No report behind a count that moved is not a state this can reach, and
     // "changed" is the direction to be wrong in: it opens the panel over the
     // stored value, which is what happened before this comparison existed.
+    //
+    // This used to say a resolved reload with no report "is not a state this
+    // can reach", and that was wrong, which is worth keeping because the wrong
+    // version read exactly as reassuring as the right one. Removing the query
+    // reaches it: deleting a report calls `removeQueries` on this key from this
+    // page, the count then compares unequal against nothing, and the fallback
+    // below turned that into somebody else's version of an empty section.
+    // `refetchReport` refuses it now, in both of its arrival checks, so this
+    // fallback is unreachable rather than merely unlikely; it is kept because
+    // the type still admits it and "changed" is still the safe direction.
     const arrivedKey = arrived ? sectionKey(arrived) : "";
     // RE-ANCHOR, and this is what keeps the panel's promise true rather than
     // merely reassuring.

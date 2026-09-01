@@ -2358,44 +2358,179 @@ describe("whether their edit was in THIS section", () => {
     expect(screen.getAllByRole("textbox")[0]).toHaveValue("My version.");
   });
 
-  it("reports a server failure even when a sibling's save lands in the wait", async () => {
-    // WHY THE ERROR BRANCH IS LOAD-BEARING, and this is the input that shows it.
-    // A comment here once called that branch a naming convenience worth only a
-    // hundred milliseconds. It is not.
+  it("reports a server failure even when a sibling's write lands in the wait", async () => {
+    // WHY THE ERROR BRANCH IS LOAD-BEARING, and this test had to be rewritten
+    // to actually show it.
     //
-    // The reload's own request FAILED, and a sibling's save then seeds the cache
-    // inside the grace window. Deciding on the error first reports the failure,
-    // which is the truth: this PM's reload did not land. Falling through to the
-    // wait instead would find the seed, resolve, and present somebody else's
-    // report as the answer to a request that errored, so the PM could discard
-    // their draft against a report the server never gave them.
+    // The first version drove the sibling's save through the UI with
+    // `saveActionItemsHere`, and a mutation battery proved that instrument
+    // false: real typing and clicking take far longer than SEED_GRACE_MS, so
+    // the deadline fired and the failure was reported before the seed ever
+    // landed. Deleting the error branch then produced the same message a
+    // hundred milliseconds later and the test stayed green. The assertions were
+    // capable, measured by widening the grace period and watching them fail on
+    // the mutant; the interleaving was the part that was missing.
+    //
+    // So the write is staged through the query client, which is what puts it
+    // INSIDE the window. What it must not do is arrive before the error: the
+    // reload's own request has to fail first, or this is just an arrival.
     const user = userEvent.setup();
+    let release!: (value: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
     const counts = refuseTheSummaryOnly((n) =>
-      n === 1
-        ? jsonResponse(baseReport)
-        : jsonResponse({ error: "upstream is down" }, { status: 503 }),
+      n === 1 ? jsonResponse(baseReport) : held,
     );
 
-    renderInPage(<LiveHarness render={bothEditors} />);
+    const { queryClient } = renderInPage(<LiveHarness render={bothEditors} />);
     await openAndRefuseTheSummary(user);
     await user.click(
       screen.getByRole("button", { name: /load the latest version/i }),
     );
     await waitFor(() => expect(counts.gets()).toBe(2));
-    // The sibling's save lands right behind the failed reload.
-    await saveActionItemsHere(user, "Chase the electrician");
 
+    const queryKey = getGetReportQueryKey(baseReport.id);
+    const errorsBefore =
+      queryClient.getQueryState(queryKey)?.errorUpdateCount ?? 0;
+    release(jsonResponse({ error: "upstream is down" }, { status: 503 }));
+    // The reload's own request has failed. Only now is the seed inside the
+    // window rather than ahead of it.
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryState(queryKey)?.errorUpdateCount ?? 0,
+      ).toBeGreaterThan(errorsBefore),
+    );
+    queryClient.setQueryData(queryKey, {
+      ...baseReport,
+      action_items_for_gc: ["Cure the slab", "Chase the electrician"],
+      revision: 9,
+    });
+
+    // The failure is reported, because it is the truth: this reload did not
+    // land. Deciding on the error is what makes that possible.
     expect(
       await screen.findByText(/could not load the latest version/i),
     ).toBeInTheDocument();
-    // And NO verdict, which is what separates the two implementations. Falling
-    // through to the wait would find the sibling's seed, resolve, and write
-    // "This section did not change" as the answer to a request that errored.
+    // And NO verdict, which is the half that separates the two
+    // implementations. Falling through to the wait would find the seed,
+    // resolve, and write a verdict as the answer to a request that errored, so
+    // the PM could discard their draft against a report the server never gave
+    // them.
     expect(
       screen.queryByText("This section did not change"),
     ).not.toBeInTheDocument();
     expect(screen.queryByText("Their version")).not.toBeInTheDocument();
     expect(screen.getAllByRole("textbox")[0]).toHaveValue("My version.");
+  });
+
+  it("does not offer an emptied cache as somebody else's version", async () => {
+    // A REMOVED QUERY IS NOT AN ARRIVAL, and the difference is invisible to a
+    // count on its own: a query dropped from the cache reports no state at all,
+    // so the count reads zero and any non-zero baseline compares unequal.
+    //
+    // Reachable from this very page rather than theoretical. Deleting a report
+    // calls `removeQueries` on exactly this key, deliberately, so that nothing
+    // asks the server about the id again.
+    //
+    // ITS OWN HARNESS, without `initialData`, and that is the whole reason this
+    // test exists in this shape. `LiveHarness` seeds the query, so removing it
+    // and letting the mounted observer recreate it puts the seed straight back
+    // and the emptied state is never reached: the first attempt at this test
+    // measured the harness and passed against the defect. `report-detail.tsx`
+    // passes `enabled` and a key and nothing else, so this mirrors the page.
+    function PageShaped() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          enabled: true,
+          queryKey: getGetReportQueryKey(baseReport.id),
+        },
+      });
+      return data ? bothEditors(data) : null;
+    }
+
+    const user = userEvent.setup();
+    let release!: (value: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const counts = refuseTheSummaryOnly((n) =>
+      n === 1 ? jsonResponse(baseReport) : held,
+    );
+
+    const { queryClient } = renderInPage(<PageShaped />);
+    // Nothing renders until the report is really there, which is the page's own
+    // behaviour and what makes the removal below mean something.
+    await screen.findByRole("button", {
+      name: /edit the executive summary/i,
+    });
+    await openAndRefuseTheSummary(user);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await waitFor(() => expect(counts.gets()).toBeGreaterThanOrEqual(2));
+
+    const queryKey = getGetReportQueryKey(baseReport.id);
+    queryClient.removeQueries({ queryKey });
+
+    // Nothing is offered as the other person's version, which is the defect
+    // being guarded against: without the data-present half of the arrival
+    // check, the emptied cache reads as an arrival, the wait resolves with
+    // nothing, and the panel opens headed as somebody else's text over a
+    // section that has no text in it at all.
+    await new Promise((r) => setTimeout(r, SEED_GRACE_MS * 2));
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+
+    release(jsonResponse(baseReport));
+  });
+
+  it("cancels the parked request even when a write lands in the wait", async () => {
+    // THE OFFLINE CHECK IS DECIDED BEFORE THE WAIT, and a write inside the
+    // window is what shows why that ordering matters.
+    //
+    // Deciding offline first reports the signal and cancels the parked fetch.
+    // Leaving it to the wait instead lets a sibling's write resolve the reload,
+    // so the give-up never runs, the cancel never happens, and the parked
+    // request resumes when signal returns to write the other person's report
+    // into the cache minutes later under a message about something else. That
+    // is the exact harm the cancel exists for, and the existing offline test
+    // cannot see it because nothing seeds inside its window.
+    const user = userEvent.setup();
+    const counts = refuseTheSummaryOnly((n) =>
+      n === 1 ? jsonResponse(baseReport) : jsonResponse(baseReport),
+    );
+
+    const { queryClient } = renderInPage(<LiveHarness render={bothEditors} />);
+    await openAndRefuseTheSummary(user);
+
+    const queryKey = getGetReportQueryKey(baseReport.id);
+    const getsBefore = counts.gets();
+    onlineManager.setOnline(false);
+    try {
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+      // Nothing left the phone: React Query parks the fetch instead.
+      expect(counts.gets()).toBe(getsBefore);
+      // And a write lands while it is parked.
+      queryClient.setQueryData(queryKey, {
+        ...baseReport,
+        action_items_for_gc: ["Cure the slab", "Chase the electrician"],
+        revision: 9,
+      });
+
+      expect(
+        await screen.findByText(/could not load the latest version/i),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/check your signal/i)).toBeInTheDocument();
+      // THE POINT: the parked request went with the failure rather than being
+      // left to resume.
+      await waitFor(() =>
+        expect(queryClient.getQueryState(queryKey)?.fetchStatus).toBe("idle"),
+      );
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 
   it("keeps the grace period a tenth of a second", () => {
