@@ -85,6 +85,13 @@ const FRAME_CANDIDATES = path.join(LIB, "frame-candidates.ts");
  */
 const ORPHAN_SWEEP_BOOT = path.join(LIB, "orphan-artifact-sweep-boot.ts");
 const PURGE_STORE = path.join(LIB, "walkthrough-purge-store.ts");
+// The clock helper, which is NOT in this package. It moved beside the columns
+// it is written into when the convention stopped being the sweeper's alone:
+// the report edit routes, the frame picker and all thirteen column defaults
+// write through it now. This gate copies its text, so it reads it where it
+// lives, and it went RED on the move rather than quietly stopping checking it,
+// which is the whole reason the fragment is anchored at all.
+const SQL_TIME = path.join(LIB, "../../../../lib/db/src/schema/sql-time.ts");
 // Not a sweeper file. Section 10 holds a copy of the delete route's
 // "is this artifact still somebody else's" predicate, so it is subject to the
 // same staleness this file's section 0 exists to catch.
@@ -417,7 +424,8 @@ section("0. the statements here still match the ones the server runs");
   // a shared pile cannot say WHICH file a fragment was found in, and these
   // clauses decide what gets deleted from the client's account.
   const purgeHaystack = squash(fs.readFileSync(PURGE_STORE, "utf8"));
-  const haystack = squash(`${store}\n${helpers}\n${route}`);
+  const clock = fs.readFileSync(SQL_TIME, "utf8");
+  const haystack = squash(`${store}\n${helpers}\n${route}\n${clock}`);
   // THE PICKER'S FRAGMENTS ARE SEARCHED IN ITS OWN MODULE, not in the pile.
   //
   // Measured, after writing them the other way first: deleting the report scope
@@ -932,8 +940,12 @@ section("0. the statements here still match the ones the server runs");
       "eq(reportsTable.revision, args.expectedRevision)",
     ],
     [
+      // Through the helper now, not a bare `now()`. The column is naive, so a
+      // bare one is stored through the SESSION time zone while delivery reads
+      // it back as UTC; naming the helper is what stops the picker drifting
+      // back to the spelling that made the two disagree.
       "picker: the bump moves updated_at, which Dropbox delivery anchors on",
-      "updatedAt: sql`now()`",
+      "updatedAt: DB_NOW_NAIVE",
     ],
     [
       // The pointer moves to the picture this call actually wrote, and the

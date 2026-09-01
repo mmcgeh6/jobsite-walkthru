@@ -6,6 +6,7 @@ import {
   integer,
   index,
 } from "drizzle-orm/pg-core";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 // Application-managed accounts. There is no self-signup: rows are created by the
 // seed script (scripts/seed-users.ts) from the client-confirmed PM list. Email is
@@ -16,7 +17,7 @@ export const usersTable = pgTable("users", {
   email: text("email").notNull().unique(),
   name: text("name").notNull(),
   passwordHash: text("password_hash").notNull(),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
 });
 
 // Server-side sessions. The cookie carries a random opaque token; only its SHA-256
@@ -31,7 +32,7 @@ export const sessionsTable = pgTable(
       .notNull()
       .references(() => usersTable.id, { onDelete: "cascade" }),
     expiresAt: timestamp("expires_at").notNull(),
-    createdAt: timestamp("created_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
   },
   (table) => [index("sessions_user_id_idx").on(table.userId)],
 );

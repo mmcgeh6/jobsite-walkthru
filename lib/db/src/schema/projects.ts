@@ -1,4 +1,5 @@
 import { pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 // A jobsite. Reports group under one of these instead of carrying a hand-typed
 // name, so the same site can be renamed, filtered on, and moved between without
@@ -16,7 +17,7 @@ import { pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
 export const projectsTable = pgTable("projects", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
 });
 
 export type Project = typeof projectsTable.$inferSelect;

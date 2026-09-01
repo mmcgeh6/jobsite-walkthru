@@ -1,5 +1,6 @@
 import { pgTable, integer, text, timestamp, index } from "drizzle-orm/pg-core";
 import { reportsTable } from "./reports";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 /**
  * What has already been pushed to TME's Dropbox, and what went wrong last time.
@@ -293,7 +294,7 @@ export const reportDropboxSyncsTable = pgTable(
     // client.
     lastError: text("last_error"),
 
-    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().default(DB_NOW_NAIVE),
   },
   (table) => [
     // The claim is ORDER BY behind_since ASC, oldest-behind first. Indexed now

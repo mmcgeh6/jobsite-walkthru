@@ -15,6 +15,7 @@ import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { usersTable } from "./users";
 import { projectsTable } from "./projects";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 export const reportsTable = pgTable(
   "reports",
@@ -58,7 +59,7 @@ export const reportsTable = pgTable(
     createdBy: integer("created_by").references(() => usersTable.id, {
       onDelete: "set null",
     }),
-    createdAt: timestamp("created_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
     // Bumped by every edit that changes what this report says, and PRINTED ON
     // THE PDF. That is the whole job: two copies of the same report can
     // otherwise only be told apart by a generation date, which is the same
@@ -96,7 +97,7 @@ export const reportsTable = pgTable(
     // designs already died on that exact shape of bug, a deadline reset by the
     // event it is timing, so this is the fourth and it would arrive as a
     // one-line improvement.
-    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").default(DB_NOW_NAIVE).notNull(),
     // Who last changed what this report SAYS, as opposed to createdBy, which is
     // who filmed the walkthrough. Both are needed and neither substitutes for
     // the other: a report is a client deliverable that any signed-in PM can now
@@ -295,7 +296,7 @@ export const findingsTable = pgTable(
     // naive timestamp's offset-free text as LOCAL time, which is wrong by the
     // process offset. See dropbox-sync-row.ts, which exists because the Dropbox
     // sweeper met this in production.
-    createdAt: timestamp("created_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
     // How far this finding's picture has been turned, clockwise, in degrees.
     //
     // A PM who turns the phone sideways part way through a walkthrough gets
@@ -512,7 +513,7 @@ export const findingFrameCandidatesTable = pgTable(
     // an earlier draft did, and it made "withdrawn but not yet unlinked"
     // indistinguishable from "the files are gone".
     chosenAt: timestamp("chosen_at"),
-    createdAt: timestamp("created_at").notNull().defaultNow(),
+    createdAt: timestamp("created_at").notNull().default(DB_NOW_NAIVE),
   },
   (table) => [
     index("finding_frame_candidates_finding_id_idx").on(table.findingId),

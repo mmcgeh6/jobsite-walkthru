@@ -13,6 +13,7 @@ import {
   findingsTable,
   reportsTable,
 } from "@workspace/db";
+import { DB_NOW_NAIVE } from "@workspace/db/schema";
 
 /**
  * The database half of the frame picker: listing a finding's candidates, and
@@ -555,7 +556,7 @@ export async function chooseCandidate(
     .update(reportsTable)
     .set({
       revision: sql`${reportsTable.revision} + 1`,
-      updatedAt: sql`now()`,
+      updatedAt: DB_NOW_NAIVE,
       updatedBy: args.userId,
     })
     .where(
@@ -805,7 +806,7 @@ export async function restoreOriginal(
     .update(reportsTable)
     .set({
       revision: sql`${reportsTable.revision} + 1`,
-      updatedAt: sql`now()`,
+      updatedAt: DB_NOW_NAIVE,
       updatedBy: args.userId,
     })
     .where(

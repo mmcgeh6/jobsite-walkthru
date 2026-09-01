@@ -1,5 +1,6 @@
 import { pgTable, integer, text, timestamp, check } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 /**
  * WHICH BUILD OF THE PDF RENDERER MAY ACT ON A RENDERER-ONLY DIFFERENCE.
@@ -39,7 +40,7 @@ export const dropboxActiveRendererTable = pgTable(
   {
     id: integer("id").primaryKey(),
     layoutVersion: text("layout_version").notNull(),
-    activatedAt: timestamp("activated_at").notNull().defaultNow(),
+    activatedAt: timestamp("activated_at").notNull().default(DB_NOW_NAIVE),
   },
   (table) => [
     check("dropbox_active_renderer_single_row", sql`${table.id} = 1`),

@@ -7,6 +7,7 @@ import {
   unique,
 } from "drizzle-orm/pg-core";
 import { reportsTable } from "./reports";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 /**
  * Files this system knowingly left in a folder the report has since left.
@@ -74,7 +75,7 @@ export const reportAbandonedDeliveriesTable = pgTable(
 
     // When this system stopped considering the file current, which is the moment
     // the report left the jobsite that path belongs to.
-    abandonedAt: timestamp("abandoned_at").notNull().defaultNow(),
+    abandonedAt: timestamp("abandoned_at").notNull().default(DB_NOW_NAIVE),
   },
   (table) => [
     // Two moves that strand the same path record one row, not two, and the

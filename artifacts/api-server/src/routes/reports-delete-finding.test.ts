@@ -361,9 +361,13 @@ describe("DELETE /:reportId/findings/:findingId", () => {
 
     const written = setOn("tx:");
     // A skewed API clock would otherwise make revision 4 look older than
-    // revision 3 on two documents a general contractor holds side by side.
+    // revision 3 on two documents a general contractor holds side by side. The
+    // UTC cast is asserted too: the column is naive, so a bare `now()` is
+    // stored through the session time zone and read back as UTC by delivery.
     expect(written?.updatedAt).not.toBeInstanceOf(Date);
-    expect(describeCondition(written?.updatedAt)).toBe("now()");
+    expect(describeCondition(written?.updatedAt)).toBe(
+      "(now() AT TIME ZONE 'UTC')",
+    );
   });
 
   it("guards on the expected revision inside the WHERE, not by reading it first", async () => {
