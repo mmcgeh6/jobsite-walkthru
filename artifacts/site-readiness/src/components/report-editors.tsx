@@ -1383,6 +1383,28 @@ class ReloadFailure extends Error {
 }
 
 /**
+ * How long a reload waits for the write that cancelled it, before calling the
+ * failure real.
+ *
+ * IT BOUNDS A HANDOFF, NOT A NETWORK CALL, which is what makes a number this
+ * small honest. `useCommitOwnWrite` cancels this key first and seeds it last,
+ * with a broadcast in between, so by the time a cancelled reload notices, the
+ * write is already resolved and its remaining steps are microtasks. A tenth of
+ * a second is orders of magnitude more than that needs and still far below
+ * what a PM would read as a stall, on a control that already says "Loading…".
+ *
+ * Too LONG is the direction that costs something: this holds the PM's reload
+ * spinner open while a real failure waits to be reported. Too short reports a
+ * failure over a write that then lands, which the page corrects on its next
+ * render, so the two errors are not symmetrical and the bound leans short.
+ *
+ * Exported so a test asserts the literal. Reading it through the constant
+ * proves nothing about its value, which is the defect this repository has
+ * already found twice.
+ */
+export const SEED_GRACE_MS = 100;
+
+/**
  * What a reload that LANDED found. A named type rather than a bare boolean so
  * the meaning survives the four call sites, and so a third outcome can be added
  * without changing a signature in four places.
@@ -1501,6 +1523,17 @@ function refetchReport(
     if (offline) await queryClient.cancelQueries({ queryKey });
     throw new ReloadFailure(offline);
   };
+  // A MUTATION BATTERY CANNOT KILL THE `offline` GUARD, and that is recorded
+  // here rather than left for somebody to rediscover as a coverage win.
+  // Removing it restores the unconditional cancel this function was changed to
+  // stop, and the whole suite stays green, because every route to the harm now
+  // runs through a fetch that a second caller JOINS rather than starts: there
+  // is only ever one request on this key, so on the error path the cancel has
+  // nothing of anybody else's left to reach. What it could still reach is a
+  // fetch begun after the error by the commit helper's no-body branch, which
+  // invalidates rather than seeds, and this suite has no honest way to stage
+  // that ordering. Same standing as the cancel's own justification in
+  // `report-editors.test.tsx`: kept for a stated reason, not credited to a test.
 
   /**
    * NOTHING ARRIVED IS NOT ONE OUTCOME, and treating it as one is what made a
@@ -1522,51 +1555,97 @@ function refetchReport(
    *
    * `errorUpdateCount` is what tells the first apart from the last two, and
    * `onlineManager` tells the second from them. What is left, online with no
-   * new error, is a cancellation or a query that never ran, and the honest
-   * answer to both is to ask once more rather than to accuse the connection.
+   * new error, is a cancellation or a query that never ran.
    *
-   * ONE more attempt, not a loop. The state that caused the cancellation is a
-   * write that has already landed, so a second pass either finds it in the
-   * cache or fetches it; a third would only mean something is cancelling
-   * continuously, and telling the PM beats spinning.
+   * THE ANSWER TO THAT IS TO WAIT FOR THE WRITE, NOT TO ASK AGAIN, and asking
+   * again was tried first. A second `refetchQueries` never reads the cache: it
+   * always fetches an active query. And the cancelled refetch's continuation
+   * runs BEFORE the continuation after `useCommitOwnWrite`'s own
+   * `await cancelQueries`, measured against the installed query-core, so the
+   * second request goes out ahead of the seed it was meant to pick up. That
+   * spends a second GET on a metered jobsite connection to fetch what was
+   * already arriving, which is the exact cost `cancelRefetch: false` exists to
+   * avoid, coming back in through another door.
+   *
+   * So this waits for the cache to advance instead, on a deadline, and sends
+   * nothing. The write that cancelled us is already in flight by construction:
+   * cancelling is the first thing the commit helper does and seeding is the
+   * last. If the deadline passes with no write, there was nothing coming and
+   * the failure is real.
+   *
+   * The DEADLINE is the bound, in place of a retry count, and that is the
+   * better shape for a second reason: a count is a number a mutation can
+   * change without any test noticing, while a deadline that never fires shows
+   * up as a reload that never settles.
    */
-  const attempt = (retriesLeft: number): Promise<Report | undefined> => {
-    const state = queryClient.getQueryState(queryKey);
-    const dataBefore = state?.dataUpdateCount ?? 0;
-    const errorsBefore = state?.errorUpdateCount ?? 0;
-
-    // cancelRefetch: false, because all four editors share one revision, so a
-    // single foreign edit refuses every open editor's save at once and a PM can
-    // reasonably tap reload on two of them.
-    //
-    // Measured rather than reasoned about, and the measurement matters because
-    // the reasoning was worse than the truth. A review argued the default would
-    // make both editors report a failure: the second tap cancels the first
-    // fetch, a cancelled refetch RESOLVES rather than rejects, so the first
-    // caller sees its update count unmoved and calls abandon(), which cancels
-    // the second fetch on the way out. Driven with a held-open GET, that does
-    // NOT happen: the second tap JOINS the first fetch rather than starting
-    // one, so there is only ever one request for two taps and both panels get
-    // the same answer. What actually differs is the request count, two against
-    // one, on a metered jobsite connection that has just failed a save. That is
-    // the whole reason this flag is here, and it is worth one line.
-    return queryClient
-      .refetchQueries({ queryKey }, { cancelRefetch: false })
-      .then(() => {
-        const after = queryClient.getQueryState(queryKey);
-        if ((after?.dataUpdateCount ?? 0) !== dataBefore) {
-          return queryClient.getQueryData<Report>(queryKey);
-        }
-        if (!onlineManager.isOnline()) return abandon(true);
-        if ((after?.errorUpdateCount ?? 0) !== errorsBefore) {
-          return abandon(false);
-        }
-        if (retriesLeft > 0) return attempt(retriesLeft - 1);
-        return abandon(false);
+  const waitForTheWrite = (dataBefore: number): Promise<Report | undefined> => {
+    const cache = queryClient.getQueryCache();
+    return new Promise<Report | undefined>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribe: (() => void) | undefined;
+      // Declared before either is assigned, and both are assigned
+      // synchronously below, so neither read here can hit an unset binding.
+      const stop = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        unsubscribe?.();
+      };
+      const arrived = (): boolean =>
+        (queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0) !==
+        dataBefore;
+      const settle = () => {
+        stop();
+        resolve(queryClient.getQueryData<Report>(queryKey));
+      };
+      timer = setTimeout(() => {
+        stop();
+        // Rejects through `abandon` so the caller's catch sees the same
+        // ReloadFailure it sees on every other give-up, rather than a second
+        // shape to handle.
+        abandon(false).catch(reject);
+      }, SEED_GRACE_MS);
+      unsubscribe = cache.subscribe(() => {
+        if (arrived()) settle();
       });
+      // The write can land between the check that sent us here and the
+      // subscription above, and a subscriber never hears an event from before
+      // it subscribed. Without this the reload waits the whole deadline and
+      // then reports a failure over data that is already on the page.
+      if (arrived()) settle();
+    });
   };
 
-  return attempt(1);
+  const state = queryClient.getQueryState(queryKey);
+  const dataBefore = state?.dataUpdateCount ?? 0;
+  const errorsBefore = state?.errorUpdateCount ?? 0;
+
+  // cancelRefetch: false, because all four editors share one revision, so a
+  // single foreign edit refuses every open editor's save at once and a PM can
+  // reasonably tap reload on two of them.
+  //
+  // Measured rather than reasoned about, and the measurement matters because
+  // the reasoning was worse than the truth. A review argued the default would
+  // make both editors report a failure: the second tap cancels the first
+  // fetch, a cancelled refetch RESOLVES rather than rejects, so the first
+  // caller sees its update count unmoved and calls abandon(), which cancels
+  // the second fetch on the way out. Driven with a held-open GET, that does
+  // NOT happen: the second tap JOINS the first fetch rather than starting one,
+  // so there is only ever one request for two taps and both panels get the
+  // same answer. What actually differs is the request count, two against one,
+  // on a metered jobsite connection that has just failed a save. That is the
+  // whole reason this flag is here, and it is worth one line.
+  return queryClient
+    .refetchQueries({ queryKey }, { cancelRefetch: false })
+    .then(() => {
+      const after = queryClient.getQueryState(queryKey);
+      if ((after?.dataUpdateCount ?? 0) !== dataBefore) {
+        return queryClient.getQueryData<Report>(queryKey);
+      }
+      if (!onlineManager.isOnline()) return abandon(true);
+      if ((after?.errorUpdateCount ?? 0) !== errorsBefore) {
+        return abandon(false);
+      }
+      return waitForTheWrite(dataBefore);
+    });
 }
 
 /**
