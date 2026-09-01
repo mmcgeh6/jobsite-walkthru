@@ -704,7 +704,9 @@ describe("the scanner reports what it is supposed to", () => {
    * literal is just a backslash, and a quote is escaped by doubling it, which
    * the stripper does handle.
    */
-  const UNREADABLE = /\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$|\bE'/;
+  // Case-insensitive for the same reason the scanner is, and this was missed
+  // one line from where that was fixed: `e'...'` is the same escape string.
+  const UNREADABLE = /\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$|\bE'/i;
 
   it("scans a corpus with no dollar-quoted or escape string in its SQL", () => {
     const offenders = SCANNED.filter((f) =>
@@ -727,6 +729,7 @@ describe("the scanner reports what it is supposed to", () => {
     ["an anonymous dollar quote", "sql`select $$ -- x $$`;"],
     ["a tagged dollar quote", "sql`select $body$ -- x $body$`;"],
     ["an escape string", "sql`select E'a\\'b'`;"],
+    ["a lowercase escape string", "sql`select e'a\\'b -- x', now()`;"],
   ])("recognises %s as unreadable", (_why, source) => {
     expect(sqlTexts(source).some((c) => UNREADABLE.test(c.text))).toBe(true);
   });
