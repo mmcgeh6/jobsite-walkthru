@@ -20,7 +20,7 @@
 
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -105,14 +105,42 @@ describe("every caller of the migration command", () => {
    * code deleted. Measured: the first version of this test did exactly that,
    * and a control that commented the line out left it passing.
    *
-   * Stripping whole comment LINES fixes that and leaves one asymmetry, also
+   * Stripping whole comment LINES fixed that and left one asymmetry, also
    * measured: a trailing `// MIGRATE_...: "off",` after real code still
-   * satisfied it, so the PGlite side failed OPEN while the real-database side
-   * failed closed. Hence per line, and per OCCURRENCE: a marker anywhere before
-   * the name on its own line means this one is commented out. Nothing here has
-   * a `//` before the name for an innocent reason, a URL included, because the
-   * name is what is being looked for.
+   * satisfied it, so the PGlite side failed OPEN.
+   *
+   * Deciding per line on "the first marker wins" then moved the hole rather
+   * than closing it, and a review measured that too: a line reading
+   * `DATABASE_URL: "postgres://host/db", MIGRATE_..._PREFLIGHT: "off"` contains
+   * `//` inside the URL, before the name, so a REAL setting read as commented
+   * out and the real-database direction failed open. The docblock here used to
+   * claim that could not happen. It is the ordinary one-line spelling of the
+   * env object, so it is exactly what would happen.
+   *
+   * So the comment marker is found by SCANNING, skipping anything inside a
+   * quoted string, and `#` counts only outside quotes as well. Over-strict is
+   * safe in the one direction and unsafe in the other, so where this is unsure
+   * it keeps the line, which makes a real setting visible rather than hidden.
    */
+  function commentStart(line: string): number {
+    let quote: string | null = null;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (quote) {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "#") return i;
+      if (ch === "/" && line[i + 1] === "/") return i;
+    }
+    return -1;
+  }
+
   function settingLines(file: string): string[] {
     const withoutBlocks = readFileSync(
       path.join(REPO_ROOT, file),
@@ -121,11 +149,8 @@ describe("every caller of the migration command", () => {
     return withoutBlocks.split("\n").filter((line) => {
       const at = line.indexOf(OPT_OUT);
       if (at === -1) return false;
-      for (const marker of ["//", "#"]) {
-        const marked = line.indexOf(marker);
-        if (marked !== -1 && marked < at) return false;
-      }
-      return true;
+      const marker = commentStart(line);
+      return marker === -1 || marker > at;
     });
   }
 
@@ -155,5 +180,62 @@ describe("every caller of the migration command", () => {
     expect(contents).toMatch(
       /preDeployCommand:\s*pnpm --filter @workspace\/db run migrate/,
     );
+  });
+});
+
+/**
+ * WHAT THAT COMMAND ACTUALLY RUNS, which nothing else checks.
+ *
+ * Every caller above invokes `pnpm --filter @workspace/db run migrate`, and the
+ * whole bound lives in what that script points at. A review found the feature
+ * was one silent line-revert away: putting `drizzle-kit migrate` back in this
+ * script leaves the entire suite green, turns the runner into dead code, and
+ * migrates production unbounded again. It is also exactly the line somebody
+ * tidying "why does lib/db depend on tsx" would reach for.
+ */
+describe("the migrate script", () => {
+  const manifest: {
+    scripts: Record<string, string>;
+    exports: Record<string, string>;
+    devDependencies: Record<string, string>;
+  } = JSON.parse(
+    readFileSync(path.join(REPO_ROOT, "lib/db/package.json"), "utf8"),
+  );
+
+  it("runs the wrapper, not drizzle-kit directly", () => {
+    expect(manifest.scripts.migrate).toBe("tsx ./src/migrate.ts");
+  });
+
+  it("has the runner it names", () => {
+    expect(existsSync(path.join(REPO_ROOT, "lib/db/src/migrate.ts"))).toBe(
+      true,
+    );
+  });
+
+  /**
+   * The runner is TypeScript, so the thing that executes it has to be present
+   * when the deploy runs it. It is a devDependency, like drizzle-kit before it,
+   * which the running deploy already proves are installed at that point.
+   */
+  it("declares what runs the runner", () => {
+    expect(manifest.devDependencies.tsx).toBeDefined();
+  });
+
+  /**
+   * The pure half is imported through this entry by the api-server tests.
+   * Remove it and those tests stop compiling rather than stop asserting, but
+   * naming it here says it is an interface rather than an accident.
+   */
+  it("exports the pure half so it can be tested", () => {
+    expect(manifest.exports["./migrate-url"]).toBe("./src/migrate-url.ts");
+  });
+
+  /**
+   * `generate` and `push` share `drizzle.config.ts` and are deliberately NOT
+   * routed through the wrapper: the bound belongs on the deploy path only.
+   */
+  it("leaves generate and push on drizzle-kit", () => {
+    expect(manifest.scripts.generate).toContain("drizzle-kit generate");
+    expect(manifest.scripts.push).toContain("drizzle-kit push");
   });
 });

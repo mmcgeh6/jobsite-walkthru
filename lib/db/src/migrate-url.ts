@@ -157,3 +157,55 @@ export const DRIZZLE_CONFIG_PATH = "./drizzle.config.ts";
 export function buildDrizzleKitArgv(): string[] {
   return ["migrate", "--config", DRIZZLE_CONFIG_PATH];
 }
+
+/**
+ * What the migration child runs with.
+ *
+ * THE ONE THING THIS FILE EXISTS TO GUARANTEE. Everything above is pointless if
+ * the bounded URL does not reach the process that opens the migration
+ * connection: the preflight would connect on the bounded URL, report 5000, pass,
+ * and the child would then migrate on the raw one with no bound at all. That
+ * failure is invisible from every other angle, which is why this is a function
+ * with its own test rather than an object literal at the call site.
+ *
+ * The base SPREADS. A bare `{ DATABASE_URL }` drops `PATH`, and the child dies
+ * with ENOENT before it reaches the database.
+ */
+export function buildChildEnv(
+  base: NodeJS.ProcessEnv,
+  migrateUrl: string,
+): NodeJS.ProcessEnv {
+  return { ...base, DATABASE_URL: migrateUrl };
+}
+
+/**
+ * What to do about what the server reported.
+ *
+ * SEPARATED FROM THE CONNECTION SO IT CAN BE TESTED AT ALL. The runner
+ * self-executes, so anything left inside it can only be checked by scanning its
+ * text, and a regex cannot tell `if (isExpected(...))` from `if (true)`. A
+ * review found exactly that: the flag feeding the decision was pinned and the
+ * decision itself was not, so the refusal could be removed with every test
+ * green. This returns the decision instead, and every cell of it is asserted.
+ *
+ * `ok` means the bound arrived. `warn` means it did not and the caller has
+ * explicitly accepted that. `fail` means it did not and nobody said that was
+ * acceptable, which must stop the deploy.
+ */
+export type PreflightVerdict = "ok" | "warn" | "fail";
+
+export function classifyPreflight(
+  reported: string | null | undefined,
+  lockTimeoutMs: number,
+  skipRefusal: boolean,
+): PreflightVerdict {
+  if (isExpectedLockTimeout(reported, lockTimeoutMs)) return "ok";
+  return skipRefusal ? "warn" : "fail";
+}
+
+/**
+ * Is the opt-out engaged? One place, so the runner cannot spell it a second way.
+ */
+export function isRefusalSkipped(env: NodeJS.ProcessEnv): boolean {
+  return env[PREFLIGHT_ENV] === PREFLIGHT_OFF;
+}

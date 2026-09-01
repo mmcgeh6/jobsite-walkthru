@@ -32,9 +32,11 @@ import {
   LOCK_TIMEOUT_READBACK_SQL,
   PREFLIGHT_ENV,
   PREFLIGHT_OFF,
+  buildChildEnv,
   buildDrizzleKitArgv,
   buildMigrateUrl,
-  isExpectedLockTimeout,
+  classifyPreflight,
+  isRefusalSkipped,
 } from "./migrate-url";
 
 /**
@@ -67,7 +69,6 @@ function fail(message: string): never {
  * number.
  */
 async function preflight(migrateUrl: string): Promise<void> {
-  const skip = process.env[PREFLIGHT_ENV] === PREFLIGHT_OFF;
   const pool = new pg.Pool({
     connectionString: migrateUrl,
     max: 1,
@@ -84,15 +85,24 @@ async function preflight(migrateUrl: string): Promise<void> {
     await pool.end();
   }
 
-  if (isExpectedLockTimeout(reported, LOCK_TIMEOUT_MS)) {
+  // The DECISION lives in the pure module, where every cell of it is asserted.
+  // Left here it could only ever be checked by a regex over this file, and a
+  // regex cannot tell this apart from `if (true)`.
+  const verdict = classifyPreflight(
+    reported,
+    LOCK_TIMEOUT_MS,
+    isRefusalSkipped(process.env),
+  );
+  const said = reported === undefined ? "no such setting" : `${reported}`;
+
+  if (verdict === "ok") {
     console.log(
-      `migrate: ${LOCK_TIMEOUT_PARAM} is ${reported}ms on the migration connection`,
+      `migrate: ${LOCK_TIMEOUT_PARAM} is ${said}ms on the migration connection`,
     );
     return;
   }
 
-  const said = reported === undefined ? "no such setting" : `${reported}`;
-  if (skip) {
+  if (verdict === "warn") {
     console.warn(
       `migrate: server reported ${LOCK_TIMEOUT_PARAM}=${said}, expected ` +
         `${LOCK_TIMEOUT_MS}. Proceeding UNBOUNDED because ${PREFLIGHT_ENV}=` +
@@ -148,7 +158,7 @@ async function runDrizzleKit(migrateUrl: string): Promise<never> {
   const child = spawn(bin, buildDrizzleKitArgv(), {
     cwd: packageRoot,
     stdio: "inherit",
-    env: { ...process.env, DATABASE_URL: migrateUrl },
+    env: buildChildEnv(process.env, migrateUrl),
   });
 
   const [code, signal] = await new Promise<

@@ -9,10 +9,14 @@ import {
   LOCK_TIMEOUT_READBACK_SQL,
   PREFLIGHT_ENV,
   PREFLIGHT_OFF,
+  buildChildEnv,
   buildDrizzleKitArgv,
   buildMigrateUrl,
+  classifyPreflight,
   isExpectedLockTimeout,
+  isRefusalSkipped,
 } from "@workspace/db/migrate-url";
+import { STATEMENT_TIMEOUT_MS } from "@workspace/db";
 
 /**
  * These live here rather than in `lib/db` because that package declares no
@@ -31,9 +35,24 @@ const BASE = "postgresql://user:pw@host:5432/dbname";
  * stayed unbounded AND every migration statement gained a five second abort.
  * The value has had this pin since it was written; the name had not.
  */
-describe("the parameter name", () => {
-  it("is lock_timeout", () => {
+describe("the names, pinned to their literals", () => {
+  it("puts the bound under lock_timeout", () => {
     expect(LOCK_TIMEOUT_PARAM).toBe("lock_timeout");
+  });
+
+  it("names the config drizzle-kit is pointed at", () => {
+    expect(DRIZZLE_CONFIG_PATH).toBe("./drizzle.config.ts");
+  });
+
+  /**
+   * `scripts/src/migrate-callers.test.ts` spells this opt-out out again rather
+   * than reading the value it is checking. These pins are what tie the two
+   * spellings together: without them, renaming the constant leaves both files
+   * green and both local harnesses broken.
+   */
+  it("names the opt-out the callers spell out", () => {
+    expect(PREFLIGHT_ENV).toBe("MIGRATE_LOCK_TIMEOUT_PREFLIGHT");
+    expect(PREFLIGHT_OFF).toBe("off");
   });
 });
 
@@ -118,7 +137,9 @@ describe("buildMigrateUrl", () => {
   });
 
   it("refuses a DATABASE_URL that is not a URL at all", () => {
-    expect(() => buildMigrateUrl("host=localhost dbname=db", 5000)).toThrow();
+    expect(() => buildMigrateUrl("host=localhost dbname=db", 5000)).toThrow(
+      /Invalid URL/i,
+    );
   });
 });
 
@@ -158,7 +179,12 @@ describe("the readback query", () => {
 
   it("asks for the same setting the URL sets", () => {
     expect(LOCK_TIMEOUT_READBACK_SQL).toContain(`'${LOCK_TIMEOUT_PARAM}'`);
-    expect(LOCK_TIMEOUT_READBACK_SQL).toContain("setting");
+    // `toContain("setting")` was satisfied by `pg_settings` itself, so the half
+    // of this that checks WHICH COLUMN is selected was vacuous: `select name`
+    // would have passed while `rows[0].setting` was undefined for ever.
+    expect(LOCK_TIMEOUT_READBACK_SQL).toMatch(
+      /^\s*select\s+setting\s+from\s+pg_settings\b/i,
+    );
   });
 });
 
@@ -187,8 +213,10 @@ describe("the bound itself", () => {
    * waits, so our wait has to leave that reader most of its budget.
    */
   it("leaves a blocked reader most of its own statement budget", () => {
-    const READER_STATEMENT_BUDGET_MS = 30_000;
-    expect(LOCK_TIMEOUT_MS).toBeLessThan(READER_STATEMENT_BUDGET_MS / 4);
+    // The REAL constant, not a copy of it. A hand-written 30_000 asserts the
+    // relationship against a snapshot, so dropping the runtime pool's bound to
+    // 10s would leave this green while the stated relationship was broken.
+    expect(LOCK_TIMEOUT_MS).toBeLessThan(STATEMENT_TIMEOUT_MS / 4);
   });
 
   it("is far above the longest measured gap inside one of this product's transactions", () => {
@@ -196,6 +224,98 @@ describe("the bound itself", () => {
     expect(LOCK_TIMEOUT_MS).toBeGreaterThan(
       LONGEST_MEASURED_IN_TRANSACTION_MS * 20,
     );
+  });
+});
+
+/**
+ * THE PROPERTY THE WHOLE CHANGE RESTS ON. Everything else is pointless if the
+ * bounded URL does not reach the process that opens the migration connection:
+ * the preflight would connect on the bounded URL, report 5000, pass, and the
+ * child would migrate on the raw one. A review found that the only assertion
+ * touching this was a scan for the spread, which stays green when the
+ * assignment beside it is deleted.
+ */
+describe("the environment the migration child runs with", () => {
+  it("hands the child the bounded URL", () => {
+    const built = buildMigrateUrl(BASE, LOCK_TIMEOUT_MS);
+    const env = buildChildEnv({ PATH: "/usr/bin" }, built);
+    expect(env.DATABASE_URL).toBe(built);
+    expect(
+      new URL(env.DATABASE_URL ?? "").searchParams.get(LOCK_TIMEOUT_PARAM),
+    ).toBe(String(LOCK_TIMEOUT_MS));
+  });
+
+  it("does not hand it the unbounded one it was given", () => {
+    const env = buildChildEnv(
+      { DATABASE_URL: BASE },
+      buildMigrateUrl(BASE, 5000),
+    );
+    expect(env.DATABASE_URL).not.toBe(BASE);
+  });
+
+  /**
+   * A bare `{ DATABASE_URL }` drops `PATH` and the child dies with ENOENT
+   * before it ever reaches the database.
+   */
+  it("keeps the rest of the environment", () => {
+    const env = buildChildEnv(
+      { PATH: "/usr/bin", HOME: "/root" },
+      buildMigrateUrl(BASE, 5000),
+    );
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.HOME).toBe("/root");
+  });
+});
+
+/**
+ * The DECISION, not the flag that feeds it. A battery removed the refusal and
+ * every test stayed green, because the runner self-executes and the only
+ * instrument available was a regex over its text, which cannot tell
+ * `if (isExpected(...))` from `if (true)`. All six cells are asserted here.
+ */
+describe("classifyPreflight", () => {
+  it.each([
+    ["the bound arrived", "5000", false, "ok"],
+    ["the bound arrived and the opt-out is set anyway", "5000", true, "ok"],
+    ["it never arrived and nobody accepted that", "0", false, "fail"],
+    ["it never arrived and the opt-out accepts it", "0", true, "warn"],
+    ["there was no such setting", undefined, false, "fail"],
+    ["SHOW was used and nobody accepted that", "5s", false, "fail"],
+  ])("%s", (_label, reported, skip, expected) => {
+    expect(classifyPreflight(reported, 5000, skip)).toBe(expected);
+  });
+
+  /**
+   * The refusal is the default. Anything other than an explicit opt-out has to
+   * land on `fail`, because that is what stops an unbounded production
+   * migration.
+   */
+  it("refuses by default on every wrong reading", () => {
+    for (const reported of ["0", "", "5s", "1000", null, undefined]) {
+      expect(classifyPreflight(reported, 5000, false)).toBe("fail");
+    }
+  });
+});
+
+describe("isRefusalSkipped", () => {
+  it("is engaged only by the exact opt-out value", () => {
+    expect(isRefusalSkipped({ [PREFLIGHT_ENV]: PREFLIGHT_OFF })).toBe(true);
+  });
+
+  /**
+   * `=false` and `=0` both satisfy a truthiness test, which is why this is an
+   * equality check against one word, the same shape the other armed switches in
+   * this product use.
+   */
+  it.each([["true"], ["1"], ["OFF"], ["off "], [""], ["yes"]])(
+    "is not engaged by %s",
+    (value) => {
+      expect(isRefusalSkipped({ [PREFLIGHT_ENV]: value })).toBe(false);
+    },
+  );
+
+  it("is not engaged when the variable is absent", () => {
+    expect(isRefusalSkipped({})).toBe(false);
   });
 });
 
@@ -219,9 +339,11 @@ describe("the runner's source", () => {
     ),
     "utf8",
   );
-  const code = runner
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "");
+  // Trailing comments come off too, not just whole comment LINES. Measured: a
+  // mutant that left the old line as a trailing comment satisfied every regex
+  // below, including the one added specifically to stop it. Over-stripping is
+  // safe here because these assertions are one-directional.
+  const code = runner.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
 
   /**
    * `./index` opens the runtime pool at module load, against the UNBOUNDED
@@ -242,11 +364,19 @@ describe("the runner's source", () => {
    * The URL carries the database password and a deploy log is kept for ever.
    */
   it("never prints the URL it built", () => {
-    const printed = code.match(/console\.(log|warn|error)\([\s\S]*?\);/g) ?? [];
-    expect(printed.length).toBeGreaterThan(0);
+    // `fail(...)` is a printing call too: it hands its message to
+    // `console.error`. Scanning only `console.*` left every `fail(...)` message
+    // unexamined, which is the larger population and the one carrying
+    // interpolated detail. Both are scanned now.
+    const printed = [
+      ...(code.match(/console\.(log|warn|error)\([\s\S]*?\);/g) ?? []),
+      ...(code.match(/\bfail\([\s\S]*?\);/g) ?? []),
+    ];
+    expect(printed.length).toBeGreaterThan(6);
     for (const call of printed) {
       expect(call).not.toContain("migrateUrl");
-      expect(call).not.toContain("DATABASE_URL");
+      expect(call).not.toContain("process.env.DATABASE_URL");
+      expect(call).not.toContain("${raw}");
     }
   });
 
@@ -283,29 +413,37 @@ describe("the runner's source", () => {
   });
 
   /**
-   * A bare env object drops PATH and the child dies with ENOENT.
+   * WHAT IS LEFT FOR A SCAN, now that the decisions are extracted.
+   *
+   * The env the child gets, and the verdict the preflight acts on, used to be
+   * literals inside this file, so the only instrument was a regex, and a regex
+   * cannot tell `if (isExpected(...))` from `if (true)`. Both are functions in
+   * `migrate-url.ts` now with their own tests, so the ONLY thing still worth
+   * scanning is that this file calls them rather than open-coding the same
+   * thing beside them. That is a much smaller claim, and it is one a regex can
+   * actually make.
    */
-  it("spreads the existing environment into the child", () => {
-    expect(code).toMatch(/\.\.\.process\.env/);
+  it("delegates the child environment to the tested builder", () => {
+    expect(code).toMatch(/env:\s*buildChildEnv\(process\.env,\s*migrateUrl\)/);
+    expect(code).not.toMatch(/env:\s*\{/);
+  });
+
+  it("delegates the preflight verdict to the tested classifier", () => {
+    expect(code).toMatch(/classifyPreflight\(/);
+    expect(code).toMatch(/isRefusalSkipped\(process\.env\)/);
+    // The old inline forms, which are what a regex could not distinguish from
+    // a hard-coded decision.
+    expect(code).not.toMatch(/const skip\s*=\s*(true|false)/);
+    expect(code).not.toMatch(/if\s*\(\s*isExpectedLockTimeout\(/);
+  });
+
+  it("connects the preflight on the bounded URL, not the raw one", () => {
+    expect(code).toMatch(/connectionString:\s*migrateUrl/);
   });
 
   it("names the opt-out exactly once, and only as the shared constant", () => {
     expect(code).toContain("PREFLIGHT_ENV");
     expect(code).not.toContain(`"${PREFLIGHT_ENV}"`);
     expect(code).not.toContain(`"${PREFLIGHT_OFF}"`);
-  });
-
-  /**
-   * The refusal has to be DERIVED from the environment. A battery replaced the
-   * whole expression with `true` and all 33 tests stayed green, which turns the
-   * refusal into a permanent warning and lets a server that never received the
-   * parameter migrate unbounded. That is the entire failure this command
-   * exists to prevent, and it was invisible because the happy path returns
-   * before the flag is ever read.
-   */
-  it("derives the skip from the environment rather than hard-coding it", () => {
-    expect(code).toMatch(
-      /const skip\s*=\s*process\.env\[PREFLIGHT_ENV\]\s*===\s*PREFLIGHT_OFF/,
-    );
   });
 });
