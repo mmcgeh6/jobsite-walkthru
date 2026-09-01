@@ -264,7 +264,18 @@ const ALLOWED = [
   /\(now\(\)\s+AT TIME ZONE\s+'UTC'\)/g,
   /EXTRACT\(EPOCH FROM now\(\)\)/g,
 ];
-const BARE_NOW = /(?<![A-Za-z0-9_$.])now\s*\(\s*\)/g;
+/**
+ * A `now()` that is not part of a longer identifier.
+ *
+ * The lookbehind stops `snow()` matching, and it deliberately does NOT exclude
+ * a preceding dot: `pg_catalog.now()` is the same function and the same defect,
+ * and an earlier version excluded it along with `snow()`, which mutation
+ * testing found. `Date.now()` is not a concern here even though it would now
+ * match, because this only ever runs over SQL: `sqlTexts` returns template
+ * bodies and `sql.raw` strings, and an interpolation is dropped rather than
+ * collected, so no JavaScript call reaches it.
+ */
+const BARE_NOW = /(?<![A-Za-z0-9_$])now\s*\(\s*\)/g;
 
 function scanText(text: string, literals: [number, number][] = []): number[] {
   const allowed = new Set<number>();
@@ -273,6 +284,14 @@ function scanText(text: string, literals: [number, number][] = []): number[] {
       allowed.add(m.index + m[0].indexOf("now("));
     }
   }
+  // LITERAL RANGES ARE IN THE ORIGINAL TEXT'S COORDINATES and match offsets
+  // are in the stripped text's, so this comparison is only sound because the
+  // strip is LENGTH PRESERVING: a comment's characters become spaces and its
+  // delimiters become two spaces each. Emitting nothing instead shifts every
+  // later offset left and makes this compare two different coordinate systems,
+  // which mutation testing showed turns a quoted `now()` after a comment into
+  // a reported violation. If the strip ever stops preserving length, this has
+  // to take original-text offsets instead.
   const inLiteral = (at: number) =>
     literals.some(([from, to]) => at >= from && at < to);
   return [...text.matchAll(BARE_NOW)]
@@ -571,6 +590,71 @@ describe("the scanner reports what it is supposed to", () => {
   // string rather than a call.
   it("does not report now() inside a string literal", () => {
     expect(bareNowInSql("sql`select 'now()' as label`;")).toEqual([]);
+  });
+
+  /**
+   * A VIOLATION AFTER A COMMENT LINE, which nothing proved was still seen.
+   *
+   * Mutation found it: a line comment that never ends at the newline blinds
+   * the scanner for the rest of the text, and 27 of the 28 migrations contain
+   * a `--`, with `0027` alone carrying twelve statement-breakpoint lines. The
+   * corpus assertions stayed green while the migration half of the guard was
+   * switched off.
+   */
+  it.each([
+    ["in a template", "sql`-- a note\nselect now()`;"],
+    [
+      "after a block comment on its own line",
+      "sql`/* a note */\nselect now()`;",
+    ],
+  ])("reports a violation following a comment %s", (_why, source) => {
+    expect(bareNowInSql(source)).toHaveLength(1);
+  });
+
+  it("reports a violation on a line after a comment in a migration", () => {
+    expect(bareNowInMigration("-- a note\nselect 1;\nselect now();")).toEqual([
+      3,
+    ]);
+  });
+
+  /**
+   * A COMMENT BEFORE A LITERAL, which is where the length-preserving strip is
+   * load bearing. Literal ranges are in the original text's coordinates and
+   * match offsets are in the stripped text's; they agree only because nothing
+   * shortens. Mutation showed a strip that emits nothing for its delimiters
+   * turns this into a reported violation on correct code.
+   */
+  it("does not report a quoted now() that follows a comment", () => {
+    expect(bareNowInSql("sql`select 1 /* c */, 'now()'`;")).toEqual([]);
+  });
+
+  // An unterminated literal covers what follows it, so the `now()` inside one
+  // is still a string rather than a call.
+  it("does not report a now() inside an unterminated literal", () => {
+    expect(bareNowInSql("sql`select 'now()`;")).toEqual([]);
+  });
+
+  /**
+   * A QUALIFIED call is the same function and the same defect. The lookbehind
+   * used to exclude a preceding dot, which caught `snow()` and
+   * `pg_catalog.now()` in the same breath; only the first of those should be
+   * excluded.
+   */
+  it.each([
+    ["schema qualified", "sql`select pg_catalog.now()`;"],
+    [
+      "qualified in a migration write",
+      "sql`update t set c = pg_catalog.now()`;",
+    ],
+  ])("reports a %s call", (_why, source) => {
+    expect(bareNowInSql(source)).toHaveLength(1);
+  });
+
+  it.each([
+    ["a longer identifier ending in it", "sql`select snow()`;"],
+    ["one with an underscore", "sql`select last_now()`;"],
+  ])("does not report %s", (_why, source) => {
+    expect(bareNowInSql(source)).toEqual([]);
   });
 
   /**
