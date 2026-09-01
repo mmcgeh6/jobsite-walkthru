@@ -349,6 +349,8 @@ the long entries were 65% of it when the split was made.
   file's own harness and never in `src/test/utils.tsx`: putting it there would
   make a tree that forgot it pass every component test.
 
+- **A save anywhere on the page can make another editor's reload report a failure it did not have.** [Full entry](docs/GOTCHAS.md#a-save-cancels-another-editors-reload-and-a-cancelled-refetch-resolves)
+
 - **Anything that renders a report editor uses the signed-in render helper, not
   the bare one.** The draft stash keys on the signed-in person, and these
   components are rendered without the auth gate above them, so with no session

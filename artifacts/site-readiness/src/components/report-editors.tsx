@@ -1383,6 +1383,34 @@ class ReloadFailure extends Error {
 }
 
 /**
+ * How long a reload waits for the write that cancelled it, before calling the
+ * failure real.
+ *
+ * IT BOUNDS A HANDOFF, NOT A NETWORK CALL, which is what makes a number this
+ * small honest. `useCommitOwnWrite` cancels this key first and seeds it last,
+ * with a broadcast in between, so by the time a cancelled reload notices, the
+ * write is already resolved. What the wait then depends on is the cache
+ * notification, and that is a `setTimeout`-zero macrotask through
+ * `notifyManager`, not a microtask: a timer due at zero always fires before one
+ * due at a hundred, however long the main thread was blocked, which is what
+ * makes this immune to a loaded machine rather than merely likely to work.
+ *
+ * NEITHER DIRECTION IS CHEAP, and an earlier version of this paragraph claimed
+ * that being too short was, on the grounds that the page would correct itself.
+ * It does not. `setOutcome` is cleared only by the next save and by the
+ * success-path effect, so a failure reported here sits on screen beside the
+ * report that then arrived, which is the trap this file names elsewhere: the PM
+ * reads "could not load" next to text that did load and cannot tell which run
+ * it belongs to. Too long holds the spinner over a real failure. The number is
+ * chosen for what it bounds, and the request case is not bounded by it at all.
+ *
+ * Exported so a test asserts the literal. Reading it through the constant
+ * proves nothing about its value, which is the defect this repository has
+ * already found twice.
+ */
+export const SEED_GRACE_MS = 100;
+
+/**
  * What a reload that LANDED found. A named type rather than a bare boolean so
  * the meaning survives the four call sites, and so a third outcome can be added
  * without changing a signature in four places.
@@ -1441,10 +1469,13 @@ interface ReloadResult {
  * it. invalidate resolves before the request does, so rendering off the back of
  * it displays the value the PM already had for one frame.
  *
- * REJECTS unless data actually arrived, because a resolved promise does not
- * mean that. `refetchQueries` resolves without fetching anything in four
- * separate cases, and every one of them used to open the panel over unchanged
- * cached data, showing the PM their own text under "Their version":
+ * DOES NOT RESOLVE MERELY BECAUSE `refetchQueries` DID, because a resolved
+ * promise does not mean data arrived. It resolves when the cache holds a newer
+ * report, WHOEVER fetched it, and rejects when it does not; the waiting branch
+ * below is why "whoever" is in that sentence. `refetchQueries` resolves without
+ * fetching anything in FIVE separate cases, and every one of them used to open
+ * the panel over unchanged cached data, showing the PM their own text under
+ * "Their version":
  *
  *   the refetch errored     the likely one, since the save that produced the
  *                           conflict just failed over the same connection.
@@ -1452,12 +1483,22 @@ interface ReloadResult {
  *                           query function is never called and nothing errors.
  *   the query is disabled   `refetchQueries` filters those out before starting.
  *   there is no such query  nothing matches the key, so there is nothing to do.
+ *   somebody cancelled it   the case this list was missing, and the one the
+ *                           waiting branch below exists for. A cancelled
+ *                           refetch RESOLVES rather than rejects.
  *
- * So the check is on the ARRIVAL, not on the ways it can fail to happen.
- * `dataUpdateCount` moves on every successful fetch, including one returning a
- * byte-identical payload, and stays put for all four cases above. Enumerating
- * failure states instead is what the first version did, and it caught two of
- * the four while reading as though it caught everything.
+ * So WHETHER anything arrived is answered by the ARRIVAL and never by the ways
+ * it can fail to happen. `dataUpdateCount` moves on every successful fetch,
+ * including one returning a byte-identical payload, and stays put for all four
+ * cases above. Deciding arrival by enumerating failure states is what the first
+ * version did, and it caught two of the four while reading as though it caught
+ * everything.
+ *
+ * WHY nothing arrived is a second question, asked only after the first answers
+ * no, and it does enumerate. That is not a return to the mistake above: those
+ * four cases do not deserve the same answer, and treating them as one is what
+ * made a reload report a failure that belonged to another form. The branches
+ * below say which is which and what each one costs.
  *
  * Deliberately NOT `throwOnError`. It would make the first case reject, which
  * the count already covers, and it costs something real: query-core skips its
@@ -1465,27 +1506,229 @@ interface ReloadResult {
  * refetch, so the parked request later rejects into nothing and Sentry files an
  * unhandled crash for a failure this component caught and explained.
  *
- * `cancelQueries` is the other half. A paused fetch is parked, not dropped, and
- * would otherwise resume when signal returns and write the other person's
- * report into the cache minutes later, underneath a message still saying the
- * reload did not land.
+ * `cancelQueries` is the other half, and it runs on the OFFLINE path only. A
+ * paused fetch is parked, not dropped, and would otherwise resume when signal
+ * returns and write the other person's report into the cache minutes later,
+ * underneath a message still saying the reload did not land. On every other
+ * path there is nothing of this call's own left parked, so a cancel there could
+ * only reach somebody else's request, which is the defect the offline guard
+ * exists to stop.
  */
 function refetchReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
 ): Promise<Report | undefined> {
   const queryKey = getGetReportQueryKey(reportId);
-  const before = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
 
-  // Captured where the decision is made, not where it is rendered. By the time
-  // the caller's catch runs the phone may already be back on signal, and a
-  // message that names the wrong cause is the defect this branch exists to
-  // avoid one level down.
-  const abandon = async (): Promise<never> => {
-    const offline = !onlineManager.isOnline();
-    await queryClient.cancelQueries({ queryKey });
+  /**
+   * THE CANCEL IS ONLY FOR A PARKED REQUEST, and that narrowing is the fix
+   * rather than a tidy-up.
+   *
+   * It used to run on every give-up. `cancelQueries` is not scoped to the
+   * request this call started: it cancels whatever is in flight for the key,
+   * which the four editors and the add-finding form all share. On the error
+   * path there is nothing parked to cancel, so the only thing it could reach
+   * was somebody else's live fetch, and a cancelled refetch RESOLVES rather
+   * than rejects, so that somebody then reported a failure they did not have.
+   *
+   * Offline is the case that needs it and the only one: React Query parks a
+   * paused fetch rather than dropping it, and it would otherwise resume when
+   * signal returns and write the other person's report into the cache minutes
+   * later, underneath a message still saying the reload did not land.
+   *
+   * `offline` is read where the decision is made, not where it is rendered. By
+   * the time the caller's catch runs the phone may already be back on signal,
+   * and a message that names the wrong cause is the defect this branch exists
+   * to avoid one level down.
+   */
+  const abandon = async (offline: boolean): Promise<never> => {
+    if (offline) await queryClient.cancelQueries({ queryKey });
     throw new ReloadFailure(offline);
   };
+  // NO TEST KILLS THE `offline` GUARD, and "does not" is the honest wording
+  // rather than "cannot". Recorded here rather than left for somebody to
+  // rediscover as a coverage win, because removing it restores the
+  // unconditional cancel this function was changed to stop.
+  //
+  // Two mutation batteries left it green. What makes it hard to reach is that
+  // `cancelRefetch: false` makes a second caller JOIN the one request on this
+  // key rather than start another, so on the error path the cancel has nothing
+  // of anybody else's left to reach. What it CAN still reach is a fetch begun
+  // by the commit helper's no-body branch, which invalidates rather than seeds
+  // and so starts a request nobody joined; cancelling that one resolves it
+  // without advancing the cache, and the PM keeps a stale revision with
+  // nothing reported. Staging it needs a two-path interleaving and the branch
+  // that produces it is a 204 read-back failure, so the practical risk is
+  // small and the guard is one word. Same standing as the cancel's own
+  // justification in `report-editors.test.tsx`: kept for a stated reason, not
+  // credited to a test.
+
+  /**
+   * NOTHING ARRIVED IS NOT ONE OUTCOME, and treating it as one is what made a
+   * reload report a failure that belonged to another form.
+   *
+   * `dataUpdateCount` says whether a fetch landed. It cannot say why one did
+   * not, and the four ways it can fail to happen do not deserve the same
+   * answer:
+   *
+   *   the fetch errored      this reload's own failure. Say so.
+   *   the browser is offline this reload's own failure, and the parked request
+   *                          has to go with it.
+   *   somebody cancelled it  NOT this reload's failure. `useCommitOwnWrite`
+   *                          cancels this key before it seeds, so any save
+   *                          elsewhere on the page kills a reload in flight,
+   *                          and the report the reload wanted is arriving by
+   *                          that route instead.
+   *   there was no query     unreachable from an open editor, which renders
+   *                          only when the query exists. It falls into the wait
+   *                          with the cancellation case and reports a failure at
+   *                          the deadline, which is the safe answer for a state
+   *                          the product does not produce. Said exactly rather
+   *                          than as "nothing to report", which this line used
+   *                          to claim and the code does not do.
+   *
+   * `errorUpdateCount` is what tells the first apart from the last two, and
+   * `onlineManager` tells the second from them. What is left, online with no
+   * new error, is a cancellation or a query that never ran.
+   *
+   * THE ANSWER TO THAT IS TO WAIT FOR THE WRITE, NOT TO ASK AGAIN, and asking
+   * again was tried first. A second `refetchQueries` never reads the cache: it
+   * always fetches an active query. And the cancelled refetch's continuation
+   * runs BEFORE the continuation after `useCommitOwnWrite`'s own
+   * `await cancelQueries`, measured against query-core 5.100.9, so the second
+   * request goes out ahead of the seed it was meant to pick up. That spends a
+   * second GET on a metered jobsite connection to fetch what was already
+   * arriving, which is the exact cost `cancelRefetch: false` exists to avoid,
+   * coming back in through another door. The version is named because
+   * continuation ordering inside `Query.fetch` is not a public contract and the
+   * catalog range is a caret: that ordering justifies the REJECTED alternative,
+   * so a bump invalidates the recorded reason rather than the shipped
+   * behaviour, which is why it is a named version rather than a pinned one.
+   *
+   * WHY NOT THE OWN-WRITE BROADCAST, which is the in-repo signal for "this page
+   * just wrote the report" and is already imported into this file. Three
+   * reasons, and the third is decisive. The cache diff catches ANY advance,
+   * including a plain `cancelQueries` from something that is not the commit
+   * helper and the query-never-ran case; the broadcast would catch own-writes
+   * only. `refetchReport` is deliberately a plain function shared with the
+   * add-finding path, and the broadcast is context-bound. And the commit helper
+   * PUBLISHES BEFORE IT SEEDS, so a broadcast-based wait would resolve while
+   * `getQueryData` still returned the pre-write report: it would need a
+   * microtask hop and a fresh correctness argument to be no better than this.
+   *
+   * So this waits for the cache to advance instead, on a deadline, and sends
+   * nothing.
+   *
+   * THE DEADLINE IS NOT THE END OF THE WAIT WHEN A FETCH IS STILL RUNNING, and
+   * that exception is the whole difference between this and a version that
+   * reports a false failure of its own. The commit helper has two branches: it
+   * SEEDS when the server sent a body, and it INVALIDATES when the server
+   * answered 204, which the contract documents for straightening a photo and
+   * for choosing a different frame. An invalidation is not a cache write, it is
+   * a fresh GET, so `dataUpdateCount` moves only when that request lands, and a
+   * report over jobsite LTE does not land in a tenth of a second. Waiting a
+   * fixed deadline and then giving up would put "Could not load the latest
+   * version" on screen and then quietly replace the report underneath it, which
+   * is the defect this function exists to remove, arriving through a second
+   * door. So the deadline asks whether anything is still in flight before it
+   * calls the failure real, and waits again if so.
+   *
+   * ONE re-arm, and the bound is what makes it safe: a fetch is either running
+   * or it is not, and a second deadline is not a better guess than the first:
+   * "a report over LTE does not land in a tenth of a second" is equally true of
+   * two tenths, so a fixed number of deadlines is the same false failure with a
+   * longer fuse. A REQUEST IN FLIGHT IS WAITED OUT, however long it takes, and
+   * the request's own settling decides. That is not a new unbounded state: the
+   * reload's FIRST request is already awaited with no timeout of its own, so a
+   * hung connection can already hold this control, and the PM sees the same
+   * "Loading…" either way.
+   *
+   * A DEADLINE rather than a retry count, and that shape earns its place: a
+   * count is a number a mutation can raise without any assertion noticing,
+   * which a battery proved by raising it.
+   */
+  const waitForTheWrite = (dataBefore: number): Promise<Report | undefined> => {
+    const data = () => queryClient.getQueryData<Report>(queryKey);
+    // BOTH HALVES, and the data half is not defensive. A query dropped from the
+    // cache reports no state at all, so the count reads 0 and any non-zero
+    // `dataBefore` compares unequal: an eviction would otherwise look exactly
+    // like an arrival and resolve with nothing, which the caller reads as the
+    // other person's version of an empty section.
+    const arrived = (): boolean =>
+      (queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0) !==
+        dataBefore && data() !== undefined;
+    // Hoisted above the promise so the already-arrived case creates no timer
+    // and no subscription at all, rather than making both and tearing them
+    // down on the next line.
+    if (arrived()) return Promise.resolve(data());
+
+    return new Promise<Report | undefined>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribe: (() => void) | undefined;
+      let deadlinePassed = false;
+      const stop = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        unsubscribe?.();
+      };
+      /**
+       * Every wake-up, from the deadline and from the cache alike.
+       *
+       * `unsubscribe` is read here and assigned below, and what makes that safe
+       * is a LIBRARY guarantee rather than the ordering: query-core's
+       * `Subscribable.subscribe` adds the listener and returns, never calling
+       * it, verified in the installed 5.100.9. If that ever changed, this would
+       * run with `unsubscribe` unset, the optional call would silently do
+       * nothing, and the listener would leak for the life of the page behind an
+       * already-settled promise. A leak, not a crash, and therefore invisible,
+       * which is why the guarantee is written down.
+       */
+      const decide = () => {
+        if (arrived()) {
+          stop();
+          resolve(data());
+          return;
+        }
+        if (!deadlinePassed) return;
+        // ASKED, NOT ASSUMED, and only "fetching" buys more time. A live
+        // request's answer is what decides, so waiting for it is not a guess.
+        // "paused" is NOT waited out: a parked fetch means the phone has no
+        // signal, and that is a failure to report now rather than one to sit
+        // on, with the cancel that stops it resuming later and writing the
+        // other person's report under the message.
+        if (queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
+          return;
+        }
+        stop();
+        // READ HERE, not at the top of the reload. Up to a deadline has passed
+        // since the outer check, and the whole point of naming the cause is
+        // that it is true when the PM reads it. This is also what restores the
+        // cancel on the parked path: the guard on it is not decoration once
+        // this function can give up on a fetch it did not start.
+        //
+        // Rejects through `abandon` so the caller's catch sees the same
+        // ReloadFailure it sees on every other give-up, rather than a second
+        // shape to handle. `abandon` returns `Promise<never>`, which is what
+        // guarantees this settles the outer promise at all: widen that return
+        // type and add an early return, and this waits for ever.
+        abandon(!onlineManager.isOnline()).catch(reject);
+      };
+      timer = setTimeout(() => {
+        deadlinePassed = true;
+        decide();
+      }, SEED_GRACE_MS);
+      unsubscribe = queryClient.getQueryCache().subscribe(decide);
+      // KEPT AS INSURANCE, not because the race is live. There is no await
+      // between the count read that sent us here and the subscribe above, so
+      // the cache cannot advance in that window today and this line cannot
+      // fire. It is one call, and it is what an `await` added anywhere on that
+      // path would need.
+      if (arrived()) decide();
+    });
+  };
+
+  const state = queryClient.getQueryState(queryKey);
+  const dataBefore = state?.dataUpdateCount ?? 0;
+  const errorsBefore = state?.errorUpdateCount ?? 0;
 
   // cancelRefetch: false, because all four editors share one revision, so a
   // single foreign edit refuses every open editor's save at once and a PM can
@@ -1493,20 +1736,41 @@ function refetchReport(
   //
   // Measured rather than reasoned about, and the measurement matters because
   // the reasoning was worse than the truth. A review argued the default would
-  // make both editors report a failure: the second tap cancels the first fetch,
-  // a cancelled refetch RESOLVES rather than rejects, so the first caller sees
-  // its update count unmoved and calls abandon(), which cancels the second
-  // fetch on the way out. Driven with a held-open GET, that does NOT happen:
-  // both panels still open and neither reports a failure. What actually differs
-  // is the request count, two against one, on a metered jobsite connection that
-  // has just failed a save. That is the whole reason this flag is here, and it
-  // is worth one line.
+  // make both editors report a failure: the second tap cancels the first
+  // fetch, a cancelled refetch RESOLVES rather than rejects, so the first
+  // caller sees its update count unmoved and calls abandon(), which cancels
+  // the second fetch on the way out. Driven with a held-open GET, that does
+  // NOT happen: the second tap JOINS the first fetch rather than starting one,
+  // so there is only ever one request for two taps and both panels get the
+  // same answer. What actually differs is the request count, two against one,
+  // on a metered jobsite connection that has just failed a save. That is the
+  // whole reason this flag is here, and it is worth one line.
   return queryClient
     .refetchQueries({ queryKey }, { cancelRefetch: false })
     .then(() => {
-      const after = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-      if (after === before) return abandon();
-      return queryClient.getQueryData<Report>(queryKey);
+      const after = queryClient.getQueryState(queryKey);
+      const report = queryClient.getQueryData<Report>(queryKey);
+      // THE DATA HALF BELONGS HERE TOO, and this one is not new caution: it is
+      // a hole this check has had since it was written, and the comment below
+      // saying no report behind a moved count "is not a state this can reach"
+      // was wrong. Deleting a report calls `removeQueries` on this key, from
+      // this page, on purpose. A removed query reports no state at all, so the
+      // count reads 0, any non-zero baseline compares unequal, and the count
+      // alone calls that an arrival and hands back nothing; the caller then has
+      // no section key to compare, takes "changed" as the safe direction, and
+      // shows the project manager their own text under somebody else's name
+      // over an empty section.
+      if (
+        (after?.dataUpdateCount ?? 0) !== dataBefore &&
+        report !== undefined
+      ) {
+        return report;
+      }
+      if (!onlineManager.isOnline()) return abandon(true);
+      if ((after?.errorUpdateCount ?? 0) !== errorsBefore) {
+        return abandon(false);
+      }
+      return waitForTheWrite(dataBefore);
     });
 }
 
@@ -1532,9 +1796,18 @@ function reloadReport(
   const askedIn = baseline.generation.current;
 
   return refetchReport(queryClient, reportId).then((arrived) => {
-    // No report behind a count that moved is not a state this can reach, and
     // "changed" is the direction to be wrong in: it opens the panel over the
     // stored value, which is what happened before this comparison existed.
+    //
+    // This used to say a resolved reload with no report "is not a state this
+    // can reach", and that was wrong, which is worth keeping because the wrong
+    // version read exactly as reassuring as the right one. Removing the query
+    // reaches it: deleting a report calls `removeQueries` on this key from this
+    // page, the count then compares unequal against nothing, and the fallback
+    // below turned that into somebody else's version of an empty section.
+    // `refetchReport` refuses it now, in both of its arrival checks, so this
+    // fallback is unreachable rather than merely unlikely; it is kept because
+    // the type still admits it and "changed" is still the safe direction.
     const arrivedKey = arrived ? sectionKey(arrived) : "";
     // RE-ANCHOR, and this is what keeps the panel's promise true rather than
     // merely reassuring.
