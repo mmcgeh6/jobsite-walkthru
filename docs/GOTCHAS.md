@@ -1225,3 +1225,123 @@ message, and that is not a style preference: `waitFor` runs its callback before
 it starts polling, so an absence that is already true resolves in the first
 tick, before a deadline can paint anything. A mutation battery deleted the whole
 waiting mechanism and every one of those tests stayed green.
+
+## The walkthrough shares its report's folder
+
+There is no separate video folder. `DROPBOX_ROOT_FOLDER` is the destination for
+PDF delivery, the destination for walkthrough archiving, and the containment
+anchor the retention purge compares recorded paths against.
+
+That single value is deliberate. Both would be typed by hand into the Render
+dashboard, because the blueprint has never synced, and two hand-typed values
+that have to agree eventually will not: one mistyped character would file
+footage into a different tree with every layer reporting success, which is
+exactly the failure `ensureFolder` plus a 200 from `finish` cannot show you.
+Deriving one from the other removes the divergence instead of guarding it.
+
+The price is that changing it does three things, and only one of them is loud.
+PDF delivery relocates to the new tree on the next tick, by design. Archiving
+follows. And every walkthrough already archived under the old name is now
+outside the configured folder: if EVERY expired row is, the pass deletes nothing
+and logs that the folder has moved; if only SOME are, those are skipped and
+named and the rest are still purged. Either way the files under the old name
+need moving with it or removing by hand, because nothing will find them again.
+`render.yaml` carries this on the key itself.
+
+### The guard that was deleted, and what actually replaced it
+
+`describeFolderCollision` refused to arm the archiver when the video folder
+equalled `DROPBOX_ROOT_FOLDER`, sat inside it, or contained it. Its stated
+reason was that a general contractor reads the reports folder. Marcus retired
+that premise on 2026-09-01: the video and the report were always meant to land
+together, and nobody sends the folder link to the GC.
+
+**The evidence for that is not the absence of share links, and reaching for that
+one is a measurement of the wrong object.** `dropbox-folder-link.ts` and the
+delivery panel ship a live feature that asks Dropbox for a link to that very
+folder, on demand, for every report that was ever delivered. Links there are not
+absent; the product mints them.
+
+What holds is the other half: every link this product creates passes
+`settings: { audience: "team", access: "viewer" }`, and the account has no
+external members, so a minted link cannot reach a general contractor. Both
+halves of that are a Dropbox configuration the client administers, not a code
+guard, and nothing here would notice an admin adding an external member.
+
+### `isWalkthroughFilename` is the boundary that replaced it
+
+Deleting the collision guard cost the purge its second, independent reason to
+believe a row was safe to act on. "Inside the configured folder" used to mean a
+report PDF was unreachable; it no longer excludes anything within that tree, so
+the id fence would have been carrying the whole load. `walkthrough_archives` has
+no foreign keys, so "the pass only reads that table" is provenance, not a
+boundary.
+
+So the check moved to the axis a folder change cannot move.
+`walkthroughRelativePath` always ends `-walkthrough`, plus an extension only
+when `videoExtensionOf` recognised one, so BOTH the extensionless and the
+`.mov`/`.mp4` forms are real output. `dropboxRelativePdfPath` always ends
+`.pdf`, and `pdf` is not a key of `VIDEO_EXTENSION_MIME_TYPES`.
+
+Three things about it are load-bearing:
+
+- **It is asked BESIDE containment, never instead of it.** Neither implies the
+  other: `/Elsewhere/site-4/site-report-7-walkthrough.mp4` has a perfect
+  filename and points nowhere near the configured folder.
+- **Its failures are counted separately from `strays`.** A stray means the
+  configuration moved and sends a reader to a dashboard value; a malformed row
+  means the row is wrong and sends them to the database. One message covering
+  both would send half the readers to the wrong place. `folderMismatch` is still
+  decided on containment alone, before the filename filter runs, so a population
+  that is entirely inside the right folder and entirely corrupt cannot report
+  that the folder moved.
+- **It lives in JavaScript rather than in `expiredArchiveQuery`**, against this
+  module's own rule that a refusal knowable from a row belongs in the SQL. A
+  Postgres spelling of the extension set would be a second hand-written rule
+  that has to agree with the first, and this repository has already had such a
+  pair disagree: `btrim` strips spaces, `trim` strips tabs and unicode spaces,
+  and a tab-only revision passed one and was refused by the other. What makes
+  the JavaScript placement affordable is the gap the module already relies on
+  for strays, `MAX_ROWS_READ_PER_PASS` of 5000 against `MAX_DELETES_PER_PASS` of
+  500, so rows refused after selection do not starve the valid rows behind them.
+
+It is a corruption tripwire, not proof of provenance. It says the path was never
+shaped by the archiver; only `dropbox_id` plus `parent_rev` says the object at
+that id is still the file the row meant.
+
+### Two things co-location does NOT survive
+
+**A report moved to another jobsite leaves its walkthrough behind.**
+`PATCH /reports/:reportId/project` deletes the `report_dropbox_syncs` row so the
+PDF is re-delivered into the new folder, and updates `reports.project_id` and
+`report_jobs.project_id`. It never touches `walkthrough_archives`. Co-location
+is therefore a property of where a report was BUILT, not of where it currently
+belongs. Re-filing would need a Dropbox move, which is a network call that
+cannot happen inside that route's transaction.
+
+**Archiving can be on while PDF delivery is off.** `startDropboxSync` refuses on
+a missing or invalid `DROPBOX_SYNC_EPOCH`, and `index.ts` discards that result
+before starting the archiver, so a walkthrough can land in a jobsite folder that
+is receiving no PDFs. Accepted rather than prevented: the PDF arrives in that
+same folder once the epoch is fixed, so co-location is reached late rather than
+lost, and making the archiver depend on the sweeper boot would let one mistyped
+epoch silently disable archiving too.
+
+**A project renamed in the five minutes after a report is built splits the two
+apart.** The walkthrough path is computed at job finalise. The PDF path is
+computed and frozen at FIRST DELIVERY, which is at least `SYNC_QUIET_PERIOD_MS`
+later, from `projects.name` as it reads then. `PATCH /projects/:projectId`
+updates the name and touches nothing else. So a project manager fixing a typo in
+the jobsite name while reading the report they just generated puts the video
+under the old slug and the PDF under the new one. Every guard passes: both are
+inside the configured folder, both have well-formed filenames, and
+`walkthrough_archives.dropbox_path` is frozen. Nothing logs it.
+
+This is the same class as the move route above, and more likely, because the
+window is exactly when a PM is looking at the report. It is not closed here. The
+real fix is one frozen folder segment that both writers read, rather than one
+computed twice at two different times, and that needs the archive to reach a row
+the delivery sweeper has not created yet. Worth knowing when verifying by hand:
+a check that generates one report and looks at the folder immediately cannot see
+this, so do not rename a project between generating a test report and its
+delivery.

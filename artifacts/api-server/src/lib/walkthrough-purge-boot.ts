@@ -51,6 +51,7 @@ function idlePass(): PurgeResult {
     unfenced: 0,
     rowFailures: [],
     strays: [],
+    malformed: [],
     folderMismatch: false,
     stoppedEarly: false,
     lostMarks: 0,
@@ -97,12 +98,11 @@ export interface WalkthroughPurgeBootDeps {
  * getting it wrong.
  *
  * IT DOES NOT NAME A VARIABLE IT CANNOT SEE. An earlier version gave every off
- * state the reason "DROPBOX_VIDEO_FOLDER is not set", which is one of four
- * reasons `startWalkthroughArchive` can refuse: a folder naming the top level,
- * missing credentials, and a collision with the report folder all leave the
- * same two registrations null with the variable very much set. That boot logs
- * the actual reason one line above this one, so this line points at it rather
- * than guessing.
+ * state one hardcoded reason, naming the archive switch. That is one of the
+ * ways `startWalkthroughArchive` can refuse: a root naming the top level of the
+ * account and missing credentials both leave the same two registrations null
+ * with the switch very much on. That boot logs the actual reason one line above
+ * this one, so this line points at it rather than guessing.
  */
 export function announceState(
   log: Pick<typeof logger, "info" | "warn" | "error">,
@@ -259,7 +259,7 @@ export function reportPass(
     // it MEANT, which is that retention has stopped running entirely.
     log.error(
       {},
-      "no walkthrough was purged because the configured video folder does not match what the archive rows record; retention is not running until the two agree",
+      "no walkthrough was purged because DROPBOX_ROOT_FOLDER does not match what the archive rows record; retention is not running until the two agree",
     );
   }
 
@@ -290,7 +290,28 @@ export function reportPass(
         strays: result.strays.slice(0, MAX_NAMED_PATHS),
         strayTotal: result.strays.length,
       },
-      "archived walkthroughs are recorded outside the configured video folder and were skipped; nothing will ever purge them until somebody looks at those rows",
+      "archived walkthroughs are recorded outside DROPBOX_ROOT_FOLDER and were skipped; nothing will ever purge them until somebody looks at those rows",
+    );
+  }
+
+  // ITS OWN LINE, never merged with the strays one. A stray says the folder
+  // moved and sends a reader to a dashboard value; this says a ROW is wrong and
+  // sends them to the database. One sentence covering both would send half the
+  // readers to the wrong place.
+  //
+  // IT CLAIMS NOTHING ABOUT THE FOLDER. This message used to say the rows were
+  // "inside the configured folder" and that "the configuration is fine", which
+  // was true only while the filename test ran after the containment test. It
+  // runs first now, so a row counted here may ALSO be outside the folder, and
+  // telling an operator the configuration is fine could be the opposite of what
+  // is wrong. A stray line fires separately when there is evidence for that.
+  if (result.malformed.length > 0) {
+    log.error(
+      {
+        malformed: result.malformed.slice(0, MAX_NAMED_PATHS),
+        malformedTotal: result.malformed.length,
+      },
+      "archived walkthrough rows name files the archiver could not have written, and were skipped; those rows need looking at whatever else this pass reports",
     );
   }
 

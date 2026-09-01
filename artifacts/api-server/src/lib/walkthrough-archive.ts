@@ -13,6 +13,7 @@ import type { WalkthroughUploadResult } from "./dropbox-client";
 import { MAX_SLUG_SEGMENT, slugifyProjectName } from "./report-filenames";
 import { containedIn } from "./report-artifacts";
 import { VIDEOS_DIR } from "./storage-paths";
+import { captureJobError } from "./observability";
 import { logger } from "./logger";
 
 /**
@@ -147,38 +148,122 @@ export function normaliseDropboxFolder(value: string): string {
 }
 
 /**
- * Refuse a video destination that collides with the report destination.
+ * The whole tail every walkthrough filename carries, and nothing else this
+ * product writes to Dropbox does.
  *
- * BOTH ARE HAND-TYPED INTO THE RENDER DASHBOARD, because the blueprint has never
- * synced, so a copy-paste that leaves them equal, or that nests one inside the
- * other, is the expected mistake rather than an exotic one. What it would do is
- * file 500MB walkthroughs into the folders a general contractor reads, beside
- * the reports, with every layer reporting success: `ensureFolder` creates the
- * tree, `finish` returns 200, and the recorded path matches what was asked for.
+ * `walkthroughRelativePath` below builds `<slug>-report-<id>-walkthrough`, or
+ * `report-<id>-walkthrough` when the slug is empty, and then appends an
+ * extension only when `videoExtensionOf` recognised one. So BOTH the
+ * extensionless and the `.mov`/`.mp4` forms are real output and this has to
+ * accept both. `dropboxRelativePdfPath`, the only other generator pointed at
+ * this account, always ends `.pdf`, and `pdf` is not a key of
+ * `VIDEO_EXTENSION_MIME_TYPES`, so no PDF can satisfy it.
  *
- * PREFIX IN BOTH DIRECTIONS, not just equality, and not a bare `startsWith`.
- * `/Reports` is not a parent of `/ReportsArchive`, so the comparison is on whole
- * segments. Equality is checked separately so the message can say which mistake
- * was made.
+ * IT REQUIRES THE REPORT ID, NOT MERELY THE WORD. An earlier version tested
+ * `endsWith("-walkthrough")`, which is a weaker rule than the emitter's and let
+ * three shapes through that the emitter cannot produce: a bare `-walkthrough`
+ * with no stem, `x.pdf-walkthrough`, and a FOLDER named `<anything>-walkthrough`.
+ * The last one is the one that mattered. `files/delete_v2` is recursive on a
+ * folder, so a row whose id named such a folder would have taken the whole
+ * jobsite folder, the delivered report with it. Requiring `report-<digits>-`
+ * costs nothing (every real name has it) and closes all three.
  */
-export function describeFolderCollision(
-  reportFolder: string,
-  videoFolder: string,
-): string | null {
-  const reports = normaliseDropboxFolder(reportFolder);
-  const videos = normaliseDropboxFolder(videoFolder);
+const WALKTHROUGH_STEM_PATTERN = /(^|-)report-\d+-walkthrough$/;
 
-  if (reports === "" || videos === "") return null;
-  if (reports === videos) {
-    return "DROPBOX_VIDEO_FOLDER is the same folder as DROPBOX_ROOT_FOLDER, so walkthrough videos would be written among the reports the general contractor reads";
-  }
-  if (videos.startsWith(`${reports}/`)) {
-    return "DROPBOX_VIDEO_FOLDER is inside DROPBOX_ROOT_FOLDER, so walkthrough videos would be written among the reports the general contractor reads";
-  }
-  if (reports.startsWith(`${videos}/`)) {
-    return "DROPBOX_ROOT_FOLDER is inside DROPBOX_VIDEO_FOLDER, so the reports the general contractor reads would sit among the walkthrough videos";
-  }
-  return null;
+/**
+ * Whether a recorded Dropbox path names something the archiver wrote.
+ *
+ * WHAT THIS IS FOR, said exactly. The retention purge is the only code in the
+ * product that deletes from the client's account, and it used to have two
+ * independent reasons to believe a row was safe to act on: the id fence, and the
+ * fact that the video folder could not contain a report. The second one is gone,
+ * because the walkthrough now lives in the reports folder on purpose, and
+ * "inside the configured folder" therefore excludes nothing it used to exclude.
+ *
+ * So the boundary moves to the axis that did NOT move. A path's FOLDER is now
+ * shared; a path's FILENAME still tells the two generators apart, and it does so
+ * no matter where the client moves their folders next.
+ *
+ * IT IS A CORRUPTION TRIPWIRE, NOT PROOF OF PROVENANCE, and the difference
+ * matters enough to say. `walkthrough_archives` has no foreign keys, so a row
+ * can name anything; this rejects a row whose path was never shaped by
+ * `walkthroughRelativePath`, which is the realistic corruption, and it cannot
+ * tell you that the Dropbox object at that id is still the file the row meant.
+ * Only `dropbox_id` plus `parent_rev` answers that, and both are still required.
+ *
+ * IT IS CHECKED BESIDE CONTAINMENT, NEVER INSTEAD OF IT. The two answer
+ * different questions and neither implies the other:
+ * `/Elsewhere/site-4/site-report-7-walkthrough.mp4` has a perfect filename and
+ * points nowhere near the configured folder. Containment says WHERE, this says
+ * WHAT, and the pass counts and reports them separately so a corrupt row can
+ * never be logged as the folder having moved.
+ *
+ * IT IS EXPRESSED HERE AND NOT IN THE SQL, deliberately, against this module's
+ * own general rule that a refusal knowable from a row belongs in the query. The
+ * extension set lives in `@workspace/video-upload` and is the single closure
+ * that keeps `.mkv` out rather than mapped to a container it is not; a Postgres
+ * regex spelling of it would be a second hand-written rule that must agree with
+ * the first, and this repository has already had a pair like that disagree
+ * (`btrim` strips spaces, `trim` strips tabs, and a tab-only revision passed one
+ * and was refused by the other). What makes a JavaScript refusal affordable here
+ * is the gap the module already relies on for strays: the read window is ten
+ * times the delete window, so refused rows do not starve the valid rows behind
+ * them.
+ *
+ * THAT GAP IS A CUSHION, NOT A PROOF, and an earlier version of this sentence
+ * claimed more. The read is `MAX_ROWS_READ_PER_PASS` rows ordered oldest first,
+ * and a refusal in code neither marks nor advances past a row, so once refused
+ * rows FILL the read window the valid rows behind them are unreachable on every
+ * tick for ever. The bound is therefore the window, not the ratio: it takes five
+ * thousand corrupt rows to starve the pass, against a population of roughly a
+ * hundred a year, so the table would have to be almost entirely corrupt. That is
+ * the honest statement of the limit, and it is the price of not writing this
+ * grammar twice.
+ */
+export function isWalkthroughFilename(dropboxPath: string): boolean {
+  // NFC FIRST, the same rule and the same reason as `normaliseDropboxFolder`
+  // below, which this function used to skip. Dropbox normalises to NFC, and
+  // without it U+212A KELVIN SIGN lower-cases to `k`, so `x-wal<U+212A>through`
+  // satisfied a case-folded suffix test while being a different file to Dropbox
+  // and to a person reading the folder. NFC folds that singleton to `K` before
+  // anything else looks at it.
+  const normalised = dropboxPath.normalize("NFC");
+  // TRIMMED, because `videoExtensionOf` trims before matching and this slices
+  // by the length of what it returns. Reading two different strings meant a
+  // trailing space cut `mov ` off `x-walkthrough.mov `, leaving the dot on the
+  // stem. It failed closed, which is why it was only ever a refusal of a real
+  // archive rather than an acceptance, but two functions in one file disagreeing
+  // about what the string is guarantees nothing about the direction.
+  // NO `if (name === "") return false` HERE. There used to be, and a mutation
+  // battery deleted it with every test still green, because the pattern below
+  // rejects the empty string on its own. A guard line that cannot be made to
+  // fail is not a guard, it is a comment that looks like one, and the test for
+  // the empty leaf is honest about testing the outcome rather than that line.
+  const name = normalised.slice(normalised.lastIndexOf("/") + 1).trim();
+  // The extension is stripped through the SAME closure that put it there, so
+  // the accepted set cannot drift from the emitted set. A name with a dot whose
+  // extension is not a known video extension keeps the dot, and then fails the
+  // pattern below rather than being quietly accepted.
+  const extension = videoExtensionOf(name);
+  const stem =
+    extension === null ? name : name.slice(0, -(extension.length + 1));
+  // ANCHORED ON THE WHOLE TAIL, never a `includes`. A guard written as a search
+  // for something good is satisfied by any value that merely contains it, so
+  // `report-7-walkthrough-notes.pdf` would pass a containment-style test.
+  //
+  // CASE FOLDED, for the reason `normaliseDropboxFolder` folds it below: Dropbox
+  // is case-insensitive, so a difference in case is not a difference in file.
+  //
+  // An earlier version of this comment said "no test can make it fail", and a
+  // mutation battery proved that wrong by deleting the fold and surviving. The
+  // function is EXPORTED and takes a string, so an upper-cased name reaches it
+  // directly whatever the emitter does; it is now pinned that way. What is true
+  // is only that `walkthroughRelativePath` cannot produce one, because it
+  // lower-cases the slug and `videoExtensionOf` lower-cases the extension. A
+  // path re-recorded from Dropbox's own `path_display` carries the original
+  // case, and without the fold that would be a real archive refused for ever,
+  // silently.
+  return WALKTHROUGH_STEM_PATTERN.test(stem.toLowerCase());
 }
 
 /**
@@ -400,6 +485,15 @@ export async function archiveWalkthrough(
         },
         "a walkthrough reached the client's Dropbox but could not be recorded; the file is there and nothing else names it",
       );
+      // SENT TO SENTRY, not only logged, and this is the one branch here that
+      // earns it. Everywhere else a failure means the footage was not archived,
+      // which is a bounded loss the module's docblock argues for accepting. This
+      // branch means the bytes ARE in the client's account under a path no row
+      // names, so nothing automated will ever remove them, and the realistic
+      // cause is a Postgres blip that hits every finished report at once. A
+      // grep-only trace of a correlated class of orphans in the client's storage
+      // is not a trace.
+      captureJobError(err, "walkthrough_archive_record", subject.jobId);
       return "failed";
     }
 

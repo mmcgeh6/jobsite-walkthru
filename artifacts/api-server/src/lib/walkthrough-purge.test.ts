@@ -24,7 +24,24 @@ const ROOT = '{".tag":"root","root":"3232789171"}';
 
 const silentLog = { warn: () => {}, error: () => {}, info: () => {} };
 
-function row(id: number, name = `clip-${id}`): ExpiredArchive {
+/**
+ * A row whose path is a shape `walkthroughRelativePath` ACTUALLY EMITS.
+ *
+ * It used to be `clip-<id>.mov`, which no generator in this product can
+ * produce, and that was harmless only while the pass looked at the folder
+ * alone. `isWalkthroughFilename` now asks what the row points AT, so a fixture
+ * the archiver could not have written is a fixture the pass correctly refuses,
+ * and every deletion test built on one would be asserting against a code path
+ * production never reaches.
+ *
+ * Worth stating as a falsification test for whoever changes this next: if these
+ * fixtures go back to arbitrary `.mov` names and the suite stays green, the
+ * filename guard has quietly become an extension check.
+ */
+function row(
+  id: number,
+  name = `willow-bend-report-${id}-walkthrough`,
+): ExpiredArchive {
   return {
     id,
     dropboxPath: `${VIDEO_FOLDER}/willow-bend-4/${name}.mov`,
@@ -164,11 +181,24 @@ describe("pathIsInsideVideoFolder", () => {
     ).toBe(true);
   });
 
-  // THE ACCEPTANCE CRITERION. A report PDF must be unreachable, and the sibling
-  // case is the one a bare `startsWith` gets wrong.
+  /**
+   * WHAT THIS BLOCK STILL PROVES, and what it stopped proving.
+   *
+   * It is a check on LOCATION: a sibling folder with a shared prefix, a
+   * traversal, an empty segment. The prefix case is the one a bare `startsWith`
+   * gets wrong and is the reason this is written on whole segments.
+   *
+   * It is NOT what keeps a report PDF unreachable any more, and the comment
+   * here used to say it was. Once the walkthrough shares the reports folder on
+   * purpose, a PDF inside that folder passes every case below. The `/Site
+   * Visits/...` row survives only because it names a DIFFERENT folder from
+   * `VIDEO_FOLDER`, which is a fact about these two literals rather than about
+   * production. `isWalkthroughFilename` is what refuses a PDF now, and the case
+   * that exercises it lives with the pass, where the two checks meet.
+   */
   it.each([
     ["a sibling folder with a shared prefix", `${VIDEO_FOLDER}Archive/a.mov`],
-    ["the reports folder", "/Site Visits/willow-4/report-7.pdf"],
+    ["a wholly different folder", "/Site Visits/willow-4/report-7.pdf"],
     ["the folder itself with no leaf", VIDEO_FOLDER],
     ["a traversal out of the folder", `${VIDEO_FOLDER}/../Site Visits/a.pdf`],
     ["a traversal in the middle", `${VIDEO_FOLDER}/a/../../Site Visits/b.pdf`],
@@ -385,9 +415,33 @@ describe("purgeExpiredWalkthroughs", () => {
      * they expect to still exist, and a list that silently stops at the delete
      * limit reads as complete when it is not.
      */
+    /**
+     * THE REHEARSAL LIST IS THE ARTIFACT SOMEBODY READS BEFORE ARMING A DELETE
+     * AGAINST THE CLIENT'S ACCOUNT, so a malformed row appearing on it is worse
+     * than a malformed row being deleted by mistake: it is what talks a person
+     * into arming.
+     *
+     * A mutation battery changed `wouldDelete = ours.map(...)` to
+     * `inside.map(...)` and every test survived, because every disarmed fixture
+     * was entirely valid. This is the case that kills it: a report PDF must not
+     * be printed as something the pass would remove.
+     */
+    it("keeps a malformed row off the list a human reads before arming", async () => {
+      const pdf = `${VIDEO_FOLDER}/willow-bend-4/willow-bend-report-7.pdf`;
+      const d = deps({
+        env: {},
+        selectExpired: async () => [row(1), { ...row(2), dropboxPath: pdf }],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.wouldDelete).toEqual([row(1).dropboxPath]);
+      expect(result.wouldDelete).not.toContain(pdf);
+      expect(result.malformed).toEqual([pdf]);
+      expect(d.deleteFile).not.toHaveBeenCalled();
+    });
+
     it("names every row it would take, past the delete limit", async () => {
       const many = Array.from({ length: MAX_DELETES_PER_PASS + 25 }, (_, i) =>
-        row(i + 1, `clip-${i}`),
+        row(i + 1, `willow-bend-report-${i}-walkthrough`),
       );
       const d = deps({ env: {}, selectExpired: async () => many });
       const result = await purgeExpiredWalkthroughs(d);
@@ -400,7 +454,7 @@ describe("purgeExpiredWalkthroughs", () => {
     // cap entirely and no test would have noticed.
     it("still bounds how many an armed pass deletes", async () => {
       const many = Array.from({ length: MAX_DELETES_PER_PASS + 25 }, (_, i) =>
-        row(i + 1, `clip-${i}`),
+        row(i + 1, `willow-bend-report-${i}-walkthrough`),
       );
       const d = deps({ selectExpired: async () => many });
       const result = await purgeExpiredWalkthroughs(d);
@@ -436,7 +490,11 @@ describe("purgeExpiredWalkthroughs", () => {
     it("skips a stray row and still purges the valid ones", async () => {
       const d = deps({
         selectExpired: async () => [
-          { ...row(1), dropboxPath: "/Old Videos/willow-4/a.mov" },
+          {
+            ...row(1),
+            dropboxPath:
+              "/Old Videos/willow-bend-4/willow-bend-report-1-walkthrough.mov",
+          },
           row(2),
           row(3),
         ],
@@ -444,7 +502,9 @@ describe("purgeExpiredWalkthroughs", () => {
       const result = await purgeExpiredWalkthroughs(d);
 
       expect(result.folderMismatch).toBe(false);
-      expect(result.strays).toEqual(["/Old Videos/willow-4/a.mov"]);
+      expect(result.strays).toEqual([
+        "/Old Videos/willow-bend-4/willow-bend-report-1-walkthrough.mov",
+      ]);
       expect(result.deleted).toEqual([row(2).dropboxPath, row(3).dropboxPath]);
       expect(d.deleteFile).toHaveBeenCalledTimes(2);
       // The stray is never stamped: nothing was deleted for it.
@@ -462,7 +522,7 @@ describe("purgeExpiredWalkthroughs", () => {
     it("does not let strays consume the delete budget", async () => {
       const strays = Array.from({ length: 5 }, (_, i) => ({
         ...row(100 + i),
-        dropboxPath: `/Old Videos/x-${i}.mov`,
+        dropboxPath: `/Old Videos/willow-bend-4/willow-bend-report-${i}-walkthrough.mov`,
       }));
       const d = deps({
         selectExpired: async () => [...strays, row(1), row(2)],
@@ -486,8 +546,16 @@ describe("purgeExpiredWalkthroughs", () => {
     it("deletes nothing when every row sits outside the configured folder", async () => {
       const d = deps({
         selectExpired: async () => [
-          { ...row(1), dropboxPath: "/Old Videos/willow-4/a.mov" },
-          { ...row(2), dropboxPath: "/Old Videos/willow-4/b.mov" },
+          {
+            ...row(1),
+            dropboxPath:
+              "/Old Videos/willow-bend-4/willow-bend-report-1-walkthrough.mov",
+          },
+          {
+            ...row(2),
+            dropboxPath:
+              "/Old Videos/willow-bend-4/willow-bend-report-2-walkthrough.mov",
+          },
         ],
       });
       const result = await purgeExpiredWalkthroughs(d);
@@ -506,19 +574,101 @@ describe("purgeExpiredWalkthroughs", () => {
       expect(result.folderMismatch).toBe(false);
     });
 
-    // A report PDF among the rows is a stray, never something to delete. The
-    // check must look at every row rather than the head of the window.
-    it("never deletes a row that names the reports folder", async () => {
+    /**
+     * A REPORT PDF IS NEVER DELETED, and this test is the acceptance criterion
+     * for the guard that replaced the folder collision refusal.
+     *
+     * THE PDF IS INSIDE `VIDEO_FOLDER`, and that placement is the entire test.
+     * An earlier version put it at `/Site Visits/...` while the configured
+     * folder was `/Site Visit Videos`, so containment refused it before the
+     * filename was ever consulted: the assertion passed, and would have gone on
+     * passing after the containment check stopped excluding reports. Now that
+     * the walkthrough shares the reports folder on purpose, the only placement
+     * that exercises anything is the one production would actually produce.
+     *
+     * It lands in `malformed`, not `strays`. The row is exactly where it should
+     * be and is the wrong thing; saying "outside the configured folder" about it
+     * would send a reader to correct a dashboard value that is perfectly right.
+     */
+    it("never deletes a report PDF sitting in the same jobsite folder", async () => {
+      const pdf = `${VIDEO_FOLDER}/willow-bend-4/willow-bend-report-7.pdf`;
+      const d = deps({
+        selectExpired: async () => [row(1), { ...row(2), dropboxPath: pdf }],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.malformed).toEqual([pdf]);
+      expect(result.strays).toEqual([]);
+      expect(result.folderMismatch).toBe(false);
+      expect(d.deleteFile).toHaveBeenCalledTimes(1);
+      expect(d.deleteFile.mock.calls[0]![0]).toBe(row(1).dropboxId);
+    });
+
+    /**
+     * THE TWO REFUSALS ARE COUNTED APART, because they call for opposite fixes.
+     * A stray means somebody moved the configured folder; a malformed row means
+     * the row is wrong and the folder is fine. One pass can see both, and
+     * folding either into the other would make the log lie about half of them.
+     */
+    it("tells a stray apart from a malformed row in one pass", async () => {
+      const stray =
+        "/Old Videos/willow-bend-4/willow-bend-report-3-walkthrough.mov";
+      const malformed = `${VIDEO_FOLDER}/willow-bend-4/notes.txt`;
       const d = deps({
         selectExpired: async () => [
           row(1),
-          { ...row(2), dropboxPath: "/Site Visits/willow-4/report-7.pdf" },
+          { ...row(2), dropboxPath: stray },
+          { ...row(3), dropboxPath: malformed },
         ],
       });
       const result = await purgeExpiredWalkthroughs(d);
-      expect(result.strays).toEqual(["/Site Visits/willow-4/report-7.pdf"]);
+      expect(result.strays).toEqual([stray]);
+      expect(result.malformed).toEqual([malformed]);
       expect(d.deleteFile).toHaveBeenCalledTimes(1);
       expect(d.deleteFile.mock.calls[0]![0]).toBe(row(1).dropboxId);
+    });
+
+    /**
+     * A ROW THAT IS WRONG ON BOTH AXES IS COUNTED ONCE, AS MALFORMED, and this
+     * pins which one wins because the answer is not obvious and the wrong
+     * reading is dangerous.
+     *
+     * The filename test runs first, so a badly named row outside the folder
+     * never reaches `strays`. That is deliberate: a stray is evidence the
+     * configuration moved, and a row the archiver could not have written is no
+     * evidence of anything about the folder. The cost of getting it backwards is
+     * an operator told the configuration is fine when the folder really did
+     * move, which is why the log line for this state claims nothing about it.
+     */
+    it("counts a row that is both misplaced and misnamed as malformed only", async () => {
+      const both = "/Old Videos/willow-bend-4/notes.txt";
+      const d = deps({
+        selectExpired: async () => [row(1), { ...row(2), dropboxPath: both }],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.malformed).toEqual([both]);
+      expect(result.strays).toEqual([]);
+      expect(result.folderMismatch).toBe(false);
+      expect(d.deleteFile).toHaveBeenCalledTimes(1);
+    });
+
+    /**
+     * `folderMismatch` STAYS A STATEMENT ABOUT THE FOLDER. Every row here is
+     * inside the configured folder and every one of them is corrupt, so the
+     * configuration is not what moved. Deciding the mismatch after the filename
+     * filter instead of before it would report that the folder had moved and
+     * send somebody to edit a correct dashboard value.
+     */
+    it("does not call it a moved folder when every row is malformed but present", async () => {
+      const d = deps({
+        selectExpired: async () => [
+          { ...row(1), dropboxPath: `${VIDEO_FOLDER}/willow-bend-4/a.txt` },
+          { ...row(2), dropboxPath: `${VIDEO_FOLDER}/willow-bend-4/b.pdf` },
+        ],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.folderMismatch).toBe(false);
+      expect(result.malformed).toHaveLength(2);
+      expect(d.deleteFile).not.toHaveBeenCalled();
     });
 
     // A POSITIVE CONTROL: the same shape, in the folder, does get deleted. A
