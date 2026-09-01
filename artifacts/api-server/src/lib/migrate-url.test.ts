@@ -402,11 +402,11 @@ describe("the runner's source", () => {
   it("latches a cancellation so an ignored signal cannot report success", () => {
     expect(code).toMatch(/cancelledBy\s*=\s*sig/);
     expect(code).toMatch(/if\s*\(cancelledBy\s*!==\s*null\)/);
-    // The failure branch must come BEFORE the exit code is taken from the child.
-    const latch = code.indexOf("cancelledBy !== null");
-    const exit = code.indexOf("process.exitCode = code");
-    expect(latch).toBeGreaterThan(-1);
-    expect(exit).toBeGreaterThan(latch);
+    // NOT an ordering assertion. An earlier version pinned this branch as
+    // coming before the exit code is read, and a battery showed that ordering
+    // is not load-bearing: `fail` throws into the top-level catch, which sets
+    // exitCode 1 either way, so the mutant that moved it still behaved
+    // correctly. Pinning it scored inert code as protected.
   });
 
   /**
@@ -419,9 +419,13 @@ describe("the runner's source", () => {
   });
 
   /**
-   * `kill` throws on a reaped pid, and the close event can land first.
+   * Belt and braces, and labelled as such rather than as a defence. Measured on
+   * Node 22: `child.kill()` on a reaped pid RETURNS FALSE, it does not throw,
+   * so this guard is inert for the case its first docblock claimed. It is kept
+   * because killing a process this one no longer owns can still raise EPERM,
+   * and the cost is two lines.
    */
-  it("survives killing a child that is already gone", () => {
+  it("does not let a failed kill escape the relay", () => {
     expect(code).toMatch(/try\s*\{\s*child\.kill\(sig\);\s*\}\s*catch/);
   });
 

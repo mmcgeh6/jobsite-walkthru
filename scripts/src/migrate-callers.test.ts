@@ -163,10 +163,39 @@ describe("every caller of the migration command", () => {
     },
   );
 
+  /**
+   * THE TWO DIRECTIONS DO NOT SHARE AN INSTRUMENT, and trying to make them was
+   * how this check failed open three separate times.
+   *
+   * Comment awareness exists so a PGlite caller's EXPLANATION of the opt-out
+   * does not count as setting it. A real-database caller has no such need: it
+   * may not set the opt-out in any form, so there is nothing for comment
+   * stripping to buy here and it only ever created holes. Each fix moved the
+   * hole rather than closing it, all three measured:
+   *
+   *   raw text            -> a comment mentioning the name satisfied it
+   *   whole comment LINES -> a trailing comment after real code satisfied it
+   *   first marker wins   -> `postgres://` in a URL read as a comment marker,
+   *                          so a REAL setting looked commented out
+   *   skip quoted strings -> closed that only for a QUOTED url. The ordinary
+   *                          shell spelling is unquoted:
+   *                            DATABASE_URL=postgres://h/db OPT=off pnpm ...
+   *                          and an unquoted `#` in a password does the same.
+   *
+   * So this side reads the file RAW and looks for an assignment of the opt-out
+   * to anything. A line of prose that happens to spell out an assignment trips
+   * it, which is a false alarm rather than a false pass, and the remedy is to
+   * reword the prose. That direction is the safe one to be wrong in.
+   */
+  const ASSIGNS_OPT_OUT = new RegExp(
+    `${OPT_OUT}\\s*[:=]\\s*["'\`]?[A-Za-z0-9_-]`,
+  );
+
   it.each(REAL_POSTGRES_CALLERS)(
     "%s runs against a real database, so it must NOT switch the refusal off",
     (file) => {
-      expect(settingLines(file)).toEqual([]);
+      const raw = readFileSync(path.join(REPO_ROOT, file), "utf8");
+      expect(raw).not.toMatch(ASSIGNS_OPT_OUT);
     },
   );
 
