@@ -170,10 +170,14 @@ export const reportJobsTable = pgTable(
     // drizzle mapper, so no database clock enters the question.
     //
     // The columns below are NOT the same story, and an earlier version of this
-    // note claimed they were. `created_at` and `updated_at` both default to
-    // `now()` and the only INSERT supplies neither, so `created_at` is written
-    // by Postgres and never by JS, and `updated_at` is written by Postgres
-    // once and by JS afterwards. Nothing compares either to THIS column. The
+    // note claimed they were. `created_at` and `updated_at` both take their
+    // default from `DB_NOW_NAIVE`, which is the database clock cast to UTC,
+    // and the only INSERT supplies neither, so `created_at` is written by
+    // Postgres and never by JS, and `updated_at` is written by Postgres once
+    // and by JS afterwards. Those two agree because the JS side sends
+    // `toISOString()`, which is the same UTC-naive convention arrived at from
+    // the other side; a bare `now()` is what would break it, and nothing may
+    // write one. Nothing compares either to THIS column. The
     // claim query orders by `created_at` while gating on `not_before`, which
     // is two clocks in one statement doing two unrelated jobs; keep it that
     // way rather than letting a comparison grow between them.

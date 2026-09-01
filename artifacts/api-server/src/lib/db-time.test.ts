@@ -151,18 +151,98 @@ export function sqlTexts(source: string): { text: string; line: number }[] {
 }
 
 /**
- * SQL with SQL's own comments removed.
+ * SQL with its own comments removed, and its string literals emptied.
  *
  * Postgres has two comment forms and prose in either of them is not a
- * statement. Reporting `` sql`select 1 /* now() *' + '/` `` would be a false
- * positive of exactly the kind that gets a guard deleted.
+ * statement, so reporting one would be a false positive of exactly the kind
+ * that gets a guard deleted.
+ *
+ * LITERAL-AWARE, and that half is a false NEGATIVE this had until review found
+ * it. A comment marker can sit inside a string: `select '--x', now()` begins no
+ * comment at all, and a line-wise strip took everything after the quote,
+ * carrying a real violation away with it and reporting clean. So a marker only
+ * opens a comment outside a literal, and a doubled quote is Postgres escaping
+ * one rather than closing it.
+ *
+ * A literal's content is KEPT and its RANGE returned, rather than blanked,
+ * because the permitted spelling contains one: blanking turned
+ * `(now() AT TIME ZONE 'UTC')` into `(now() AT TIME ZONE '')`, which stopped
+ * matching, so every correct write in the repository was reported. The caller
+ * drops a match that falls inside a range instead, which closes the mirror
+ * case at no such cost: `select 'now()'` is a string rather than a call.
+ *
+ * Dollar quoting is not handled. `contains no dollar-quoted string` below is
+ * what keeps that a statement about this repository rather than a hope.
  */
-export function stripSqlComments(text: string): string {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .split("\n")
-    .map((line) => line.replace(/--.*$/, ""))
-    .join("\n");
+export function stripSqlComments(text: string): {
+  text: string;
+  literals: [number, number][];
+} {
+  let out = "";
+  const literals: [number, number][] = [];
+  let literalStart = -1;
+  let i = 0;
+  let mode: "code" | "line" | "block" | "'" | '"' = "code";
+  const blank = (c: string) => (c === "\n" ? "\n" : " ");
+
+  while (i < text.length) {
+    const c = text[i]!;
+    const next = text[i + 1];
+    if (mode === "code") {
+      if (c === "-" && next === "-") {
+        mode = "line";
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if (c === "/" && next === "*") {
+        mode = "block";
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        mode = c;
+        literalStart = i + 1;
+      }
+      out += c;
+      i += 1;
+      continue;
+    }
+    if (mode === "line") {
+      if (c === "\n") mode = "code";
+      out += blank(c);
+      i += 1;
+      continue;
+    }
+    if (mode === "block") {
+      if (c === "*" && next === "/") {
+        mode = "code";
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      out += blank(c);
+      i += 1;
+      continue;
+    }
+    // Inside a literal. Postgres escapes a quote by doubling it, so `''` stays
+    // inside rather than closing and reopening.
+    if (c === mode && next === mode) {
+      out += c + c;
+      i += 2;
+      continue;
+    }
+    if (c === mode) {
+      literals.push([literalStart, i]);
+      mode = "code";
+    }
+    out += c;
+    i += 1;
+  }
+  // An unterminated literal still covers everything after it.
+  if (mode === "'" || mode === '"') literals.push([literalStart, text.length]);
+  return { text: out, literals };
 }
 
 /**
@@ -186,24 +266,28 @@ const ALLOWED = [
 ];
 const BARE_NOW = /(?<![A-Za-z0-9_$.])now\s*\(\s*\)/g;
 
-function scanText(text: string): number[] {
+function scanText(text: string, literals: [number, number][] = []): number[] {
   const allowed = new Set<number>();
   for (const pattern of ALLOWED) {
     for (const m of text.matchAll(pattern)) {
       allowed.add(m.index + m[0].indexOf("now("));
     }
   }
+  const inLiteral = (at: number) =>
+    literals.some(([from, to]) => at >= from && at < to);
   return [...text.matchAll(BARE_NOW)]
     .map((m) => m.index)
-    .filter((at) => !allowed.has(at));
+    .filter((at) => !allowed.has(at) && !inLiteral(at));
 }
 
 /** Bare `now()` inside a SQL template, with the line it is on. */
 export function bareNowInSql(source: string): number[] {
   const lines: number[] = [];
   for (const chunk of sqlTexts(source)) {
-    for (const _ of scanText(stripSqlComments(chunk.text)))
+    const stripped = stripSqlComments(chunk.text);
+    for (const _ of scanText(stripped.text, stripped.literals)) {
       lines.push(chunk.line);
+    }
   }
   return lines;
 }
@@ -211,8 +295,8 @@ export function bareNowInSql(source: string): number[] {
 /** Bare `now()` in a migration, whose only comment syntax is `--`. */
 export function bareNowInMigration(source: string): number[] {
   const stripped = stripSqlComments(source);
-  return scanText(stripped).map(
-    (at) => stripped.slice(0, at).split("\n").length,
+  return scanText(stripped.text, stripped.literals).map(
+    (at) => stripped.text.slice(0, at).split("\n").length,
   );
 }
 
@@ -403,7 +487,10 @@ describe("the database clock is written one way", () => {
       (f) => timestampDefaults(readFileSync(f, "utf8")).length,
     );
     expect(perFile.reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(13);
-    expect(perFile.filter((n) => n > 0)).toHaveLength(8);
+    // A FLOOR, not a pin. A new schema file with a timestamp default is
+    // correct code, and failing on it is the mode this file argues against two
+    // hundred lines above.
+    expect(perFile.filter((n) => n > 0).length).toBeGreaterThanOrEqual(8);
   });
 
   it("renders the constant as the UTC-cast clock", () => {
@@ -467,9 +554,40 @@ describe("the scanner reports what it is supposed to", () => {
     expect(bareNowInSql(source)).toEqual([]);
   });
 
-  // The reason comment stripping is a character scanner rather than a regex:
-  // `//` also opens the authority of a URL, and `//.*$` would eat the rest of
-  // this line, taking the violation with it and passing.
+  /**
+   * A COMMENT MARKER INSIDE A SQL STRING LITERAL, which is the false negative
+   * review found: `--` there opens no comment, and stripping line-wise carried
+   * the violation after it away and reported clean.
+   */
+  it.each([
+    ["a quoted line marker", "sql`select '--x', now()`;"],
+    ["a quoted block marker", "sql`select '/*', now()`;"],
+    ["a doubled quote inside one", "sql`select 'it''s --x', now()`;"],
+  ])("does not let %s hide a following violation", (_why, source) => {
+    expect(bareNowInSql(source)).toHaveLength(1);
+  });
+
+  // And the mirror: a literal's content is dropped, so a quoted `now()` is a
+  // string rather than a call.
+  it("does not report now() inside a string literal", () => {
+    expect(bareNowInSql("sql`select 'now()' as label`;")).toEqual([]);
+  });
+
+  /**
+   * The stripper does not understand dollar quoting, which would hide a
+   * violation the same way. This is what keeps that a fact about this
+   * repository rather than a hope: nothing here uses one.
+   */
+  it("scans a corpus that contains no dollar-quoted string", () => {
+    const offenders = SCANNED.filter((f) =>
+      sqlTexts(readFileSync(f, "utf8")).some((c) => c.text.includes("$$")),
+    );
+    expect(offenders).toEqual([]);
+  });
+
+  // A `//` inside a TypeScript string is the compiler's problem, not this
+  // file's, and it gets it right. Kept as a case because a hand-rolled reader
+  // did not, and this is the shape that made it swallow whole files.
   it("does not let a URL in a string hide a following violation", () => {
     expect(
       bareNowInSql('const d = "https://example.com/x"; sql`now()`;'),
