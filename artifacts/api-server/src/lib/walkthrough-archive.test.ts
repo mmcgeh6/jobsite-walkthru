@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import path from "path";
 import fs from "fs/promises";
 import os from "os";
@@ -17,6 +17,12 @@ import {
   MAX_WALKTHROUGH_BYTES,
   VIDEO_EXTENSION_MIME_TYPES,
 } from "@workspace/video-upload";
+
+// MOCKED so the escalation can be asserted at all. Nothing else in
+// `artifacts/api-server/src` mocks this module, so there was no precedent and no
+// coverage: the record-failure branch ran the real `captureJobError` with
+// nothing watching, and deleting the call survived a mutation battery.
+vi.mock("./observability", () => ({ captureJobError: vi.fn() }));
 
 const silentLog = { warn: vi.fn(), info: vi.fn() };
 
@@ -162,8 +168,37 @@ describe("isWalkthroughFilename", () => {
     );
   });
 
-  it("refuses a path with no leaf at all", () => {
-    expect(isWalkthroughFilename("/Site Visits/willow-bend-4/")).toBe(false);
+  // The OUTCOME, not a line. There is deliberately no `name === ""` guard in the
+  // function: a battery deleted one and every test stayed green, because the
+  // pattern rejects the empty string anyway.
+  it.each(["/Site Visits/willow-bend-4/", "/", ""])(
+    "refuses %o, which names no leaf",
+    (p) => {
+      expect(isWalkthroughFilename(p)).toBe(false);
+    },
+  );
+
+  /**
+   * THE CASE FOLD, pinned directly.
+   *
+   * A mutation battery deleted `.toLowerCase()` and every test survived, while
+   * the comment beside it claimed no test could reach it. That was wrong: the
+   * function is exported and takes a string, so an upper-cased name reaches it
+   * whatever the emitter produces. `videoExtensionOf` lower-cases what it
+   * RETURNS, so the stem is sliced correctly and arrives still upper-cased,
+   * which is exactly the input the fold exists for.
+   *
+   * The failure direction is why it matters: without the fold this is a real
+   * archive refused for ever, counted as malformed, never purged.
+   */
+  it.each([
+    "WILLOW-BEND-REPORT-7-WALKTHROUGH.MOV",
+    "Willow-Bend-Report-7-Walkthrough.mov",
+    "willow-bend-REPORT-7-walkthrough",
+  ])("accepts %o, because Dropbox does not distinguish case", (leaf) => {
+    expect(isWalkthroughFilename(`/Site Visits/willow-bend-4/${leaf}`)).toBe(
+      true,
+    );
   });
 
   /**
@@ -546,6 +581,84 @@ describe("archiveWalkthrough", () => {
           },
         ),
       ).resolves.toBe("failed");
+    });
+  });
+
+  /**
+   * THE ONE BRANCH THAT ESCALATES, and the "one" is half the assertion.
+   *
+   * A mutation battery deleted the `captureJobError` call and every test stayed
+   * green: the record-throws path already ran the real function, unmocked, with
+   * nothing asserting it. That is the branch where the bytes ARE in the client's
+   * Dropbox and no row names them, so nothing automated will ever remove them
+   * and a grep is the only trace.
+   *
+   * The NEGATIVE control is what pins the docblock's actual claim. Every other
+   * failure here means the footage was simply not archived, which the module
+   * argues for accepting; sending those to Sentry too would bury the one that
+   * leaves a file behind in a stream of ordinary outage noise.
+   */
+  describe("what reaches Sentry", () => {
+    // SCOPED TO THIS BLOCK, and required rather than tidy: this file has no
+    // global reset, so without it the negative control below would see the
+    // positive one's call and fail for a reason that has nothing to do with the
+    // branch it is testing.
+    beforeEach(async () => {
+      const { captureJobError } = await import("./observability");
+      vi.mocked(captureJobError).mockClear();
+    });
+
+    it("escalates a walkthrough that uploaded and could not be recorded", async () => {
+      const { captureJobError } = await import("./observability");
+      await withVideoFile(async (videoPath) => {
+        await expect(
+          archiveWalkthrough(
+            { jobId: 9, reportId: 7, videoPath, originalFilename: "clip.mp4" },
+            {
+              destination: destinationFor(uploaderSpy([])),
+              readJobsite: async () => ({
+                projectId: 4,
+                projectName: "Willow Bend",
+              }),
+              record: async () => {
+                throw new Error("the insert failed");
+              },
+              log: silentLog,
+            },
+          ),
+        ).resolves.toBe("failed");
+      });
+      expect(captureJobError).toHaveBeenCalledWith(
+        expect.any(Error),
+        "walkthrough_archive_record",
+        9,
+      );
+    });
+
+    it("does NOT escalate an upload that never reached Dropbox", async () => {
+      const { captureJobError } = await import("./observability");
+      await withVideoFile(async (videoPath) => {
+        await expect(
+          archiveWalkthrough(
+            { jobId: 9, reportId: 7, videoPath, originalFilename: "clip.mp4" },
+            {
+              destination: destinationFor({
+                ensureFolder: vi.fn(async () => {}),
+                uploadLargeFile: vi.fn(async () => {
+                  throw new Error("dropbox is unreachable");
+                }),
+              }),
+              readJobsite: async () => ({
+                projectId: 4,
+                projectName: "Willow Bend",
+              }),
+              record: async () => {},
+              log: silentLog,
+            },
+          ),
+        ).resolves.toBe("failed");
+      });
+      expect(captureJobError).not.toHaveBeenCalled();
     });
   });
 

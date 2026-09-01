@@ -415,6 +415,30 @@ describe("purgeExpiredWalkthroughs", () => {
      * they expect to still exist, and a list that silently stops at the delete
      * limit reads as complete when it is not.
      */
+    /**
+     * THE REHEARSAL LIST IS THE ARTIFACT SOMEBODY READS BEFORE ARMING A DELETE
+     * AGAINST THE CLIENT'S ACCOUNT, so a malformed row appearing on it is worse
+     * than a malformed row being deleted by mistake: it is what talks a person
+     * into arming.
+     *
+     * A mutation battery changed `wouldDelete = ours.map(...)` to
+     * `inside.map(...)` and every test survived, because every disarmed fixture
+     * was entirely valid. This is the case that kills it: a report PDF must not
+     * be printed as something the pass would remove.
+     */
+    it("keeps a malformed row off the list a human reads before arming", async () => {
+      const pdf = `${VIDEO_FOLDER}/willow-bend-4/willow-bend-report-7.pdf`;
+      const d = deps({
+        env: {},
+        selectExpired: async () => [row(1), { ...row(2), dropboxPath: pdf }],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.wouldDelete).toEqual([row(1).dropboxPath]);
+      expect(result.wouldDelete).not.toContain(pdf);
+      expect(result.malformed).toEqual([pdf]);
+      expect(d.deleteFile).not.toHaveBeenCalled();
+    });
+
     it("names every row it would take, past the delete limit", async () => {
       const many = Array.from({ length: MAX_DELETES_PER_PASS + 25 }, (_, i) =>
         row(i + 1, `willow-bend-report-${i}-walkthrough`),
@@ -466,7 +490,11 @@ describe("purgeExpiredWalkthroughs", () => {
     it("skips a stray row and still purges the valid ones", async () => {
       const d = deps({
         selectExpired: async () => [
-          { ...row(1), dropboxPath: "/Old Videos/willow-4/a.mov" },
+          {
+            ...row(1),
+            dropboxPath:
+              "/Old Videos/willow-bend-4/willow-bend-report-1-walkthrough.mov",
+          },
           row(2),
           row(3),
         ],
@@ -474,7 +502,9 @@ describe("purgeExpiredWalkthroughs", () => {
       const result = await purgeExpiredWalkthroughs(d);
 
       expect(result.folderMismatch).toBe(false);
-      expect(result.strays).toEqual(["/Old Videos/willow-4/a.mov"]);
+      expect(result.strays).toEqual([
+        "/Old Videos/willow-bend-4/willow-bend-report-1-walkthrough.mov",
+      ]);
       expect(result.deleted).toEqual([row(2).dropboxPath, row(3).dropboxPath]);
       expect(d.deleteFile).toHaveBeenCalledTimes(2);
       // The stray is never stamped: nothing was deleted for it.
@@ -492,7 +522,7 @@ describe("purgeExpiredWalkthroughs", () => {
     it("does not let strays consume the delete budget", async () => {
       const strays = Array.from({ length: 5 }, (_, i) => ({
         ...row(100 + i),
-        dropboxPath: `/Old Videos/x-${i}.mov`,
+        dropboxPath: `/Old Videos/willow-bend-4/willow-bend-report-${i}-walkthrough.mov`,
       }));
       const d = deps({
         selectExpired: async () => [...strays, row(1), row(2)],
@@ -516,8 +546,16 @@ describe("purgeExpiredWalkthroughs", () => {
     it("deletes nothing when every row sits outside the configured folder", async () => {
       const d = deps({
         selectExpired: async () => [
-          { ...row(1), dropboxPath: "/Old Videos/willow-4/a.mov" },
-          { ...row(2), dropboxPath: "/Old Videos/willow-4/b.mov" },
+          {
+            ...row(1),
+            dropboxPath:
+              "/Old Videos/willow-bend-4/willow-bend-report-1-walkthrough.mov",
+          },
+          {
+            ...row(2),
+            dropboxPath:
+              "/Old Videos/willow-bend-4/willow-bend-report-2-walkthrough.mov",
+          },
         ],
       });
       const result = await purgeExpiredWalkthroughs(d);

@@ -207,8 +207,18 @@ const WALKTHROUGH_STEM_PATTERN = /(^|-)report-\d+-walkthrough$/;
  * (`btrim` strips spaces, `trim` strips tabs, and a tab-only revision passed one
  * and was refused by the other). What makes a JavaScript refusal affordable here
  * is the gap the module already relies on for strays: the read window is ten
- * times the delete window, so rows refused after selection do not starve the
- * valid rows behind them.
+ * times the delete window, so refused rows do not starve the valid rows behind
+ * them.
+ *
+ * THAT GAP IS A CUSHION, NOT A PROOF, and an earlier version of this sentence
+ * claimed more. The read is `MAX_ROWS_READ_PER_PASS` rows ordered oldest first,
+ * and a refusal in code neither marks nor advances past a row, so once refused
+ * rows FILL the read window the valid rows behind them are unreachable on every
+ * tick for ever. The bound is therefore the window, not the ratio: it takes five
+ * thousand corrupt rows to starve the pass, against a population of roughly a
+ * hundred a year, so the table would have to be almost entirely corrupt. That is
+ * the honest statement of the limit, and it is the price of not writing this
+ * grammar twice.
  */
 export function isWalkthroughFilename(dropboxPath: string): boolean {
   // NFC FIRST, the same rule and the same reason as `normaliseDropboxFolder`
@@ -224,8 +234,12 @@ export function isWalkthroughFilename(dropboxPath: string): boolean {
   // stem. It failed closed, which is why it was only ever a refusal of a real
   // archive rather than an acceptance, but two functions in one file disagreeing
   // about what the string is guarantees nothing about the direction.
+  // NO `if (name === "") return false` HERE. There used to be, and a mutation
+  // battery deleted it with every test still green, because the pattern below
+  // rejects the empty string on its own. A guard line that cannot be made to
+  // fail is not a guard, it is a comment that looks like one, and the test for
+  // the empty leaf is honest about testing the outcome rather than that line.
   const name = normalised.slice(normalised.lastIndexOf("/") + 1).trim();
-  if (name === "") return false;
   // The extension is stripped through the SAME closure that put it there, so
   // the accepted set cannot drift from the emitted set. A name with a dot whose
   // extension is not a known video extension keeps the dot, and then fails the
@@ -239,11 +253,16 @@ export function isWalkthroughFilename(dropboxPath: string): boolean {
   //
   // CASE FOLDED, for the reason `normaliseDropboxFolder` folds it below: Dropbox
   // is case-insensitive, so a difference in case is not a difference in file.
-  // Today's emitter lower-cases the slug, so this cannot be reached from
-  // `walkthroughRelativePath` and no test can make it fail. The day anything
-  // re-records a path from Dropbox's own `path_display` it becomes reachable,
-  // and the failure would be a real archive refused for ever rather than
-  // anything loud.
+  //
+  // An earlier version of this comment said "no test can make it fail", and a
+  // mutation battery proved that wrong by deleting the fold and surviving. The
+  // function is EXPORTED and takes a string, so an upper-cased name reaches it
+  // directly whatever the emitter does; it is now pinned that way. What is true
+  // is only that `walkthroughRelativePath` cannot produce one, because it
+  // lower-cases the slug and `videoExtensionOf` lower-cases the extension. A
+  // path re-recorded from Dropbox's own `path_display` carries the original
+  // case, and without the fold that would be a real archive refused for ever,
+  // silently.
   return WALKTHROUGH_STEM_PATTERN.test(stem.toLowerCase());
 }
 

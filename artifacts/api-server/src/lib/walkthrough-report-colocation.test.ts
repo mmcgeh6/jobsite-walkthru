@@ -73,6 +73,16 @@ describe("the walkthrough and its report share one folder", () => {
     },
   );
 
+  /**
+   * DRIVEN THROUGH AN UNRECOGNISED CONTAINER, and that is the whole test.
+   *
+   * A mutation battery deleted `-walkthrough` from the walkthrough stem and not
+   * one of these cases went red, because every fixture passed `clip.mov`: the
+   * names differed by `.mov` against `.pdf` whatever the stem did. An upload
+   * `videoExtensionOf` does not recognise produces a name with NO extension, so
+   * the stem is the only thing keeping the two apart, which is the property this
+   * test claims to hold.
+   */
   it.each(cases)(
     "gives the two artifacts different filenames for %s",
     (_why, projectName) => {
@@ -81,12 +91,16 @@ describe("the walkthrough and its report share one folder", () => {
         7,
         4,
         projectName,
-        "clip.mov",
+        "clip.heic",
       );
+      expect(walkthrough).not.toContain(".");
       expect(walkthrough).not.toBe(pdf);
       expect(walkthrough.slice(walkthrough.indexOf("/"))).not.toBe(
         pdf.slice(pdf.indexOf("/")),
       );
+      // And the extension is not what is doing the work: strip the PDF's and
+      // they must still differ.
+      expect(walkthrough).not.toBe(pdf.replace(/\.pdf$/, ""));
     },
   );
 

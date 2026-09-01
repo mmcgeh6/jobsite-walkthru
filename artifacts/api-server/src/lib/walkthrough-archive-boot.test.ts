@@ -180,8 +180,12 @@ describe("startWalkthroughArchive", () => {
     }
   });
 
-  it("refuses a root folder that names the top level of the account", () => {
-    for (const value of ["/", "///", " / "]) {
+  // `it.each`, not a loop inside one `it`. The log mock is module-level and
+  // cleared in `afterEach`, so a loop shares one mock across three cases and the
+  // first failure hides the other two.
+  it.each(["/", "///", " / "])(
+    "refuses the root folder %o, which names the top level of the account",
+    (value) => {
       const result = startWalkthroughArchive({
         env: {
           ...credentials,
@@ -200,8 +204,8 @@ describe("startWalkthroughArchive", () => {
       // this refusal was deleted outright.
       expect(result.reason).toMatch(/DROPBOX_ROOT_FOLDER names the top level/);
       expect(isWalkthroughArchiveRunning()).toBe(false);
-    }
-  });
+    },
+  );
 
   it("refuses a switch with no root folder behind it, loudly", () => {
     const result = startWalkthroughArchive({

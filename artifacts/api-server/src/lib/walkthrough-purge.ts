@@ -422,31 +422,20 @@ export async function purgeExpiredWalkthroughs(
   // stop was introduced to avoid. They are skipped, counted and named instead,
   // and because the read above is far wider than the delete limit, skipping
   // them does not cost the valid rows behind them their turn.
-  const inside = rows.filter((row) =>
-    pathIsInsideVideoFolder(target.videoFolder, row.dropboxPath),
-  );
-  result.strays = rows
-    .filter((row) => !inside.includes(row))
-    .map((row) => row.dropboxPath);
-
-  // THE FOLDER TEST RUNS BEFORE THE FILENAME TEST, and the order is what keeps
-  // the pass-wide error honest. `folderMismatch` means "the configuration moved
-  // out from under every row", and it is decided on containment alone. Deciding
-  // it after the filename filter would let a population that is entirely inside
-  // the right folder, but entirely corrupt, report that the folder had moved.
-  if (inside.length === 0 && rows.length > 0) {
-    result.folderMismatch = true;
-    log.error(
-      { videoFolder: target.videoFolder, recorded: rows[0]?.dropboxPath },
-      "every archived walkthrough past its retention sits outside DROPBOX_ROOT_FOLDER, so the folder has moved; nothing was purged this pass",
-    );
-    return result;
-  }
-
-  // WHAT THE ROW SAYS IT POINTS AT. Containment answered where; this answers
-  // what, and since the walkthrough now shares a folder with the report it names,
-  // the filename is the only thing left that tells the two generators apart. See
+  // WHAT THE ROW SAYS IT POINTS AT, asked FIRST and asked of every row.
+  //
+  // Containment answers where a row points; this answers what it points at, and
+  // since the walkthrough now shares a folder with the report it names, the
+  // filename is the only thing left that tells the two generators apart. See
   // `isWalkthroughFilename` for why it lives there and not in the SQL.
+  //
+  // IT RUNS BEFORE CONTAINMENT, and that ordering is the fix to a real defect
+  // rather than a preference. It used to run only on rows that were already
+  // inside the folder, so a population that was entirely OUTSIDE was never
+  // filename-checked at all: one expired row at `/Old Root/willow-4/report-7.pdf`
+  // reported "the folder has moved", sending an operator to correct a dashboard
+  // value, when the row's own name proved the archiver never wrote it. A claim
+  // about the FOLDER has to rest on rows that could plausibly be ours.
   //
   // IT IS NOT INDEPENDENT OF THE ID, and an earlier version of this comment
   // called it "the second, independent reason to believe a row is ours to
@@ -461,15 +450,37 @@ export async function purgeExpiredWalkthroughs(
   //
   // Counted and named on its own, never folded into `strays`: those two states
   // send a reader to fix opposite things.
-  const ours = inside.filter((row) => isWalkthroughFilename(row.dropboxPath));
-  result.malformed = inside
-    .filter((row) => !ours.includes(row))
+  const named = rows.filter((row) => isWalkthroughFilename(row.dropboxPath));
+  result.malformed = rows
+    .filter((row) => !named.includes(row))
     .map((row) => row.dropboxPath);
   if (result.malformed.length > 0) {
     log.error(
       { count: result.malformed.length, recorded: result.malformed[0] },
       "an archived walkthrough row past its retention names a file the archiver could not have written; it was skipped rather than deleted, and the row needs looking at",
     );
+  }
+
+  const ours = named.filter((row) =>
+    pathIsInsideVideoFolder(target.videoFolder, row.dropboxPath),
+  );
+  result.strays = named
+    .filter((row) => !ours.includes(row))
+    .map((row) => row.dropboxPath);
+
+  // `folderMismatch` MEANS "the configuration moved out from under every row
+  // that could be ours", and it is decided from `named` for the reason above. A
+  // population that is entirely inside the right folder and entirely corrupt
+  // reports malformed rows and no mismatch; a population that is entirely
+  // outside but well-named reports the mismatch, which is the case this alarm
+  // was written for.
+  if (ours.length === 0 && named.length > 0) {
+    result.folderMismatch = true;
+    log.error(
+      { videoFolder: target.videoFolder, recorded: named[0]?.dropboxPath },
+      "every archived walkthrough past its retention sits outside DROPBOX_ROOT_FOLDER, so the folder has moved; nothing was purged this pass",
+    );
+    return result;
   }
 
   // THE REHEARSAL IS NOT CAPPED, and the delete is. `MAX_DELETES_PER_PASS`
