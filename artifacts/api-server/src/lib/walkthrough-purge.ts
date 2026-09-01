@@ -443,11 +443,21 @@ export async function purgeExpiredWalkthroughs(
     return result;
   }
 
-  // THE SECOND, INDEPENDENT REASON TO BELIEVE A ROW IS OURS TO DELETE.
-  // Containment answered where the row points; this answers what it points at,
-  // and since the walkthrough now shares a folder with the report it names, the
-  // filename is the only thing left that tells the two generators apart. See
+  // WHAT THE ROW SAYS IT POINTS AT. Containment answered where; this answers
+  // what, and since the walkthrough now shares a folder with the report it names,
+  // the filename is the only thing left that tells the two generators apart. See
   // `isWalkthroughFilename` for why it lives there and not in the SQL.
+  //
+  // IT IS NOT INDEPENDENT OF THE ID, and an earlier version of this comment
+  // called it "the second, independent reason to believe a row is ours to
+  // delete", which is the claim a future reader would lean on. It is not:
+  // `dropbox_path` and `dropbox_id` are two columns of the SAME untrusted row,
+  // and the delete addresses the id. A row carrying a perfect walkthrough path
+  // and a report PDF's id passes both filters. What the deleted collision guard
+  // gave was real independence, because a PDF could not be at an id under a
+  // video-only folder, and nothing here replaces that. Closing it means asking
+  // Dropbox what the object at that id actually IS before removing it, which is
+  // its own card and belongs before this pass is ever armed.
   //
   // Counted and named on its own, never folded into `strays`: those two states
   // send a reader to fix opposite things.

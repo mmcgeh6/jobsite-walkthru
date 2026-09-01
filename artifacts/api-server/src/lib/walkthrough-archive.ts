@@ -148,17 +148,27 @@ export function normaliseDropboxFolder(value: string): string {
 }
 
 /**
- * The tail every walkthrough filename carries, and nothing else this product
- * writes to Dropbox does.
+ * The whole tail every walkthrough filename carries, and nothing else this
+ * product writes to Dropbox does.
  *
- * `walkthroughRelativePath` below builds `<stem>-walkthrough` and then appends
- * an extension only when `videoExtensionOf` recognised one, so BOTH the
- * extensionless form and the `.mov`/`.mp4`/... forms are real output and the
- * check has to accept both. `dropboxRelativePdfPath`, the only other generator
- * pointed at this account, always ends `.pdf`, and `pdf` is not a key of
- * `VIDEO_EXTENSION_MIME_TYPES`, so no PDF can satisfy this.
+ * `walkthroughRelativePath` below builds `<slug>-report-<id>-walkthrough`, or
+ * `report-<id>-walkthrough` when the slug is empty, and then appends an
+ * extension only when `videoExtensionOf` recognised one. So BOTH the
+ * extensionless and the `.mov`/`.mp4` forms are real output and this has to
+ * accept both. `dropboxRelativePdfPath`, the only other generator pointed at
+ * this account, always ends `.pdf`, and `pdf` is not a key of
+ * `VIDEO_EXTENSION_MIME_TYPES`, so no PDF can satisfy it.
+ *
+ * IT REQUIRES THE REPORT ID, NOT MERELY THE WORD. An earlier version tested
+ * `endsWith("-walkthrough")`, which is a weaker rule than the emitter's and let
+ * three shapes through that the emitter cannot produce: a bare `-walkthrough`
+ * with no stem, `x.pdf-walkthrough`, and a FOLDER named `<anything>-walkthrough`.
+ * The last one is the one that mattered. `files/delete_v2` is recursive on a
+ * folder, so a row whose id named such a folder would have taken the whole
+ * jobsite folder, the delivered report with it. Requiring `report-<digits>-`
+ * costs nothing (every real name has it) and closes all three.
  */
-const WALKTHROUGH_STEM_SUFFIX = "-walkthrough";
+const WALKTHROUGH_STEM_PATTERN = /(^|-)report-\d+-walkthrough$/;
 
 /**
  * Whether a recorded Dropbox path names something the archiver wrote.
@@ -201,28 +211,40 @@ const WALKTHROUGH_STEM_SUFFIX = "-walkthrough";
  * valid rows behind them.
  */
 export function isWalkthroughFilename(dropboxPath: string): boolean {
-  const name = dropboxPath.slice(dropboxPath.lastIndexOf("/") + 1);
+  // NFC FIRST, the same rule and the same reason as `normaliseDropboxFolder`
+  // below, which this function used to skip. Dropbox normalises to NFC, and
+  // without it U+212A KELVIN SIGN lower-cases to `k`, so `x-wal<U+212A>through`
+  // satisfied a case-folded suffix test while being a different file to Dropbox
+  // and to a person reading the folder. NFC folds that singleton to `K` before
+  // anything else looks at it.
+  const normalised = dropboxPath.normalize("NFC");
+  // TRIMMED, because `videoExtensionOf` trims before matching and this slices
+  // by the length of what it returns. Reading two different strings meant a
+  // trailing space cut `mov ` off `x-walkthrough.mov `, leaving the dot on the
+  // stem. It failed closed, which is why it was only ever a refusal of a real
+  // archive rather than an acceptance, but two functions in one file disagreeing
+  // about what the string is guarantees nothing about the direction.
+  const name = normalised.slice(normalised.lastIndexOf("/") + 1).trim();
   if (name === "") return false;
   // The extension is stripped through the SAME closure that put it there, so
   // the accepted set cannot drift from the emitted set. A name with a dot whose
   // extension is not a known video extension keeps the dot, and then fails the
-  // suffix test below rather than being quietly accepted.
+  // pattern below rather than being quietly accepted.
   const extension = videoExtensionOf(name);
   const stem =
     extension === null ? name : name.slice(0, -(extension.length + 1));
-  // ON THE WHOLE TAIL, never a `includes`. A guard written as a search for
-  // something good is satisfied by any value that merely contains it, so
-  // `report-7-walkthrough-notes.pdf` would pass a containment-style test and is
-  // refused by this one.
+  // ANCHORED ON THE WHOLE TAIL, never a `includes`. A guard written as a search
+  // for something good is satisfied by any value that merely contains it, so
+  // `report-7-walkthrough-notes.pdf` would pass a containment-style test.
   //
-  // CASE FOLDED, for the reason `normaliseDropboxFolder` folds it fifty lines
-  // down: Dropbox is case-insensitive, so a difference in case is not a
-  // difference in file. Today's emitter lower-cases the slug, so this cannot be
-  // reached from `walkthroughRelativePath` and no test can make it fail. The day
-  // anything re-records a path from Dropbox's own `path_display` it becomes
-  // reachable, and the failure would be a real archive refused for ever rather
-  // than anything loud.
-  return stem.toLowerCase().endsWith(WALKTHROUGH_STEM_SUFFIX);
+  // CASE FOLDED, for the reason `normaliseDropboxFolder` folds it below: Dropbox
+  // is case-insensitive, so a difference in case is not a difference in file.
+  // Today's emitter lower-cases the slug, so this cannot be reached from
+  // `walkthroughRelativePath` and no test can make it fail. The day anything
+  // re-records a path from Dropbox's own `path_display` it becomes reachable,
+  // and the failure would be a real archive refused for ever rather than
+  // anything loud.
+  return WALKTHROUGH_STEM_PATTERN.test(stem.toLowerCase());
 }
 
 /**

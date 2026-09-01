@@ -184,6 +184,70 @@ describe("isWalkthroughFilename", () => {
   });
 
   /**
+   * THE SHAPES A BARE `endsWith("-walkthrough")` ACCEPTED, and the reason the
+   * rule requires the report id rather than only the word.
+   *
+   * The third one is why this is not a tidiness fix. `files/delete_v2` is
+   * RECURSIVE on a folder, so a row whose id named a folder ending
+   * `-walkthrough` would have taken the whole jobsite folder and the delivered
+   * report with it. Dropbox refusing `parent_rev` on a folder is what actually
+   * stopped that, one layer away in another file; this closes it here too.
+   */
+  it.each([
+    ["a stem that is only the suffix", "-walkthrough.mov"],
+    ["a name with no report id", "site-1-walkthrough.mov"],
+    ["a jobsite folder that ends in the word", "deliverables-walkthrough"],
+    ["a PDF stem wearing the suffix", "x.pdf-walkthrough"],
+    ["a non-numeric report id", "report-seven-walkthrough.mov"],
+  ])("refuses %s", (_why, leaf) => {
+    expect(isWalkthroughFilename(`/Site Visits/willow-bend-4/${leaf}`)).toBe(
+      false,
+    );
+  });
+
+  /**
+   * A HOMOGLYPH DROPBOX WOULD STORE AS THE ORDINARY LETTER, and the reason this
+   * function normalises rather than only case-folding.
+   *
+   * U+212A KELVIN SIGN has a canonical SINGLETON decomposition to an ordinary
+   * `K`, so NFC rewrites it, and Dropbox normalises stored paths to NFC. The two
+   * spellings are therefore ONE file in the client's account, and accepting the
+   * Kelvin form is correct rather than lax: refusing it would strand a real
+   * archive that Dropbox had quietly renamed on the way in.
+   *
+   * The pair is the assertion. Before normalisation the strings differ; after it
+   * they are the same name, which is what any comparison against Dropbox has to
+   * agree with. `normaliseDropboxFolder` has folded NFC since it was written and
+   * this function did not, which is the asymmetry being closed.
+   */
+  it("treats a Kelvin sign as the ordinary k Dropbox would store", () => {
+    const kelvin = "willow-bend-report-7-walKthrough.mov";
+    const ordinary = "willow-bend-report-7-walkthrough.mov";
+    expect(kelvin).not.toBe(ordinary);
+    expect(kelvin.normalize("NFC").toLowerCase()).toBe(ordinary);
+    expect(isWalkthroughFilename(`/Site Visits/willow-bend-4/${kelvin}`)).toBe(
+      true,
+    );
+  });
+
+  /**
+   * `videoExtensionOf` trims before matching and this slices by the length of
+   * what it returns, so reading two different strings cut `mov ` off the end and
+   * left the dot on the stem. It failed CLOSED, refusing a real archive rather
+   * than admitting a bad one, which is the only reason it was not urgent.
+   */
+  it.each([" ", "\n", "\t"])(
+    "accepts a real name carrying a trailing %o",
+    (space) => {
+      expect(
+        isWalkthroughFilename(
+          `/Site Visits/willow-bend-4/willow-bend-report-7-walkthrough.mov${space}`,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  /**
    * The extension is stripped by LENGTH, through the same closure that wrote it,
    * and `videoExtensionOf` lower-cases what it returns. So a name the phone
    * supplied in upper case, which Dropbox preserves, still resolves to the right
