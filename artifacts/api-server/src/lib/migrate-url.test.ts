@@ -389,13 +389,38 @@ describe("the runner's source", () => {
   });
 
   /**
+   * A signal must reach the MIGRATION, not just this wrapper. Measured: with
+   * no relay a SIGTERM to this process alone re-parents drizzle-kit to init
+   * and it runs to completion against production with nobody watching.
+   */
+  it("forwards a signal to the migration child", () => {
+    expect(code).toMatch(/process\.once\("SIGTERM"/);
+    expect(code).toMatch(/process\.once\("SIGINT"/);
+    expect(code).toMatch(/child\.kill\(sig\)/);
+    // Left attached they keep the loop referenced and the process never exits.
+    expect(code).toMatch(/removeListener\("SIGTERM"/);
+    expect(code).toMatch(/removeListener\("SIGINT"/);
+  });
+
+  /**
+   * `process.exit()` forces exit with writes to stderr still pending, and on
+   * Linux stderr to a pipe is async. Measured on Node 22: with 200KB already
+   * written to that descriptor the refusal line did not survive. The deploy log
+   * is this command's only evidence, so nothing may exit that way.
+   */
+  it("never calls process.exit", () => {
+    expect(code).not.toMatch(/process\.exit\(/);
+    expect(code).toMatch(/process\.exitCode\s*=/);
+  });
+
+  /**
    * The companion to the branch above, and the reason that fallback is `1`
    * rather than `0`. A battery flipped it and nothing noticed: an exit status
    * of null with no signal would then report a migration that did not run as a
    * successful pre-deploy.
    */
   it("falls back to a failing exit code, not a passing one", () => {
-    expect(code).toMatch(/process\.exit\(\s*code\s*\?\?\s*1\s*\)/);
+    expect(code).toMatch(/process\.exitCode\s*=\s*code\s*\?\?\s*1/);
   });
 
   /**
@@ -439,6 +464,31 @@ describe("the runner's source", () => {
 
   it("connects the preflight on the bounded URL, not the raw one", () => {
     expect(code).toMatch(/connectionString:\s*migrateUrl/);
+  });
+
+  /**
+   * `connectionTimeoutMillis` covers connect and handshake ONLY. A peer that
+   * completes the handshake and then stops answering left the read waiting on
+   * the kernel default, two hours, with the deploy blocked.
+   */
+  it("bounds the preflight read as well as its connect", () => {
+    expect(code).toMatch(/connectionTimeoutMillis:\s*PREFLIGHT_DEADLINE_MS/);
+    expect(code).toMatch(/query_timeout:\s*PREFLIGHT_DEADLINE_MS/);
+  });
+
+  /**
+   * `error` is the one event that throws when unhandled, and pg-pool re-emits
+   * what an idle client throws.
+   */
+  it("listens for the preflight pool's errors", () => {
+    expect(code).toMatch(/pool\.on\("error"/);
+  });
+
+  /**
+   * Cleanup must not replace the failure that brought us here.
+   */
+  it("does not let closing the pool mask the real error", () => {
+    expect(code).toMatch(/pool\.end\(\)\.catch\(/);
   });
 
   it("names the opt-out exactly once, and only as the shared constant", () => {

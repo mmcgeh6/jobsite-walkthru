@@ -49,16 +49,36 @@ import {
  * connect would otherwise hang the deploy indefinitely, which is the failure
  * this command exists to prevent one flavour of.
  */
-const PREFLIGHT_CONNECT_TIMEOUT_MS = 10_000;
+const PREFLIGHT_DEADLINE_MS = 10_000;
 
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
 
+/**
+ * A refusal, carried rather than executed.
+ *
+ * NOTHING HERE CALLS `process.exit`, AND THAT IS A FIX RATHER THAN A STYLE.
+ * Node documents `process.exit()` as forcing exit even with pending writes to
+ * stderr, and on Linux stderr to a pipe is asynchronous. Measured on Node 22:
+ * with 200KB already written to that fd, or with a reader lagging 400ms and
+ * 100KB written, the refusal line DID NOT SURVIVE. The exit code was right and
+ * the message was gone.
+ *
+ * That is an evidence bug rather than an outcome bug, and evidence is the
+ * point here: the deploy log is the only place this command's readback can be
+ * seen, and the reachable case is a failure reported after drizzle-kit has
+ * already written its own output to the same inherited descriptor.
+ *
+ * So every exit path sets `process.exitCode` and lets Node drain and leave on
+ * its own. This throws to keep the `never` contract that the narrowing in
+ * `main` depends on, and `run` below is the single place that formats it.
+ */
+class MigrateRefused extends Error {}
+
 function fail(message: string): never {
-  console.error(`migrate: ${message}`);
-  process.exit(1);
+  throw new MigrateRefused(message);
 }
 
 /**
@@ -72,7 +92,28 @@ async function preflight(migrateUrl: string): Promise<void> {
   const pool = new pg.Pool({
     connectionString: migrateUrl,
     max: 1,
-    connectionTimeoutMillis: PREFLIGHT_CONNECT_TIMEOUT_MS,
+    // BOTH HALVES, because the first version bounded only the first and the
+    // hole was the one this command exists to prevent. `connectionTimeoutMillis`
+    // covers TCP connect and the startup handshake ONLY: pg-pool starts its
+    // timer before `client.connect()` and clears it in the connect callback.
+    // A peer that completes the handshake and then stops answering left
+    // `pool.query` waiting on the kernel's default keepalive, which is two
+    // hours, with the deploy blocked at its pre-deploy step.
+    connectionTimeoutMillis: PREFLIGHT_DEADLINE_MS,
+    // Client side on purpose. A server-side bound cannot fire when the network
+    // is the thing that stalled, which is exactly this case.
+    query_timeout: PREFLIGHT_DEADLINE_MS,
+    keepAlive: true,
+  });
+
+  // `error` is the one EventEmitter event that THROWS when nothing is
+  // listening, and pg-pool re-emits what an idle client throws. The window here
+  // is narrow, between the query resolving and `end()`, but a database restart
+  // drops every socket at once and the result would be a deploy refused with a
+  // driver stack trace AFTER a correct readback. `index.ts` makes the same
+  // argument at length for the runtime pool.
+  pool.on("error", (err) => {
+    console.error("migrate: preflight client errored", err);
   });
 
   let reported: string | undefined;
@@ -82,7 +123,12 @@ async function preflight(migrateUrl: string): Promise<void> {
     );
     reported = result.rows[0]?.setting;
   } finally {
-    await pool.end();
+    // Cleanup must not REPLACE the failure that brought us here. `pool.end()`
+    // rejecting inside a `finally` discards the original error, which is the
+    // one that explains the failed deploy.
+    await pool.end().catch((err: unknown) => {
+      console.error("migrate: closing the preflight pool failed", err);
+    });
   }
 
   // The DECISION lives in the pure module, where every cell of it is asserted.
@@ -153,7 +199,7 @@ async function preflight(migrateUrl: string): Promise<void> {
  * killed, and `process.exit(null)` exits ZERO, which would report a killed
  * migration as a successful preDeploy.
  */
-async function runDrizzleKit(migrateUrl: string): Promise<never> {
+async function runDrizzleKit(migrateUrl: string): Promise<void> {
   const bin = path.join(packageRoot, "node_modules", ".bin", "drizzle-kit");
   const child = spawn(bin, buildDrizzleKitArgv(), {
     cwd: packageRoot,
@@ -161,19 +207,43 @@ async function runDrizzleKit(migrateUrl: string): Promise<never> {
     env: buildChildEnv(process.env, migrateUrl),
   });
 
-  const [code, signal] = await new Promise<
-    [number | null, NodeJS.Signals | null]
-  >((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (c, s) => resolve([c, s]));
-  }).catch((err: Error): never =>
-    fail(`could not run drizzle-kit: ${err.message}`),
-  );
+  // A SIGNAL MUST REACH THE MIGRATION, not just this wrapper. Measured: with no
+  // relay, a SIGTERM to this process alone re-parents drizzle-kit to init and
+  // it RUNS TO COMPLETION against production with nobody watching. A signal to
+  // the whole process group kills it correctly, so the exposure is the
+  // single-process case, which is what stopping a container does. The old
+  // command had the same hole through pnpm; this file is where it can be shut.
+  const relay = (sig: NodeJS.Signals) => () => {
+    child.kill(sig);
+  };
+  const onTerm = relay("SIGTERM");
+  const onInt = relay("SIGINT");
+  process.once("SIGTERM", onTerm);
+  process.once("SIGINT", onInt);
 
-  if (signal !== null) {
-    fail(`drizzle-kit was killed by ${signal}`);
+  try {
+    const [code, signal] = await new Promise<
+      [number | null, NodeJS.Signals | null]
+    >((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (c, s) => resolve([c, s]));
+    }).catch((err: Error): never =>
+      fail(`could not run drizzle-kit: ${err.message}`),
+    );
+
+    if (signal !== null) {
+      fail(`drizzle-kit was killed by ${signal}`);
+    }
+    // Set rather than exit, so the child's own output and ours both drain. A
+    // null code with no signal cannot mean success: that fallback is the whole
+    // reason it is 1.
+    process.exitCode = code ?? 1;
+  } finally {
+    // Left attached, these keep the event loop referenced and the process would
+    // never leave on its own.
+    process.removeListener("SIGTERM", onTerm);
+    process.removeListener("SIGINT", onInt);
   }
-  process.exit(code ?? 1);
 }
 
 async function main(): Promise<void> {
@@ -197,4 +267,21 @@ async function main(): Promise<void> {
   await runDrizzleKit(migrateUrl);
 }
 
-await main();
+/**
+ * The single formatted exit.
+ *
+ * Every failure lands here, including one the driver raised rather than this
+ * file, so a rejection cannot reach the top level and print a raw stack where
+ * the `migrate:` line should be. Nothing calls `process.exit`, so the code is
+ * set and Node leaves once stderr has drained.
+ */
+await main().catch((err: unknown) => {
+  const message =
+    err instanceof MigrateRefused
+      ? err.message
+      : err instanceof Error
+        ? `${err.message}`
+        : String(err);
+  console.error(`migrate: ${message}`);
+  process.exitCode = 1;
+});
