@@ -239,7 +239,18 @@ async function migrate() {
   console.log("local-stack: applying the committed migrations");
   await execFileAsync("pnpm", ["--filter", "@workspace/db", "run", "migrate"], {
     cwd: REPO_ROOT,
-    env: { ...process.env, DATABASE_URL },
+    // The migrate command refuses to run unbounded: it asks the server what
+    // `lock_timeout` it applied and fails the deploy when the answer is wrong.
+    // This server is PGlite over the wire protocol, and PGlite ACCEPTS a
+    // startup parameter and then reports it back as `0`, so that refusal would
+    // fire here on correct code and take the whole local stack with it. The
+    // opt-out is loud: the command still reads the setting and still prints
+    // that it is proceeding without the bound. Nothing sets this in production.
+    env: {
+      ...process.env,
+      DATABASE_URL,
+      MIGRATE_LOCK_TIMEOUT_PREFLIGHT: "off",
+    },
   }).catch((err) =>
     die(`migrations failed:\n${err.stdout ?? ""}${err.stderr ?? err.message}`),
   );

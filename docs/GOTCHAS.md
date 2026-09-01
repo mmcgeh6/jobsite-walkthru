@@ -723,8 +723,24 @@ Note also that `pg` tests each value for TRUTHINESS before transmitting it, so
 a zero or a NaN is silently not sent and the server keeps its default of no
 limit at all. That is why these are constants rather than environment
 variables: a bound the deployment can unset would fail open and say nothing.
-`drizzle-kit migrate` uses its own connection from `drizzle.config.ts` and is
-not affected by any of this, which is what keeps a long migration legal.
+
+**That truthiness sentence is exact for the pool above and NOT for a value
+that arrives on a URL**, which is worth knowing before it is copied. The pool
+passes JavaScript numbers, so a zero really is falsy and really is dropped. A
+URL's search params are STRINGS, and measured through `pg`'s own
+`getStartupConf()`: `"0"` is truthy and IS transmitted, disabling the bound;
+`abc` becomes the string `"NaN"`, is transmitted, and the server refuses the
+handshake loudly; the one silently falsy shape is an EMPTY value.
+
+**The migrate connection now carries one of these bounds, and this entry used
+to say it carried none.** `drizzle-kit migrate` still opens its own connection
+from `drizzle.config.ts`, so `statement_timeout` and the keepalive above still
+do not reach it, which is what keeps a long migration legal. What reaches it is
+`lock_timeout`, put there by `lib/db/src/migrate.ts`, which is what the
+`migrate` script runs. Read that file's own docblocks before changing anything
+about it: the URL is the only channel into drizzle-kit's pool, `SHOW` answers
+`5s` where `pg_settings` answers `5000`, and the local stack has to switch the
+refusal off because PGlite reports `0`.
 
 <a id="an-unnamed-runner-failure-is-retried"></a>
 
