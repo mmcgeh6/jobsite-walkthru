@@ -1475,39 +1475,98 @@ function refetchReport(
   reportId: number,
 ): Promise<Report | undefined> {
   const queryKey = getGetReportQueryKey(reportId);
-  const before = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
 
-  // Captured where the decision is made, not where it is rendered. By the time
-  // the caller's catch runs the phone may already be back on signal, and a
-  // message that names the wrong cause is the defect this branch exists to
-  // avoid one level down.
-  const abandon = async (): Promise<never> => {
-    const offline = !onlineManager.isOnline();
-    await queryClient.cancelQueries({ queryKey });
+  /**
+   * THE CANCEL IS ONLY FOR A PARKED REQUEST, and that narrowing is the fix
+   * rather than a tidy-up.
+   *
+   * It used to run on every give-up. `cancelQueries` is not scoped to the
+   * request this call started: it cancels whatever is in flight for the key,
+   * which the four editors and the add-finding form all share. On the error
+   * path there is nothing parked to cancel, so the only thing it could reach
+   * was somebody else's live fetch, and a cancelled refetch RESOLVES rather
+   * than rejects, so that somebody then reported a failure they did not have.
+   *
+   * Offline is the case that needs it and the only one: React Query parks a
+   * paused fetch rather than dropping it, and it would otherwise resume when
+   * signal returns and write the other person's report into the cache minutes
+   * later, underneath a message still saying the reload did not land.
+   *
+   * `offline` is read where the decision is made, not where it is rendered. By
+   * the time the caller's catch runs the phone may already be back on signal,
+   * and a message that names the wrong cause is the defect this branch exists
+   * to avoid one level down.
+   */
+  const abandon = async (offline: boolean): Promise<never> => {
+    if (offline) await queryClient.cancelQueries({ queryKey });
     throw new ReloadFailure(offline);
   };
 
-  // cancelRefetch: false, because all four editors share one revision, so a
-  // single foreign edit refuses every open editor's save at once and a PM can
-  // reasonably tap reload on two of them.
-  //
-  // Measured rather than reasoned about, and the measurement matters because
-  // the reasoning was worse than the truth. A review argued the default would
-  // make both editors report a failure: the second tap cancels the first fetch,
-  // a cancelled refetch RESOLVES rather than rejects, so the first caller sees
-  // its update count unmoved and calls abandon(), which cancels the second
-  // fetch on the way out. Driven with a held-open GET, that does NOT happen:
-  // both panels still open and neither reports a failure. What actually differs
-  // is the request count, two against one, on a metered jobsite connection that
-  // has just failed a save. That is the whole reason this flag is here, and it
-  // is worth one line.
-  return queryClient
-    .refetchQueries({ queryKey }, { cancelRefetch: false })
-    .then(() => {
-      const after = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-      if (after === before) return abandon();
-      return queryClient.getQueryData<Report>(queryKey);
-    });
+  /**
+   * NOTHING ARRIVED IS NOT ONE OUTCOME, and treating it as one is what made a
+   * reload report a failure that belonged to another form.
+   *
+   * `dataUpdateCount` says whether a fetch landed. It cannot say why one did
+   * not, and the four ways it can fail to happen do not deserve the same
+   * answer:
+   *
+   *   the fetch errored      this reload's own failure. Say so.
+   *   the browser is offline this reload's own failure, and the parked request
+   *                          has to go with it.
+   *   somebody cancelled it  NOT this reload's failure. `useCommitOwnWrite`
+   *                          cancels this key before it seeds, so any save
+   *                          elsewhere on the page kills a reload in flight,
+   *                          and the report the reload wanted is arriving by
+   *                          that route instead.
+   *   there was no query     nothing to fetch, so nothing to report either.
+   *
+   * `errorUpdateCount` is what tells the first apart from the last two, and
+   * `onlineManager` tells the second from them. What is left, online with no
+   * new error, is a cancellation or a query that never ran, and the honest
+   * answer to both is to ask once more rather than to accuse the connection.
+   *
+   * ONE more attempt, not a loop. The state that caused the cancellation is a
+   * write that has already landed, so a second pass either finds it in the
+   * cache or fetches it; a third would only mean something is cancelling
+   * continuously, and telling the PM beats spinning.
+   */
+  const attempt = (retriesLeft: number): Promise<Report | undefined> => {
+    const state = queryClient.getQueryState(queryKey);
+    const dataBefore = state?.dataUpdateCount ?? 0;
+    const errorsBefore = state?.errorUpdateCount ?? 0;
+
+    // cancelRefetch: false, because all four editors share one revision, so a
+    // single foreign edit refuses every open editor's save at once and a PM can
+    // reasonably tap reload on two of them.
+    //
+    // Measured rather than reasoned about, and the measurement matters because
+    // the reasoning was worse than the truth. A review argued the default would
+    // make both editors report a failure: the second tap cancels the first
+    // fetch, a cancelled refetch RESOLVES rather than rejects, so the first
+    // caller sees its update count unmoved and calls abandon(), which cancels
+    // the second fetch on the way out. Driven with a held-open GET, that does
+    // NOT happen: the second tap JOINS the first fetch rather than starting
+    // one, so there is only ever one request for two taps and both panels get
+    // the same answer. What actually differs is the request count, two against
+    // one, on a metered jobsite connection that has just failed a save. That is
+    // the whole reason this flag is here, and it is worth one line.
+    return queryClient
+      .refetchQueries({ queryKey }, { cancelRefetch: false })
+      .then(() => {
+        const after = queryClient.getQueryState(queryKey);
+        if ((after?.dataUpdateCount ?? 0) !== dataBefore) {
+          return queryClient.getQueryData<Report>(queryKey);
+        }
+        if (!onlineManager.isOnline()) return abandon(true);
+        if ((after?.errorUpdateCount ?? 0) !== errorsBefore) {
+          return abandon(false);
+        }
+        if (retriesLeft > 0) return attempt(retriesLeft - 1);
+        return abandon(false);
+      });
+  };
+
+  return attempt(1);
 }
 
 /**
