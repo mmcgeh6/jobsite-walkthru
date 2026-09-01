@@ -202,6 +202,13 @@ describe("reportPass", () => {
     // must not appear on the other.
     expect(said).not.toContain("outside DROPBOX_ROOT_FOLDER");
     expect(said).not.toContain("folder has moved");
+    // AND IT MUST NOT ACQUIT THE CONFIGURATION. The filename test runs before
+    // the containment test, so a row counted as malformed may ALSO be outside
+    // the folder; this line has no evidence either way. It used to say "inside
+    // the configured folder" and "the configuration is fine", and both became
+    // false the moment the two checks were reordered.
+    expect(said).not.toContain("inside the configured folder");
+    expect(said).not.toContain("configuration is fine");
   });
 
   it("names the paths a disarmed pass would have taken", () => {

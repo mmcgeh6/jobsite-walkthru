@@ -298,13 +298,20 @@ export function reportPass(
   // moved and sends a reader to a dashboard value; this says a ROW is wrong and
   // sends them to the database. One sentence covering both would send half the
   // readers to the wrong place.
+  //
+  // IT CLAIMS NOTHING ABOUT THE FOLDER. This message used to say the rows were
+  // "inside the configured folder" and that "the configuration is fine", which
+  // was true only while the filename test ran after the containment test. It
+  // runs first now, so a row counted here may ALSO be outside the folder, and
+  // telling an operator the configuration is fine could be the opposite of what
+  // is wrong. A stray line fires separately when there is evidence for that.
   if (result.malformed.length > 0) {
     log.error(
       {
         malformed: result.malformed.slice(0, MAX_NAMED_PATHS),
         malformedTotal: result.malformed.length,
       },
-      "archived walkthrough rows inside the configured folder name files the archiver could not have written, and were skipped; the configuration is fine and those rows are not",
+      "archived walkthrough rows name files the archiver could not have written, and were skipped; those rows need looking at whatever else this pass reports",
     );
   }
 

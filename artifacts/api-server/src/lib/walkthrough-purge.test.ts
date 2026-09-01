@@ -628,6 +628,30 @@ describe("purgeExpiredWalkthroughs", () => {
     });
 
     /**
+     * A ROW THAT IS WRONG ON BOTH AXES IS COUNTED ONCE, AS MALFORMED, and this
+     * pins which one wins because the answer is not obvious and the wrong
+     * reading is dangerous.
+     *
+     * The filename test runs first, so a badly named row outside the folder
+     * never reaches `strays`. That is deliberate: a stray is evidence the
+     * configuration moved, and a row the archiver could not have written is no
+     * evidence of anything about the folder. The cost of getting it backwards is
+     * an operator told the configuration is fine when the folder really did
+     * move, which is why the log line for this state claims nothing about it.
+     */
+    it("counts a row that is both misplaced and misnamed as malformed only", async () => {
+      const both = "/Old Videos/willow-bend-4/notes.txt";
+      const d = deps({
+        selectExpired: async () => [row(1), { ...row(2), dropboxPath: both }],
+      });
+      const result = await purgeExpiredWalkthroughs(d);
+      expect(result.malformed).toEqual([both]);
+      expect(result.strays).toEqual([]);
+      expect(result.folderMismatch).toBe(false);
+      expect(d.deleteFile).toHaveBeenCalledTimes(1);
+    });
+
+    /**
      * `folderMismatch` STAYS A STATEMENT ABOUT THE FOLDER. Every row here is
      * inside the configured folder and every one of them is corrupt, so the
      * configuration is not what moved. Deciding the mismatch after the filename

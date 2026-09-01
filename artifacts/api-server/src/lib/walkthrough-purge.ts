@@ -173,15 +173,21 @@ export type PurgeResult = {
   /** Rows recorded outside the configured folder. Skipped, never deleted. */
   strays: string[];
   /**
-   * Rows inside the folder whose filename the archiver could not have written.
-   * Skipped, never deleted.
+   * Rows whose filename the archiver could not have written, WHEREVER they
+   * point. Skipped, never deleted.
    *
-   * SEPARATE FROM `strays` ON PURPOSE. A stray means the CONFIGURATION moved;
-   * this means the ROW is wrong. They call for opposite responses, and the
-   * pass-wide "the folder has moved" error is read by somebody deciding whether
-   * to change a dashboard value. Folding these into `strays` would have that
-   * message fire for a corrupt row and send a reader to edit a folder that is
-   * perfectly correct.
+   * IT SAYS NOTHING ABOUT CONTAINMENT, and an earlier version of this sentence
+   * said "rows inside the folder", which stopped being true when the filename
+   * test moved ahead of the containment test. A row that is both badly named AND
+   * outside the folder is counted only here, never in `strays`, so reading this
+   * as "the configuration is fine" is exactly the wrong inference: the folder
+   * may well have moved too, and these rows carry no evidence either way.
+   *
+   * SEPARATE FROM `strays` ON PURPOSE. A stray is a well-named row in the wrong
+   * place, which is what a moved folder looks like; this is a row that is wrong
+   * on its own terms. They call for opposite responses, and the pass-wide
+   * "the folder has moved" error is read by somebody deciding whether to edit a
+   * dashboard value.
    */
   malformed: string[];
   /** The configured folder disagrees with the rows. The pass did nothing. */
