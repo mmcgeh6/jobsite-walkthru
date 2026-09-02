@@ -1,0 +1,583 @@
+/**
+ * The measuring pass itself: the two ledgers that decide whether a number may
+ * be trusted, and the thin glue that drives a real encoder.
+ *
+ * THE SPLIT HERE IS DELIBERATE. Everything that can silently produce a WRONG
+ * number lives in `VisibilityLedger` and `FrameLedger`, which are pure and
+ * fully exercised. The glue that talks to `VideoEncoder` and a video element is
+ * as thin as it can be, because none of it can be run honestly outside a real
+ * browser and a fake proving a fake behaved is worth naming as such rather than
+ * counting as coverage.
+ *
+ * Nothing in this module is registered as a global test shim, on purpose. These
+ * APIs are the subject under measurement; faking them process-wide would make
+ * every later test in this package run in a browser that does not exist, and it
+ * would delete the one terminal state that matters most, the device that has no
+ * encoder at all.
+ */
+
+import {
+  MIN_FRAME_COVERAGE,
+  pickEncoderConfig,
+  targetDimensions,
+  type Ceiling,
+  type EncodeSetting,
+  type EncoderCandidate,
+  type Measurement,
+  type TargetDimensions,
+} from "./compression-probe";
+
+/**
+ * Elapsed time, split into what was productive and what was merely waiting.
+ *
+ * WHY THIS IS NOT A STOPWATCH. iOS hides the page when the phone locks, and a
+ * pass on a four minute walkthrough will outlive the default auto-lock. The
+ * encoder stops while hidden but a wall clock does not, so a plain stopwatch
+ * would count lock-screen seconds as transcode time, make the phone look slower
+ * than it is, and drag the crossover down. Refusing every hidden run instead
+ * would be safe and would void nearly every real attempt.
+ *
+ * WHY IT IS NOT SIMPLY "SUBTRACT HIDDEN TIME" EITHER, which is the trap the
+ * first version of this fell into. Work submitted while visible can complete
+ * while hidden, and the final flush can run entirely hidden. Subtracting all
+ * hidden time therefore removes PRODUCTIVE seconds, shrinks the denominator and
+ * inflates the crossover, which is a wrong number in the flattering direction
+ * and invisible to a frame-count check.
+ *
+ * So productivity is OBSERVED rather than assumed: a hidden stretch in which
+ * encoded chunks arrived was work and is counted; one in which nothing arrived
+ * was waiting and is both excluded and recorded as a reason to refuse.
+ */
+export class VisibilityLedger {
+  private visibleMs = 0;
+  private productiveHiddenMs = 0;
+  private unproductiveHiddenMs = 0;
+  private hidden: boolean;
+  private markAt: number;
+  private chunksThisSegment = 0;
+  private closed = false;
+
+  constructor(
+    private readonly now: () => number,
+    startHidden = false,
+  ) {
+    this.hidden = startHidden;
+    this.markAt = now();
+  }
+
+  /** Call on every encoded chunk. It is what makes hidden time provable. */
+  noteChunk(): void {
+    this.chunksThisSegment += 1;
+  }
+
+  /** Call on every visibility transition. Repeated same-state calls are ignored. */
+  setHidden(hidden: boolean): void {
+    if (this.closed || hidden === this.hidden) return;
+    this.closeSegment();
+    this.hidden = hidden;
+  }
+
+  /** Call once when the pass ends, so the final segment is accounted for. */
+  finish(): void {
+    if (this.closed) return;
+    this.closeSegment();
+    this.closed = true;
+  }
+
+  private closeSegment(): void {
+    const at = this.now();
+    // A non-monotonic clock would otherwise subtract time. Clamp rather than
+    // trust, because the number this feeds is the one the decision reads.
+    const elapsed = Math.max(0, at - this.markAt);
+    if (!this.hidden) {
+      this.visibleMs += elapsed;
+    } else if (this.chunksThisSegment > 0) {
+      this.productiveHiddenMs += elapsed;
+    } else {
+      this.unproductiveHiddenMs += elapsed;
+    }
+    this.markAt = at;
+    this.chunksThisSegment = 0;
+  }
+
+  /** Milliseconds that were demonstrably work. The crossover's denominator. */
+  get productiveMs(): number {
+    return this.visibleMs + this.productiveHiddenMs;
+  }
+
+  /** Every hidden millisecond, productive or not, for the report. */
+  get hiddenMs(): number {
+    return this.productiveHiddenMs + this.unproductiveHiddenMs;
+  }
+
+  /** True when some hidden stretch produced nothing, which refuses the pass. */
+  get hadUnproductiveHiddenTime(): boolean {
+    return this.unproductiveHiddenMs > 0;
+  }
+}
+
+/**
+ * Frames in flight, and the high-water mark.
+ *
+ * PEAK, NOT TOTAL, and that distinction is the whole reason this exists. A
+ * count of frames closed equals the count created for code that holds all seven
+ * thousand five hundred decoded surfaces and closes them in a loop at the end,
+ * which is precisely the exhaustion this instrument is supposed to detect. Only
+ * the high-water mark can tell those apart, and tab survival is half of what
+ * this pass is asked to find out.
+ */
+export class FrameLedger {
+  private open = 0;
+  private peak = 0;
+  private created = 0;
+  private closedCount = 0;
+
+  opened(): void {
+    this.open += 1;
+    this.created += 1;
+    if (this.open > this.peak) this.peak = this.open;
+  }
+
+  closed(): void {
+    this.open -= 1;
+    this.closedCount += 1;
+  }
+
+  get peakOpen(): number {
+    return this.peak;
+  }
+
+  get stillOpen(): number {
+    return this.open;
+  }
+
+  get createdCount(): number {
+    return this.created;
+  }
+
+  get closedTotal(): number {
+    return this.closedCount;
+  }
+
+  /** Every frame created was released. A leak is a defect in this module. */
+  get balanced(): boolean {
+    return this.open === 0 && this.created === this.closedCount;
+  }
+}
+
+/** The slice of `VideoEncoder` this pass uses. */
+export type EncoderLike = {
+  configure(config: EncoderConfigLike): void;
+  encode(frame: FrameLike, options?: { keyFrame?: boolean }): void;
+  flush(): Promise<void>;
+  close(): void;
+  readonly encodeQueueSize: number;
+};
+
+export type EncoderConfigLike = {
+  codec: string;
+  width: number;
+  height: number;
+  bitrate: number;
+  framerate?: number;
+};
+
+/** The slice of `VideoFrame` this pass uses. */
+export type FrameLike = { close(): void; format?: string | null };
+
+/** Where frames are drawn before being handed to the encoder. */
+export type SurfaceLike = { width: number; height: number };
+
+/**
+ * Everything the pass reaches outside itself, in one object.
+ *
+ * Injected rather than imported so the traps below can be driven without a
+ * codec. The real implementations live in `compression-lab.tsx`, which is the
+ * only place in this repository that touches `VideoEncoder`.
+ */
+export type PassSeams = {
+  now(): number;
+  isConfigSupported(
+    config: EncoderConfigLike,
+  ): Promise<{ supported?: boolean } | undefined>;
+  createEncoder(handlers: {
+    onChunk(byteLength: number): void;
+    onError(error: unknown): void;
+  }): EncoderLike;
+  createSurface(dims: TargetDimensions): SurfaceLike;
+  createFrame(surface: SurfaceLike, timestampMicros: number): FrameLike;
+  /** Current visibility, read once at the start. */
+  isHidden(): boolean;
+  /** Subscribe to transitions. Returns an unsubscribe. */
+  onVisibilityChange(listener: (hidden: boolean) => void): () => void;
+};
+
+/** How deep the encoder queue may get before the loop waits for it. */
+export const MAX_ENCODE_QUEUE = 8;
+
+/**
+ * Wait until the encoder has drained below the queue bound.
+ *
+ * WITHOUT THIS THE INSTRUMENT MEASURES ITSELF. Submitting frames as fast as a
+ * frame callback fires lets the queue grow without limit, and the tab then dies
+ * of our own queueing rather than of the workload. Since "did the tab survive"
+ * is half the question this pass answers, an unbounded queue would manufacture
+ * the failure it is meant to observe.
+ */
+async function awaitQueueSpace(
+  encoder: EncoderLike,
+  yieldControl: () => Promise<void>,
+): Promise<void> {
+  let guard = 0;
+  while (encoder.encodeQueueSize >= MAX_ENCODE_QUEUE) {
+    await yieldControl();
+    // A queue that never drains means the encoder has stopped. Give up rather
+    // than spin for ever, and let the error latch report why.
+    guard += 1;
+    if (guard > 10_000) return;
+  }
+}
+
+const microTask = () => Promise.resolve();
+
+export type CeilingResult = {
+  ceiling: Ceiling | null;
+  encoder: EncoderCandidate | null;
+  frameFormat: string | null;
+  errored: boolean;
+  flushRejected: boolean;
+  frames: FrameLedger;
+};
+
+/**
+ * The synthetic pass: encode generated frames with no decoding at all.
+ *
+ * THIS IS THE NUMBER THE VERDICT READS. It measures the encoder's own
+ * throughput, so it moves when the phone is faster and does not move when the
+ * video is longer, which is exactly what the file pass cannot do. It also needs
+ * no HEVC decode, so it still returns a figure on a device that refuses the
+ * client's footage outright, and the eight hours cannot come back empty.
+ *
+ * It encodes at the SETTING'S OWN dimensions, not at 1080p. Benchmarking a size
+ * the decision does not use would measure nothing the decision needs.
+ */
+export async function runCeilingPass(
+  seams: PassSeams,
+  setting: EncodeSetting,
+  frameCount: number,
+  yieldControl: () => Promise<void> = microTask,
+): Promise<CeilingResult> {
+  const frames = new FrameLedger();
+  // Square at the setting's long edge: no source to take a shape from, and the
+  // pixel count is what the encoder's throughput actually responds to.
+  const dims = targetDimensions(
+    setting.maxEdge,
+    setting.maxEdge,
+    setting.maxEdge,
+  );
+  if (dims === null) {
+    return {
+      ceiling: null,
+      encoder: null,
+      frameFormat: null,
+      errored: true,
+      flushRejected: false,
+      frames,
+    };
+  }
+
+  const candidate = await pickEncoderConfig(
+    seams.isConfigSupported,
+    dims,
+    setting.bitrate,
+  );
+  if (candidate === null) {
+    return {
+      ceiling: null,
+      encoder: null,
+      frameFormat: null,
+      errored: false,
+      flushRejected: false,
+      frames,
+    };
+  }
+
+  let encodedBytes = 0;
+  let errored = false;
+  let flushRejected = false;
+  let frameFormat: string | null = null;
+
+  const encoder = seams.createEncoder({
+    onChunk: (byteLength) => {
+      encodedBytes += byteLength;
+    },
+    // The error callback is asynchronous and does NOT reject the awaited loop,
+    // so it is latched and read afterwards. Left unlatched, a mid-pass encoder
+    // failure lands as a short byte total and a crossover that reads better
+    // than the truth, with nothing anywhere reporting a problem.
+    onError: () => {
+      errored = true;
+    },
+  });
+
+  const surface = seams.createSurface(dims);
+  const startedAt = seams.now();
+
+  try {
+    encoder.configure({
+      codec: candidate.codec,
+      width: dims.width,
+      height: dims.height,
+      bitrate: setting.bitrate,
+      framerate: 30,
+    });
+
+    const keyframeEvery = Math.max(
+      1,
+      Math.round((setting.keyframeIntervalMs / 1000) * 30),
+    );
+
+    for (let i = 0; i < frameCount && !errored; i += 1) {
+      await awaitQueueSpace(encoder, yieldControl);
+      const frame = seams.createFrame(
+        surface,
+        Math.round((i * 1_000_000) / 30),
+      );
+      frames.opened();
+      if (frameFormat === null && frame.format) frameFormat = frame.format;
+      try {
+        encoder.encode(frame, { keyFrame: i % keyframeEvery === 0 });
+      } finally {
+        // Closed immediately, never batched. A held frame is a whole decoded
+        // surface, and holding them is the exhaustion being measured.
+        frame.close();
+        frames.closed();
+      }
+    }
+
+    // Awaited before the total is read. Chunks are queued, so reading early
+    // undercounts the output and overstates the crossover.
+    try {
+      await encoder.flush();
+    } catch {
+      flushRejected = true;
+    }
+  } finally {
+    try {
+      encoder.close();
+    } catch {
+      // An encoder already torn down by its own error path. Nothing to add.
+    }
+  }
+
+  const elapsedMs = Math.max(0, seams.now() - startedAt);
+  return {
+    ceiling: { framesEncoded: frames.createdCount, elapsedMs, encodedBytes },
+    encoder: candidate,
+    frameFormat,
+    errored,
+    flushRejected,
+    frames,
+  };
+}
+
+/** What a video element told us about the file, once it managed to read it. */
+export type SourceFacts = {
+  width: number;
+  height: number;
+  durationSeconds: number;
+  fps: number;
+};
+
+/**
+ * The video element, behind a seam.
+ *
+ * `load` must REJECT rather than hang when the device cannot decode the file.
+ * Measured on this machine: a browser with no HEVC support fires no
+ * `loadedmetadata` at all and leaves `videoWidth` at 0 indefinitely, so a
+ * promise waiting on the event never settles. A hang looks identical to a slow
+ * phone; a rejection is an answer.
+ */
+export type VideoSourceLike = {
+  load(): Promise<SourceFacts>;
+  /** Drive one callback per presented frame. Resolves at end of playback. */
+  eachFrame(
+    onFrame: (mediaTimeSeconds: number) => Promise<void>,
+  ): Promise<void>;
+  drawTo(surface: SurfaceLike): void;
+  dispose(): void;
+};
+
+export type FilePassResult = {
+  measurement: Measurement | null;
+  encoder: EncoderCandidate | null;
+  frameFormat: string | null;
+  errored: boolean;
+  flushRejected: boolean;
+  hadUnproductiveHiddenTime: boolean;
+  hiddenMs: number;
+  frames: FrameLedger;
+  /** Set when the device could not decode this file, which is a real answer. */
+  undecodable: boolean;
+};
+
+/**
+ * The file pass: decode the tester's own walkthrough and re-encode it.
+ *
+ * WHAT THIS IS AND IS NOT FOR. It answers whether the device decodes this
+ * footage at all, whether the tab survives a full length clip, and what ratio
+ * the encode achieves. It does NOT answer how fast, because a video element
+ * presents frames at playback speed and the resulting crossover collapses into
+ * the file's own bitrate. The ceiling pass owns speed.
+ */
+export async function runFilePass(
+  seams: PassSeams,
+  source: VideoSourceLike,
+  setting: EncodeSetting,
+  rawBytes: number,
+  onProgress: (framesEncoded: number, framesExpected: number) => void,
+  yieldControl: () => Promise<void> = microTask,
+): Promise<FilePassResult> {
+  const frames = new FrameLedger();
+  const ledger = new VisibilityLedger(seams.now, seams.isHidden());
+  const unsubscribe = seams.onVisibilityChange((hidden) =>
+    ledger.setHidden(hidden),
+  );
+
+  const empty = (over: Partial<FilePassResult> = {}): FilePassResult => {
+    ledger.finish();
+    unsubscribe();
+    source.dispose();
+    return {
+      measurement: null,
+      encoder: null,
+      frameFormat: null,
+      errored: false,
+      flushRejected: false,
+      hadUnproductiveHiddenTime: ledger.hadUnproductiveHiddenTime,
+      hiddenMs: ledger.hiddenMs,
+      frames,
+      undecodable: false,
+      ...over,
+    };
+  };
+
+  let facts: SourceFacts;
+  try {
+    facts = await source.load();
+  } catch {
+    return empty({ undecodable: true });
+  }
+
+  // videoWidth of 0 is what an undecodable file looks like even when metadata
+  // arrived. Encoding it would produce a 0x0 output and a magnificent ratio.
+  const dims = targetDimensions(facts.width, facts.height, setting.maxEdge);
+  if (dims === null) {
+    return empty({ undecodable: true });
+  }
+
+  const candidate = await pickEncoderConfig(
+    seams.isConfigSupported,
+    dims,
+    setting.bitrate,
+  );
+  if (candidate === null) {
+    return empty();
+  }
+
+  let encodedBytes = 0;
+  let errored = false;
+  let flushRejected = false;
+  let frameFormat: string | null = null;
+
+  const encoder = seams.createEncoder({
+    onChunk: (byteLength) => {
+      encodedBytes += byteLength;
+      // Attributing chunk ARRIVALS to visibility, not just submissions, is
+      // what makes a hidden stretch provably productive rather than assumed so.
+      ledger.noteChunk();
+    },
+    onError: () => {
+      errored = true;
+    },
+  });
+
+  const surface = seams.createSurface(dims);
+  const framesExpected = Math.max(
+    1,
+    Math.round(facts.durationSeconds * facts.fps),
+  );
+  const keyframeEvery = Math.max(
+    1,
+    Math.round((setting.keyframeIntervalMs / 1000) * facts.fps),
+  );
+
+  try {
+    encoder.configure({
+      codec: candidate.codec,
+      width: dims.width,
+      height: dims.height,
+      bitrate: setting.bitrate,
+      framerate: facts.fps,
+    });
+
+    let index = 0;
+    await source.eachFrame(async (mediaTimeSeconds) => {
+      if (errored) return;
+      await awaitQueueSpace(encoder, yieldControl);
+      source.drawTo(surface);
+      const frame = seams.createFrame(
+        surface,
+        Math.round(mediaTimeSeconds * 1_000_000),
+      );
+      frames.opened();
+      if (frameFormat === null && frame.format) frameFormat = frame.format;
+      try {
+        encoder.encode(frame, { keyFrame: index % keyframeEvery === 0 });
+      } finally {
+        frame.close();
+        frames.closed();
+      }
+      index += 1;
+      onProgress(index, framesExpected);
+    });
+
+    try {
+      await encoder.flush();
+    } catch {
+      flushRejected = true;
+    }
+  } finally {
+    try {
+      encoder.close();
+    } catch {
+      // Already torn down by its own error path.
+    }
+    ledger.finish();
+    unsubscribe();
+    source.dispose();
+  }
+
+  return {
+    measurement: {
+      rawBytes,
+      encodedBytes,
+      transcodeMs: ledger.productiveMs,
+      durationSeconds: facts.durationSeconds,
+      framesEncoded: frames.createdCount,
+      framesExpected,
+      peakOpenFrames: frames.peakOpen,
+    },
+    encoder: candidate,
+    frameFormat,
+    errored,
+    flushRejected,
+    hadUnproductiveHiddenTime: ledger.hadUnproductiveHiddenTime,
+    hiddenMs: ledger.hiddenMs,
+    frames,
+    undecodable: false,
+  };
+}
+
+/** Re-exported so the screen imports one coverage floor, not two. */
+export { MIN_FRAME_COVERAGE };

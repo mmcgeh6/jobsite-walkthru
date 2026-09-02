@@ -1,0 +1,641 @@
+/**
+ * The arithmetic and the vocabulary behind the in-browser compression
+ * measurement. Pure: nothing here touches a browser global, so all of it runs
+ * under vitest while the parts that need a real codec live in
+ * `compression-run.ts`.
+ *
+ * WHAT THIS MEASUREMENT IS FOR. The architecture record says the answer to
+ * large walkthrough uploads is compressing them on the phone before they leave.
+ * Nobody had checked the phone can do it. Two of the three original reasons to
+ * want it have since closed on their own: the server no longer buffers a whole
+ * video (it streams by path, so peak memory is flat in file size), and the
+ * client's storage is not scarce. What is left is time to finish on a jobsite
+ * connection, which is the only thing this measures.
+ *
+ * WHY A BANDWIDTH AND NOT A RATIO. Compression makes finishing SLOWER before it
+ * makes it faster, because every encode second is paid before a byte leaves the
+ * phone. So a ratio cannot answer the question and a bandwidth can: below some
+ * link speed the bytes saved are worth the wait, above it they are not. A 4x
+ * ratio is worthless if the encode takes three minutes; 1.5x is decisive if it
+ * takes eight seconds.
+ *
+ * THE TRAP THIS MODULE EXISTS TO PRINT RATHER THAN HIDE. See
+ * `looksLikeSourceBitrate`. When the frame driver runs at playback speed, the
+ * pipelined crossover degenerates into the source file's own average bitrate,
+ * identically, and stops describing the device at all. Measured against the six
+ * real walkthroughs it agreed to two decimal places in all six. That is why the
+ * synthetic ceiling pass, not the file pass, is what a negative verdict may be
+ * concluded from.
+ */
+
+/** Bits in a byte, named because the report mixes both units. */
+const BITS_PER_BYTE = 8;
+const BITS_PER_MEGABIT = 1_000_000;
+
+/**
+ * How complete a pass must be before its numbers may be read at all.
+ *
+ * Dropped frames shrink the encoded total, and the encoded total is in the
+ * numerator of the sequential crossover, so an incomplete pass reports a BETTER
+ * result than a complete one. That is the wrong direction for a defect to fail
+ * in, and it is why this gate refuses rather than annotates.
+ */
+export const MIN_FRAME_COVERAGE = 0.95;
+
+/**
+ * Within this fraction, the crossover and the source bitrate are the same
+ * number and the pass has measured its own apparatus.
+ *
+ * 2% rather than an exact equality because the frame driver misses the first
+ * and last frame boundaries, so the agreement is arithmetic rather than
+ * bit-exact.
+ */
+export const BITRATE_DEGENERACY_TOLERANCE = 0.02;
+
+/**
+ * Encoder configurations to try, in order, and the order carries information.
+ *
+ * H.264 Main is first because it is the one measured to work: probed in real
+ * Chromium on 2026-09-02, `avc1.4D401F` reported supported and
+ * `avc1.42E01E` (Baseline) did NOT. Baseline being the more conservative
+ * profile makes that backwards from the obvious guess, which is exactly why
+ * this is a list to walk rather than a constant to assume.
+ */
+export const ENCODER_CANDIDATES: readonly EncoderCandidate[] = [
+  { codec: "avc1.4D401F", label: "H.264 Main" },
+  { codec: "avc1.640028", label: "H.264 High" },
+  { codec: "avc1.42E01E", label: "H.264 Baseline" },
+  { codec: "hvc1.1.6.L93.B0", label: "HEVC Main" },
+];
+
+export type EncoderCandidate = { codec: string; label: string };
+
+/**
+ * The two encode policies, pinned.
+ *
+ * Before this was pinned the encoded size was a free parameter, which made the
+ * whole verdict a function of an unwritten choice: any answer could be produced
+ * by picking a bitrate. Both are measured and both are reported. Setting A is
+ * the one the decision rule reads.
+ */
+export const ENCODE_SETTINGS = {
+  a: { name: "A", maxEdge: 1280, bitrate: 4_000_000, keyframeIntervalMs: 2000 },
+  b: { name: "B", maxEdge: 1920, bitrate: 8_000_000, keyframeIntervalMs: 2000 },
+} as const;
+
+export type EncodeSetting =
+  (typeof ENCODE_SETTINGS)[keyof typeof ENCODE_SETTINGS];
+
+/**
+ * Whether a pass may be read, kept deliberately separate from what it decided.
+ *
+ * These two axes collided in an earlier draft, where one section said REFUSED
+ * for the conditions another called INVALID or PARTIAL. Splitting them makes
+ * the one outcome that closes this work cleanly, a trustworthy pass that says
+ * compression does not pay, expressible without looking like a failure.
+ */
+export type RunStatus = "VALID" | "INVALID" | "PARTIAL" | "RECOVERED_PARTIAL";
+
+/** What a readable pass concluded. `REFUSED` is what an unreadable one yields. */
+export type DecisionVerdict = "VIABLE" | "CAVEAT" | "NOT_VIABLE" | "REFUSED";
+
+/**
+ * A discriminated union rather than two independent fields, so the combination
+ * that must never exist cannot be built.
+ *
+ * `VALID` carries a real verdict; anything else carries `REFUSED` and no
+ * crossover at all. Writing it this way means a caller cannot construct
+ * "invalid, and also viable" even by accident, which a pair of loose fields
+ * would allow and only a test would catch.
+ */
+export type Outcome =
+  | { status: "VALID"; verdict: Exclude<DecisionVerdict, "REFUSED"> }
+  | {
+      status: Exclude<RunStatus, "VALID">;
+      verdict: "REFUSED";
+      /** Why it may not be read, in the tester's words, not an error code. */
+      reason: string;
+    };
+
+/**
+ * The size and shape of a target frame, or null when the source told us nothing
+ * usable.
+ */
+export type TargetDimensions = { width: number; height: number };
+
+/**
+ * Scale a source frame to fit inside `maxEdge`, without ever growing it.
+ *
+ * NEVER UPSCALES, and that is not defensive tidiness. Five of the six client
+ * walkthroughs are 1920x1080 but the sixth is 352x200, and a fixed 1280 target
+ * would enlarge it, produce an encoded file LARGER than its source, and make
+ * that row's crossover meaningless while still looking like a measurement.
+ *
+ * Both edges are rounded to even numbers because H.264's chroma planes are
+ * half resolution, so an odd edge is either rejected outright or silently
+ * padded, and a silent pad changes the pixel count the ratio is computed over.
+ *
+ * A zero or non-finite dimension returns null instead of a 0x0 frame:
+ * `videoWidth === 0` is precisely what a video the device cannot decode looks
+ * like, and that has to surface as a refusal rather than encode an empty
+ * surface and report a wonderful compression ratio.
+ */
+export function targetDimensions(
+  srcWidth: number,
+  srcHeight: number,
+  maxEdge: number,
+): TargetDimensions | null {
+  if (
+    !Number.isFinite(srcWidth) ||
+    !Number.isFinite(srcHeight) ||
+    !Number.isFinite(maxEdge) ||
+    srcWidth <= 0 ||
+    srcHeight <= 0 ||
+    maxEdge <= 0
+  ) {
+    return null;
+  }
+
+  const longEdge = Math.max(srcWidth, srcHeight);
+  // Never above 1: that is the no-upscale rule, and it is the whole reason the
+  // 352x200 sample stays 352x200.
+  const scale = Math.min(1, maxEdge / longEdge);
+
+  const width = toEvenAtLeastTwo(srcWidth * scale);
+  const height = toEvenAtLeastTwo(srcHeight * scale);
+  return { width, height };
+}
+
+/**
+ * Round down to an even number, with a floor of 2.
+ *
+ * Rounding DOWN rather than to nearest, so the result can never exceed
+ * `maxEdge` and reintroduce the upscale this is meant to prevent. The floor of
+ * 2 stops a very small source scaling to zero, which would be a 0x0 encode
+ * wearing a valid-looking result.
+ */
+function toEvenAtLeastTwo(value: number): number {
+  const floored = Math.floor(value);
+  const even = floored - (floored % 2);
+  return Math.max(2, even);
+}
+
+/**
+ * Walk the candidates and return the first the device accepts.
+ *
+ * Takes the probe as an argument rather than reaching for `VideoEncoder`, which
+ * is what lets the walk be tested without a codec.
+ *
+ * A THROWN rejection counts as unsupported and the walk continues. Engines
+ * disagree here: some answer an unrecognised codec string with
+ * `{supported: false}` and some throw a TypeError, and if one behaviour aborted
+ * the walk then a device that supports the third candidate would be reported as
+ * having no encoder at all.
+ */
+export async function pickEncoderConfig(
+  isSupported: (config: {
+    codec: string;
+    width: number;
+    height: number;
+    bitrate: number;
+    framerate?: number;
+  }) => Promise<{ supported?: boolean } | undefined>,
+  dims: TargetDimensions,
+  bitrate: number,
+  candidates: readonly EncoderCandidate[] = ENCODER_CANDIDATES,
+): Promise<EncoderCandidate | null> {
+  for (const candidate of candidates) {
+    try {
+      const answer = await isSupported({
+        codec: candidate.codec,
+        width: dims.width,
+        height: dims.height,
+        bitrate,
+      });
+      if (answer?.supported === true) {
+        return candidate;
+      }
+    } catch {
+      // An unrecognised codec string. Not this device's answer for the whole
+      // list, so keep walking.
+    }
+  }
+  return null;
+}
+
+/** Everything a completed pass measured, before any verdict is drawn from it. */
+export type Measurement = {
+  /** Bytes of the file the tester picked. */
+  rawBytes: number;
+  /** Summed encoded chunk bytes. NOT an on-wire size, see `formatReport`. */
+  encodedBytes: number;
+  /** Milliseconds of PRODUCTIVE time, hidden-and-idle intervals excluded. */
+  transcodeMs: number;
+  /** Source duration in seconds, as the container reported it. */
+  durationSeconds: number;
+  framesEncoded: number;
+  framesExpected: number;
+  /** Highest number of `VideoFrame`s alive at once, the memory question. */
+  peakOpenFrames: number;
+};
+
+/**
+ * Bytes per second below which compressing then uploading SEQUENTIALLY beats
+ * uploading raw.
+ *
+ * Raw finishes in `R/B`. Encode-then-upload finishes in `T + E/B`. Compression
+ * wins when `T + E/B < R/B`, so `T < (R-E)/B`, so `B < (R-E)/T`.
+ *
+ * `encodedBytes >= rawBytes` returns 0, meaning "wins at no bandwidth at all",
+ * which is the truth for a file that grew. A negative number would be
+ * arithmetically consistent and would read as a speed.
+ *
+ * A non-positive `transcodeMs` returns null. A zero denominator is a broken
+ * measurement, not an infinite crossover, and the difference matters because
+ * infinity would render as an unbeatable result.
+ */
+export function sequentialCrossoverBytesPerSecond(
+  m: Pick<Measurement, "rawBytes" | "encodedBytes" | "transcodeMs">,
+): number | null {
+  if (!positiveFinite(m.transcodeMs)) return null;
+  if (!nonNegativeFinite(m.rawBytes) || !nonNegativeFinite(m.encodedBytes)) {
+    return null;
+  }
+  if (m.encodedBytes >= m.rawBytes) return 0;
+  return (m.rawBytes - m.encodedBytes) / (m.transcodeMs / 1000);
+}
+
+/**
+ * Bytes per second below which a PIPELINED implementation beats raw upload.
+ *
+ * An implementation that muxes incrementally and uploads while it encodes
+ * finishes in about `max(T, E/B)` rather than the sum. In the encode-bound
+ * regime that wins when `T < R/B`, so `B < R/T`. Note `E` is absent: once the
+ * upload overlaps the encode, the bytes saved stop being what decides it and
+ * the wait becomes the whole story.
+ *
+ * READ `looksLikeSourceBitrate` BEFORE TRUSTING THIS NUMBER. `R/T` is the
+ * source bitrate whenever `T` is the playback duration, which is what a
+ * `<video>`-driven pass produces, and then this says nothing about the device.
+ */
+export function pipelinedCrossoverBytesPerSecond(
+  m: Pick<Measurement, "rawBytes" | "transcodeMs">,
+): number | null {
+  if (!positiveFinite(m.transcodeMs)) return null;
+  if (!nonNegativeFinite(m.rawBytes)) return null;
+  return m.rawBytes / (m.transcodeMs / 1000);
+}
+
+/** What the synthetic no-decode benchmark measured. */
+export type Ceiling = {
+  framesEncoded: number;
+  elapsedMs: number;
+  encodedBytes: number;
+};
+
+/**
+ * Frames per second the encoder managed with nothing else in its way.
+ *
+ * The synthetic pass feeds it generated frames, so no decoder, no container and
+ * no file reading are in the number. It is the encoder's own throughput.
+ */
+export function ceilingFramesPerSecond(c: Ceiling): number | null {
+  if (!positiveFinite(c.elapsedMs)) return null;
+  if (!positiveFinite(c.framesEncoded)) return null;
+  return c.framesEncoded / (c.elapsedMs / 1000);
+}
+
+/**
+ * The crossover a file WOULD have if only the encoder's speed limited it.
+ *
+ * This is the number the verdict reads, and the derivation is the point. A file
+ * of duration `D` at `F` frames per second holds `D*F` frames. An encoder that
+ * manages `ceilingFps` clears them in `T_min = D*F/ceilingFps`, which is the
+ * fastest any design on this device could go, demux path included. Feed that
+ * `T_min` into the pipelined form and the crossover is `R/T_min`.
+ *
+ * WHY THIS AND NOT THE FILE PASS. `R/T` from a playback-driven pass equals the
+ * source bitrate identically, so it cannot say anything about the device. This
+ * one has the device's own measured throughput in it, and no playback duration,
+ * so it moves when the phone is faster and does not move when the video is
+ * longer.
+ *
+ * It is an UPPER BOUND, deliberately. A real implementation also has to decode,
+ * and decoding is not free. So a value here below the not-viable band is
+ * decisive against compression, while a value above the viable band only says
+ * the encoder is not what would stop it.
+ */
+export function ceilingCrossoverBytesPerSecond(
+  ceiling: Ceiling,
+  file: { rawBytes: number; durationSeconds: number; sourceFps: number },
+): number | null {
+  const fps = ceilingFramesPerSecond(ceiling);
+  if (fps === null) return null;
+  if (
+    !positiveFinite(file.durationSeconds) ||
+    !positiveFinite(file.sourceFps) ||
+    !nonNegativeFinite(file.rawBytes)
+  ) {
+    return null;
+  }
+  const minimumSeconds = (file.durationSeconds * file.sourceFps) / fps;
+  if (!positiveFinite(minimumSeconds)) return null;
+  return file.rawBytes / minimumSeconds;
+}
+
+/**
+ * The source file's own average bitrate, in bytes per second.
+ *
+ * Present so the report can print it beside the crossover. It is the control
+ * that reveals a degenerate measurement, and without it a table of six source
+ * bitrates is indistinguishable from a table of six results.
+ */
+export function sourceBitrateBytesPerSecond(
+  m: Pick<Measurement, "rawBytes" | "durationSeconds">,
+): number | null {
+  if (!positiveFinite(m.durationSeconds)) return null;
+  if (!nonNegativeFinite(m.rawBytes)) return null;
+  return m.rawBytes / m.durationSeconds;
+}
+
+/**
+ * Whether the pipelined crossover has collapsed into the source bitrate.
+ *
+ * True means the pass measured how long the video is, not how fast the phone
+ * is, and the number must not be read as a result. Verified against the real
+ * corpus: with a playback-rate driver the two agreed to two decimals on all six
+ * walkthroughs.
+ */
+export function looksLikeSourceBitrate(
+  crossover: number | null,
+  sourceBitrate: number | null,
+  tolerance: number = BITRATE_DEGENERACY_TOLERANCE,
+): boolean {
+  if (crossover === null || sourceBitrate === null) return false;
+  if (sourceBitrate <= 0) return false;
+  return Math.abs(crossover - sourceBitrate) / sourceBitrate <= tolerance;
+}
+
+/** Fraction of the frames the pass was expected to encode that it did encode. */
+export function frameCoverage(
+  m: Pick<Measurement, "framesEncoded" | "framesExpected">,
+): number | null {
+  if (!positiveFinite(m.framesExpected)) return null;
+  if (!nonNegativeFinite(m.framesEncoded)) return null;
+  return m.framesEncoded / m.framesExpected;
+}
+
+/** Every reason a pass may not be read, in the order they are checked. */
+export type RefusalInput = {
+  coverage: number | null;
+  /** True when any interval was hidden with no chunk arriving in it. */
+  hadUnproductiveHiddenTime: boolean;
+  encoderErrored: boolean;
+  flushRejected: boolean;
+};
+
+/**
+ * Why this pass may not be read, or null when it may.
+ *
+ * Ordered most-fundamental first so the message names the root fault rather
+ * than a consequence of it: an encoder that errored also has poor coverage, and
+ * reporting the coverage would send the reader after the wrong thing.
+ */
+export function refusalReason(input: RefusalInput): string | null {
+  if (input.encoderErrored) {
+    return "The encoder reported an error part way through, so the byte total is short and the result would read better than the truth.";
+  }
+  if (input.flushRejected) {
+    return "The encoder did not finish writing its last frames, so the byte total is incomplete.";
+  }
+  if (input.hadUnproductiveHiddenTime) {
+    return "The screen switched away while nothing was being encoded, so the elapsed time includes waiting that was not work.";
+  }
+  if (input.coverage === null) {
+    return "The number of frames to expect could not be worked out, so there is nothing to check the result against.";
+  }
+  if (input.coverage < MIN_FRAME_COVERAGE) {
+    return `Only ${(input.coverage * 100).toFixed(1)} percent of the frames were encoded, and a short pass reports a better result than a complete one.`;
+  }
+  return null;
+}
+
+/**
+ * The bands, written down BEFORE any number existed, so the verdict could not
+ * be picked to suit the measurement.
+ *
+ * Judged on the CEILING crossover rather than the file pass. That is a change
+ * from the first draft and it needs its reason on the record: `R/T` from a
+ * playback-driven pass is the source bitrate identically, by algebra and
+ * regardless of outcome, so it cannot inform the decision under any result.
+ * Dropping a quantity that provably carries no information is not moving the
+ * threshold, and no threshold moved.
+ */
+export const VERDICT_BANDS = {
+  /** At or above this, compression wins on essentially any mobile link. */
+  viableMbit: 50,
+  /** Below this, it only helps where the upload was failing anyway. */
+  notViableMbit: 10,
+} as const;
+
+/**
+ * Turn a ceiling crossover into a verdict.
+ *
+ * `null` is `NOT_VIABLE` only when the ceiling itself could not be measured,
+ * which is a real answer about the device, and callers pass the refusal path
+ * instead when the pass was unreadable.
+ */
+export function verdictFromCeiling(
+  ceilingMbit: number | null,
+): Exclude<DecisionVerdict, "REFUSED"> {
+  if (ceilingMbit === null) return "NOT_VIABLE";
+  if (ceilingMbit >= VERDICT_BANDS.viableMbit) return "VIABLE";
+  if (ceilingMbit < VERDICT_BANDS.notViableMbit) return "NOT_VIABLE";
+  return "CAVEAT";
+}
+
+export function bytesPerSecondToMbit(value: number | null): number | null {
+  if (value === null || !Number.isFinite(value)) return null;
+  return (value * BITS_PER_BYTE) / BITS_PER_MEGABIT;
+}
+
+function positiveFinite(value: number): boolean {
+  return Number.isFinite(value) && value > 0;
+}
+
+function nonNegativeFinite(value: number): boolean {
+  return Number.isFinite(value) && value >= 0;
+}
+
+export function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatMbit(value: number | null): string {
+  const mbit = bytesPerSecondToMbit(value);
+  return mbit === null ? "not reported" : `${mbit.toFixed(2)} Mbit/s`;
+}
+
+/** What the picked file said about itself, printed so a substitution shows up. */
+export type PickedFileFacts = {
+  name: string;
+  type: string;
+  size: number;
+  lastModified: number;
+};
+
+export type ReportInput = {
+  outcome: Outcome;
+  userAgent: string;
+  webCodecsPresent: boolean;
+  secureContext: boolean;
+  encoder: EncoderCandidate | null;
+  setting: EncodeSetting;
+  frameFormat: string | null;
+  file: PickedFileFacts | null;
+  measurement: Measurement | null;
+  /** Ceiling pass, bytes per second, from the synthetic no-decode benchmark. */
+  ceilingBytesPerSecond: number | null;
+  /** Ceiling pass encoded output, for the record. */
+  ceilingEncodedBytes: number | null;
+  hiddenMs: number;
+};
+
+/**
+ * The one block of text the tester copies out and pastes into a card.
+ *
+ * THE REFUSAL IS THE FIRST LINE, not page decoration. Page chrome does not
+ * survive a copy, and the copy is the only part of this that travels anywhere,
+ * so a caveat rendered next to the text would be lost at exactly the moment it
+ * mattered.
+ *
+ * A refused pass prints no crossover at all. `CROSSOVER: NOT REPORTED` rather
+ * than a number with a warning beside it, because a number in a paste is read
+ * as a result no matter what surrounds it.
+ *
+ * Carries no cookie, no session and no identity. It is pasted into a shared
+ * board.
+ */
+export function formatReport(input: ReportInput): string {
+  const lines: string[] = [];
+  const { outcome, measurement } = input;
+
+  if (outcome.status !== "VALID") {
+    lines.push(`NOT A RESULT (${outcome.status}): ${outcome.reason}`);
+    lines.push("");
+  }
+
+  lines.push(`RUN STATUS:      ${outcome.status}`);
+  lines.push(`VERDICT:         ${outcome.verdict} (performance only)`);
+  lines.push("QUALITY:         NOT MEASURED");
+  lines.push("");
+  lines.push(
+    "MEASURES VIDEO ONLY. The analysis treats the spoken narration as",
+  );
+  lines.push(
+    "its primary signal, and this pass carries no audio track, so the",
+  );
+  lines.push("ratio below is not achievable without adding audio back.");
+  lines.push("");
+
+  lines.push(`DEVICE:          ${input.userAgent}`);
+  lines.push(
+    `WEBCODECS:       ${input.webCodecsPresent ? "present" : "ABSENT"}`,
+  );
+  lines.push(`SECURE CONTEXT:  ${input.secureContext ? "yes" : "NO"}`);
+  lines.push(
+    `ENCODER:         ${input.encoder ? `${input.encoder.label} (${input.encoder.codec})` : "none accepted"}`,
+  );
+  lines.push(
+    `SETTING:         ${input.setting.name}, long edge ${input.setting.maxEdge}, ${input.setting.bitrate / 1_000_000} Mbit/s`,
+  );
+  lines.push(`FRAME FORMAT:    ${input.frameFormat ?? "unknown"}`);
+  lines.push("");
+
+  if (input.file) {
+    lines.push(`FILE:            ${input.file.name}`);
+    lines.push(
+      `FILE TYPE:       ${input.file.type || "(the phone said nothing)"}`,
+    );
+    lines.push(
+      `FILE BYTES:      ${input.file.size} (${formatMegabytes(input.file.size)})`,
+    );
+    lines.push(
+      `FILE MODIFIED:   ${new Date(input.file.lastModified).toISOString()}`,
+    );
+    lines.push("");
+  }
+
+  const ceilingMbit = bytesPerSecondToMbit(input.ceilingBytesPerSecond);
+  lines.push("ENCODER CEILING (synthetic frames, no decoding involved)");
+  lines.push(`  CROSSOVER:     ${formatMbit(input.ceilingBytesPerSecond)}`);
+  lines.push(
+    `  CEILING BYTES: ${input.ceilingEncodedBytes === null ? "not measured" : String(input.ceilingEncodedBytes)}`,
+  );
+  lines.push("  This is the fastest this device could go under any design, so");
+  lines.push("  it is the only number a NOT VIABLE verdict may rest on.");
+  lines.push("");
+
+  if (measurement && outcome.status === "VALID") {
+    const seq = sequentialCrossoverBytesPerSecond(measurement);
+    const pipe = pipelinedCrossoverBytesPerSecond(measurement);
+    const source = sourceBitrateBytesPerSecond(measurement);
+    const coverage = frameCoverage(measurement);
+
+    lines.push("THIS FILE");
+    lines.push(`  RAW BYTES:     ${measurement.rawBytes}`);
+    lines.push(`  ENCODED BYTES: ${measurement.encodedBytes}`);
+    lines.push(
+      "  (encoded is summed chunk payload: no container, no audio, no framing,",
+    );
+    lines.push("   while raw is a whole QuickTime file. Not an on-wire size.)");
+    lines.push(
+      `  RATIO:         ${measurement.encodedBytes > 0 ? (measurement.rawBytes / measurement.encodedBytes).toFixed(2) : "not computed"}x`,
+    );
+    lines.push(
+      `  PRODUCTIVE:    ${(measurement.transcodeMs / 1000).toFixed(1)} s`,
+    );
+    lines.push(`  HIDDEN:        ${(input.hiddenMs / 1000).toFixed(1)} s`);
+    lines.push(`  DURATION:      ${measurement.durationSeconds.toFixed(1)} s`);
+    lines.push(
+      `  FRAMES:        ${measurement.framesEncoded} of ${measurement.framesExpected} expected` +
+        (coverage === null ? "" : ` (${(coverage * 100).toFixed(1)} percent)`),
+    );
+    lines.push(
+      "  (frames expected is duration times frame rate. No browser API",
+    );
+    lines.push("   reports a file's true frame count, so this is arithmetic.)");
+    lines.push(`  PEAK FRAMES:   ${measurement.peakOpenFrames} open at once`);
+    lines.push(`  SEQUENTIAL:    ${formatMbit(seq)}`);
+    lines.push(`  PIPELINED:     ${formatMbit(pipe)}`);
+    lines.push(`  SOURCE RATE:   ${formatMbit(source)}`);
+
+    if (looksLikeSourceBitrate(pipe, source)) {
+      lines.push("");
+      lines.push(
+        "  !! THE PIPELINED NUMBER EQUALS THE SOURCE RATE. That happens when",
+      );
+      lines.push(
+        "     the frames arrive at playback speed, and it makes the pipelined",
+      );
+      lines.push(
+        "     figure a restatement of how long the video is rather than",
+      );
+      lines.push("     anything about this phone. Read the ceiling instead.");
+    }
+    lines.push("");
+  } else {
+    lines.push("THIS FILE");
+    lines.push("  CROSSOVER:     NOT REPORTED");
+    lines.push("");
+  }
+
+  lines.push(
+    `DECISION BANDS:  viable at or above ${VERDICT_BANDS.viableMbit} Mbit/s, not viable below ${VERDICT_BANDS.notViableMbit} Mbit/s`,
+  );
+  if (ceilingMbit !== null) {
+    lines.push(`CEILING READS:   ${ceilingMbit.toFixed(2)} Mbit/s`);
+  }
+
+  return lines.join("\n");
+}
