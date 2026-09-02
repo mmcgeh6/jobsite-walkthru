@@ -5896,16 +5896,26 @@ console.log("\n-- the how to guide --");
     `(${landedUnderHeader} landed under it)`,
   );
 
-  // Back to the top first: the jumps above left the page scrolled to the last
-  // section, and the sampler clips 1px screenshots at viewport coordinates, so
-  // a box that is mostly above the viewport reads as "not measured". The
-  // section index is measured rather than the container because it sits
-  // wholly inside the viewport at 390px and its rows centre their text, so
-  // the ground sample two pixels into its corner is page fill, not a glyph.
+  // A NODE THAT PAINTS ITS OWN TEXT, which took two wrong answers to learn and
+  // is the whole reason this comment is long. The container reported "not
+  // measured", because the jumps above leave the page scrolled to the last
+  // section and the sampler clips 1px screenshots at viewport coordinates, so
+  // a tall box is mostly off-screen. Scrolling back fixed that and produced a
+  // second wrong answer, 1.015 from the section index: a nav holds its text in
+  // descendant links, so the grid sampled the gaps between rows and the face
+  // probe reported no font for the node at all. That pair, a ratio near 1
+  // beside a face probe that resolved nothing, is what a container looks like
+  // here, and neither number is a claim about the page.
+  //
+  // The first bullet of the narration section instead: it holds text nodes
+  // directly, it is three lines tall so the 5-row grid lands inside the
+  // glyphs, and its left padding carries the marker, so the ground sample two
+  // pixels into the corner is page fill. Scrolled to the top because the box
+  // still has to be in the viewport to be sampled at all.
   await page.evaluate(() => window.scrollTo(0, 0));
   const guideContrast = await paintedTextContrast(
     page,
-    'nav[aria-label="Sections"]',
+    "#film li:first-of-type",
   ).catch(() => null);
   check(
     "the guide's body text is legible",
