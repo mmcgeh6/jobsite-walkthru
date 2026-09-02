@@ -442,18 +442,53 @@ describe("runCeilingPass", () => {
     expect(result.errored).toBe(false);
   });
 
-  it("encodes at the SETTING's dimensions, not at 1080p", async () => {
-    // Benchmarking a size the decision does not use measures nothing the
-    // decision needs.
-    const probe = vi.fn(async () => ({ supported: true }));
-    const { seams } = fakeSeams({ isConfigSupported: probe });
-    await runCeilingPass(seams, ENCODE_SETTINGS.a, 2, paintSpy());
-    expect(probe).toHaveBeenCalledWith(
-      expect.objectContaining({
-        width: ENCODE_SETTINGS.a.maxEdge,
-        height: ENCODE_SETTINGS.a.maxEdge,
-      }),
-    );
+  it("benchmarks the SHAPE the real encode targets, at both settings", async () => {
+    // Two defects in one line, both found in production rather than here.
+    //
+    // The first version asserted only the probe config, so the pass could
+    // probe one size and draw its frames from another with the suite green,
+    // which is exactly the mismatch the name warns about. It now asserts the
+    // SURFACE too, and both settings, so a hardcoded constant cannot satisfy
+    // it.
+    //
+    // The second is the shape itself. It used to be a square at the long
+    // edge: 1.78 times the pixel count of the 16:9 frame the decision is
+    // about, and at the larger setting 1920x1920, which exceeds the level
+    // every candidate codec declares. Nothing accepted it, so that benchmark
+    // reported nothing in every production run, and a phone strict enough to
+    // refuse the smaller square would have produced no verdict at all.
+    for (const setting of [ENCODE_SETTINGS.a, ENCODE_SETTINGS.b]) {
+      const probe = vi.fn(async () => ({ supported: true }));
+      const { seams } = fakeSeams({ isConfigSupported: probe });
+      await runCeilingPass(seams, setting, 2, paintSpy());
+      const expected = {
+        width: setting.maxEdge,
+        height: Math.round((setting.maxEdge * 9) / 16),
+      };
+      expect(probe).toHaveBeenCalledWith(expect.objectContaining(expected));
+      expect(seams.createSurface).toHaveBeenCalledWith(expected);
+    }
+  });
+
+  it("benchmarks the literal 16:9 frames, pinned rather than recomputed", async () => {
+    // PINNED LITERALS on purpose. Deriving the expectation from the same
+    // formula the code uses would let a drift to 4:3 or 3:2 satisfy both
+    // sides at once, which is the derived-input trap this repository keeps
+    // recording. These two numbers are the shapes the client's footage
+    // actually has.
+    //
+    // The name no longer claims a relationship to the FILE pass, because this
+    // does not measure one: the benchmark is a fixed frame and the file pass
+    // scales to its source, so for a small or elongated source the benchmark
+    // is the larger of the two. That residual is documented where it lives.
+    for (const [setting, width, height] of [
+      [ENCODE_SETTINGS.a, 1280, 720],
+      [ENCODE_SETTINGS.b, 1920, 1080],
+    ] as const) {
+      const { seams } = fakeSeams();
+      await runCeilingPass(seams, setting, 1, paintSpy());
+      expect(seams.createSurface).toHaveBeenCalledWith({ width, height });
+    }
   });
 
   it("waits for the encoder queue to drain instead of unbounded submission", async () => {
