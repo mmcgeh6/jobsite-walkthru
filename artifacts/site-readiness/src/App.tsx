@@ -13,17 +13,13 @@ import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
+import { HowTo } from "@/pages/how-to";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
 
 // Lazy so the encoder plumbing stays out of the main bundle. See the route.
 const CompressionLab = lazy(() => import("@/pages/compression-lab"));
-// Lazy for its own reason: 13kB of static prose that most sessions never open,
-// downloaded on jobsite signal by every project manager who signs in.
-const HowTo = lazy(() =>
-  import("@/pages/how-to").then((m) => ({ default: m.HowTo })),
-);
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
 // expired session), so a global handler must ignore them.
@@ -121,21 +117,16 @@ function Router() {
           <ReportDetail />
         </RequireAuth>
       </Route>
-      {/* The guide, reached from the header on every signed-in screen. Lazy
-          for the same reason as its neighbour below, and its fallback carries
-          the same argument: on a jobsite link a blank screen and a wrong
-          address look identical. */}
+      {/* The guide, reached from the header on every signed-in screen.
+          EAGER, unlike its neighbour below, and the reason is the failure mode
+          rather than the size: nothing in this app catches a rejected chunk
+          request, so a lazy route on a jobsite link can blank the page with no
+          way back. The page is static prose importing nothing of its own, and
+          it is a fraction of a main chunk already past 500kB, so loading it up
+          front costs a project manager nothing they can measure. */}
       <Route path="/how-to">
         <RequireAuth>
-          <Suspense
-            fallback={
-              <p className="p-6 text-sm text-muted-foreground">
-                Loading the guide…
-              </p>
-            }
-          >
-            <HowTo />
-          </Suspense>
+          <HowTo />
         </RequireAuth>
       </Route>
       {/*
