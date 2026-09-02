@@ -8,13 +8,9 @@ import {
 } from "@workspace/video-upload";
 import {
   ENCODE_SETTINGS,
-  bytesPerSecondToMbit,
-  ceilingCrossoverBytesPerSecond,
+  decideOutcome,
   formatReport,
   frameCoverage,
-  ceilingRefusalReason,
-  refusalReason,
-  verdictForRun,
   type EncodeSetting,
   type Outcome,
   type ReportInput,
@@ -488,81 +484,47 @@ export default function CompressionLab() {
           },
         );
 
-        const coverage = filePass.measurement
-          ? frameCoverage(filePass.measurement)
-          : null;
         // TWO GATES, NOT ONE. The benchmark decides the verdict and needs no
         // decoding; the file numbers need a decode that may drop frames.
         // Coupling them threw away a clean benchmark whenever the decode fell
         // behind, which on production was every run.
-        const ceilingRefusal = ceilingRefusalReason({
-          measured: ceilingRun.ceiling !== null,
-          hadUnproductiveHiddenTime:
-            ceilingRun.hadUnproductiveHiddenTime ||
-            ceilingRunB.hadUnproductiveHiddenTime,
-          encoderErrored: ceilingRun.errored || ceilingRunB.errored,
-          flushRejected: ceilingRun.flushRejected || ceilingRunB.flushRejected,
+        // The whole decision, in one tested place. Every defect an
+        // independent review found in this feature lived in this wiring, and
+        // this wiring used to sit here, where a test cannot reach it without a
+        // real encoder.
+        const decision = decideOutcome({
+          ceiling: ceilingRun.ceiling,
+          ceilingFault: {
+            measured: ceilingRun.ceiling !== null,
+            // Pass A only. Pass B prints a comparison line and feeds no
+            // verdict, so letting its faults refuse the answer was the same
+            // over-coupling this change exists to remove, one level down.
+            hadUnproductiveHiddenTime: ceilingRun.hadUnproductiveHiddenTime,
+            encoderErrored: ceilingRun.errored,
+            flushRejected: ceilingRun.flushRejected,
+          },
+          ceilingB: ceilingRunB.ceiling,
+          ceilingBFault: {
+            measured: ceilingRunB.ceiling !== null,
+            hadUnproductiveHiddenTime: ceilingRunB.hadUnproductiveHiddenTime,
+            encoderErrored: ceilingRunB.errored,
+            flushRejected: ceilingRunB.flushRejected,
+          },
+          measurement: filePass.measurement,
+          observedFps: filePass.observedFps,
+          undecodable: filePass.undecodable,
+          fileFault: {
+            coverage: filePass.measurement
+              ? frameCoverage(filePass.measurement)
+              : null,
+            hadUnproductiveHiddenTime: filePass.hadUnproductiveHiddenTime,
+            encoderErrored: filePass.errored,
+            flushRejected: filePass.flushRejected,
+          },
         });
 
-        const fileRefusal = filePass.undecodable
-          ? "This phone could not decode the video at all, which is itself an answer."
-          : refusalReason({
-              coverage,
-              // The CEILING's hidden time counts too, and leaving it out was a
-              // real hole: the verdict is drawn from that pass alone, so a
-              // screen locking during it lowered the measured throughput and
-              // could print NOT VIABLE with nothing refusing, because the
-              // refusal only ever looked at the file pass.
-              hadUnproductiveHiddenTime: filePass.hadUnproductiveHiddenTime,
-              encoderErrored: filePass.errored,
-              flushRejected: filePass.flushRejected,
-            });
-
-        const ceilingBytesPerSecond =
-          ceilingRun.ceiling && filePass.measurement
-            ? ceilingCrossoverBytesPerSecond(ceilingRun.ceiling, {
-                rawBytes: filePass.measurement.rawBytes,
-                durationSeconds: filePass.measurement.durationSeconds,
-                sourceFps:
-                  filePass.measurement.framesExpected /
-                  Math.max(1, filePass.measurement.durationSeconds),
-              })
-            : null;
-
-        const ceilingBytesPerSecondB =
-          ceilingRunB.ceiling && filePass.measurement
-            ? ceilingCrossoverBytesPerSecond(ceilingRunB.ceiling, {
-                rawBytes: filePass.measurement.rawBytes,
-                durationSeconds: filePass.measurement.durationSeconds,
-                sourceFps:
-                  filePass.measurement.framesExpected /
-                  Math.max(1, filePass.measurement.durationSeconds),
-              })
-            : null;
-
-        const outcome: Outcome =
-          ceilingRefusal === null
-            ? {
-                status: "VALID",
-                // Gated on the measured file as well as the ceiling: a fast
-                // encoder cannot rescue an encode that made the file bigger,
-                // which is reachable on the smallest walkthrough in the set.
-                verdict: verdictForRun(
-                  bytesPerSecondToMbit(ceilingBytesPerSecond),
-                  // Only a TRUSTED file measurement may floor the verdict. A
-                  // short pass under-reports the encoded size, which would
-                  // wrongly look like a file that shrank.
-                  fileRefusal === null ? filePass.measurement : null,
-                ),
-              }
-            : {
-                status: "INVALID",
-                verdict: "REFUSED",
-                reason: ceilingRefusal,
-              };
-
         const reportInput: ReportInput = {
-          outcome,
+          outcome: decision.outcome,
           userAgent: navigator.userAgent,
           webCodecsPresent: support.webCodecs,
           secureContext: support.secure,
@@ -576,16 +538,20 @@ export default function CompressionLab() {
             size: file.size,
             lastModified: file.lastModified,
           },
-          measurement: fileRefusal === null ? filePass.measurement : null,
-          fileRefusal,
-          ceilingBytesPerSecond,
-          ceilingBytesPerSecondB,
+          measurement: decision.measurement,
+          fileRefusal: decision.fileRefusal,
+          ceilingBytesPerSecond: decision.ceilingBytesPerSecond,
+          ceilingBytesPerSecondB: decision.ceilingBytesPerSecondB,
           ceilingEncodedBytes: ceilingRun.ceiling?.encodedBytes ?? null,
           hiddenMs: filePass.hiddenMs,
         };
 
         clearPartial();
-        setPhase({ kind: "done", report: formatReport(reportInput), outcome });
+        setPhase({
+          kind: "done",
+          report: formatReport(reportInput),
+          outcome: decision.outcome,
+        });
       } catch (error: unknown) {
         // The failure is about to be reported on screen with its own reason,
         // so leaving a stored partial behind would make the NEXT load open

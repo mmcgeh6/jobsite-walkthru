@@ -771,3 +771,145 @@ export function formatReport(input: ReportInput): string {
 
   return lines.join("\n");
 }
+
+/**
+ * Everything the decision needs from the two passes, and nothing else.
+ *
+ * WHY THIS EXISTS AS A FUNCTION. Every defect an independent review found in
+ * this feature lived in the wiring between the passes and the verdict, and that
+ * wiring sat inside a React callback that needs a real `VideoEncoder` to reach.
+ * So the most defect-dense code in the feature was the only code with no tests.
+ * Moving it here does not make it prettier; it makes it reachable.
+ */
+export type DecisionInput = {
+  /** The benchmark that decides the verdict. */
+  ceiling: Ceiling | null;
+  ceilingFault: CeilingRefusalInput;
+  /** The comparison benchmark. Feeds a printed line and nothing else. */
+  ceilingB: Ceiling | null;
+  /**
+   * Whether the comparison benchmark is trustworthy.
+   *
+   * Its faults deliberately cannot refuse the verdict, since it feeds no part
+   * of one. But dropping them entirely left a failed pass printing its number
+   * with nothing saying it was short, which is the quiet kind of wrong this
+   * whole feature keeps producing. It is suppressed instead.
+   */
+  ceilingBFault: CeilingRefusalInput;
+  /** Null when the device could not decode the file at all. */
+  measurement: Measurement | null;
+  /** Null when fewer than two frames arrived, so no rate was observed. */
+  observedFps: number | null;
+  undecodable: boolean;
+  fileFault: FileRefusalInput;
+};
+
+export type Decision = {
+  outcome: Outcome;
+  /** Suppressed file numbers, or null when they may be read. */
+  fileRefusal: string | null;
+  /** What `formatReport` should print, already gated. */
+  measurement: Measurement | null;
+  ceilingBytesPerSecond: number | null;
+  ceilingBytesPerSecondB: number | null;
+};
+
+export function decideOutcome(input: DecisionInput): Decision {
+  const fileRefusal = input.undecodable
+    ? "This phone could not decode the video at all, which is itself an answer."
+    : refusalReason(input.fileFault);
+
+  /**
+   * The crossover needs a DESCRIBABLE file, not a completely encoded one.
+   *
+   * The benchmark measures frames per second. Turning that into a bandwidth for
+   * this file needs the file's size, its duration and its frame rate, and the
+   * rate has to be one actually observed. A fallback rate invented to keep a
+   * coverage ratio sane is not an observation, and feeding it here inflated the
+   * crossover by orders of magnitude when a file pass died on its first frame.
+   */
+  const shape =
+    input.measurement && input.observedFps !== null
+      ? {
+          rawBytes: input.measurement.rawBytes,
+          durationSeconds: input.measurement.durationSeconds,
+          sourceFps: input.observedFps,
+        }
+      : null;
+
+  const ceilingBytesPerSecond =
+    input.ceiling && shape
+      ? ceilingCrossoverBytesPerSecond(input.ceiling, shape)
+      : null;
+  const ceilingBytesPerSecondB =
+    input.ceilingB &&
+    shape &&
+    ceilingRefusalReason(input.ceilingBFault) === null
+      ? ceilingCrossoverBytesPerSecond(input.ceilingB, shape)
+      : null;
+
+  const benchmarkFault = ceilingRefusalReason(input.ceilingFault);
+
+  /**
+   * A missing crossover is refused rather than read as a negative result.
+   *
+   * `verdictFromCeiling` answers NOT_VIABLE for a null, and its contract says
+   * that means the BENCHMARK could not be measured. Here the benchmark can be
+   * perfect while the missing piece is a description of the file, which is a
+   * different situation and the opposite of a negative finding. Without this
+   * the strongest available conclusion reached the tester as trustworthy.
+   */
+  const noCrossover =
+    ceilingBytesPerSecond === null
+      ? "The benchmark ran, but this video never played far enough to say how many frames a second it holds, so the benchmark cannot be turned into a figure for this file."
+      : null;
+
+  if (benchmarkFault !== null) {
+    return {
+      outcome: {
+        status: "INVALID",
+        verdict: "REFUSED",
+        reason: benchmarkFault,
+      },
+      fileRefusal,
+      measurement: fileRefusal === null ? input.measurement : null,
+      ceilingBytesPerSecond,
+      ceilingBytesPerSecondB,
+    };
+  }
+
+  if (noCrossover !== null) {
+    return {
+      // PARTIAL, not INVALID: the benchmark worked and the file did not, which
+      // is exactly the distinction this vocabulary was introduced to carry.
+      outcome: { status: "PARTIAL", verdict: "REFUSED", reason: noCrossover },
+      fileRefusal,
+      measurement: fileRefusal === null ? input.measurement : null,
+      ceilingBytesPerSecond,
+      ceilingBytesPerSecondB,
+    };
+  }
+
+  return {
+    outcome: {
+      status: "VALID",
+      /**
+       * The measurement is passed even when the file numbers are suppressed.
+       *
+       * Its only effect is the grown-file floor, and a short pass UNDER-reports
+       * the encoded size, so a total that already exceeds the source on a
+       * partial pass exceeds it on a complete one too. Withholding it threw
+       * away a conclusive downgrade and let a fast encoder report VIABLE for a
+       * file compression had already made bigger.
+       */
+      verdict: verdictForRun(
+        bytesPerSecondToMbit(ceilingBytesPerSecond),
+        input.measurement,
+      ),
+    },
+    fileRefusal,
+    measurement: fileRefusal === null ? input.measurement : null,
+    ceilingBytesPerSecond,
+    ceilingBytesPerSecondB,
+  };
+}

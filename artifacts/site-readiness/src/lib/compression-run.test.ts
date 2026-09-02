@@ -3,6 +3,7 @@ import { ENCODE_SETTINGS } from "./compression-probe";
 import {
   FrameLedger,
   MAX_ENCODE_QUEUE,
+  PROVISIONAL_FPS,
   VisibilityLedger,
   runCeilingPass,
   runFilePass,
@@ -737,6 +738,87 @@ describe("runFilePass", () => {
     await runFilePass(seams, source, ENCODE_SETTINGS.a, 1, () => {});
     expect(configs).toHaveLength(1);
     expect(configs[0]).not.toHaveProperty("framerate");
+  });
+
+  it("OBSERVES the source rate, and reports null when it could not", async () => {
+    // The single expression the whole verdict path rests on, and it had no test
+    // of its own: the decision-level tests exercise the CONSUMER of this field
+    // and would all pass against a producer that returned a made-up rate.
+    const { seams } = fakeSeams();
+    const { source } = fakeSource(facts, times.slice(0, 30));
+    const result = await runFilePass(
+      seams,
+      source,
+      ENCODE_SETTINGS.a,
+      1,
+      () => {},
+    );
+    // 29 intervals over 29/30 seconds is exactly 30fps.
+    expect(result.observedFps).toBeCloseTo(30, 6);
+  });
+
+  it("observes 15fps on a 15fps source, not the provisional 30", async () => {
+    // A rate returned as the provisional constant would pass the test above by
+    // coincidence, because that source really is 30fps.
+    const { seams } = fakeSeams();
+    const fifteen = Array.from({ length: 30 }, (_, i) => i / 15);
+    const { source } = fakeSource(facts, fifteen);
+    const result = await runFilePass(
+      seams,
+      source,
+      ENCODE_SETTINGS.a,
+      1,
+      () => {},
+    );
+    expect(result.observedFps).toBeCloseTo(15, 6);
+    expect(result.observedFps).not.toBe(PROVISIONAL_FPS);
+  });
+
+  it("reports NULL when only one frame arrived, since there is no interval", async () => {
+    // The case that inflated a crossover by orders of magnitude: an encoder
+    // dying on the first frame left a fallback count that read as a fraction
+    // of a frame per second over a multi-minute clip.
+    const { seams } = fakeSeams();
+    const { source } = fakeSource(facts, times.slice(0, 1));
+    const result = await runFilePass(
+      seams,
+      source,
+      ENCODE_SETTINGS.a,
+      1,
+      () => {},
+    );
+    expect(result.observedFps).toBeNull();
+  });
+
+  it("reports NULL when no frame arrived at all", async () => {
+    const { seams } = fakeSeams();
+    const { source } = fakeSource(facts, []);
+    const result = await runFilePass(
+      seams,
+      source,
+      ENCODE_SETTINGS.a,
+      1,
+      () => {},
+    );
+    expect(result.observedFps).toBeNull();
+  });
+
+  it("reports NULL on every early exit, not just on a short frame run", async () => {
+    const { seams } = fakeSeams();
+    const { source } = fakeSource(facts, times, {
+      load: async () => {
+        throw new Error("cannot decode");
+      },
+    });
+    const result = await runFilePass(
+      seams,
+      source,
+      ENCODE_SETTINGS.a,
+      1,
+      () => {},
+    );
+    expect(result.undecodable).toBe(true);
+    expect(result.observedFps).toBeNull();
   });
 
   it("keeps the 352x200 walkthrough at its own size", async () => {
