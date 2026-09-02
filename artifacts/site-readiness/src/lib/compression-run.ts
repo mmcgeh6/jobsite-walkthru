@@ -512,6 +512,16 @@ export type FilePassResult = {
   frames: FrameLedger;
   /** Set when the device could not decode this file, which is a real answer. */
   undecodable: boolean;
+  /**
+   * The source frame rate actually OBSERVED, or null when none could be.
+   *
+   * Null means fewer than two frames arrived, so there was no interval to
+   * measure a rate over. It matters far outside this module: the benchmark's
+   * throughput is frames per second, and turning that into a bandwidth for a
+   * particular file needs that file's rate. Without it there is no crossover to
+   * report, and an invented one is worse than none.
+   */
+  observedFps: number | null;
 };
 
 /**
@@ -551,6 +561,7 @@ export async function runFilePass(
       hiddenMs: ledger.hiddenMs,
       frames,
       undecodable: false,
+      observedFps: null,
       ...over,
     };
   };
@@ -739,6 +750,11 @@ export async function runFilePass(
     hiddenMs: ledger.hiddenMs,
     frames,
     undecodable: false,
+    // Null unless a real interval was measured. The fallback above keeps
+    // framesExpected sane for the coverage ratio, but it is NOT an observation
+    // and must never be passed off as one.
+    observedFps:
+      spanSeconds > 0 && spanFrames > 0 ? spanFrames / spanSeconds : null,
   };
 }
 

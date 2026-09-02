@@ -13,6 +13,8 @@ import {
   looksLikeSourceBitrate,
   pickEncoderConfig,
   pipelinedCrossoverBytesPerSecond,
+  ceilingRefusalReason,
+  decideOutcome,
   refusalReason,
   sequentialCrossoverBytesPerSecond,
   sourceBitrateBytesPerSecond,
@@ -524,6 +526,64 @@ describe("verdictFromCeiling", () => {
   });
 });
 
+describe("a short file pass must not take the verdict down with it", () => {
+  // Found on production 2026-09-02: four runs in a row, frame coverage 75 to
+  // 91 percent, every one returning NOT A RESULT while the benchmark read a
+  // clean 22.84 Mbit/s each time. The two gates were one gate, so a decode
+  // that could not keep up discarded a measurement that had nothing to do
+  // with decoding.
+
+  const cleanCeiling = {
+    measured: true,
+    hadUnproductiveHiddenTime: false,
+    encoderErrored: false,
+    flushRejected: false,
+  };
+
+  it("does not refuse the verdict for poor FILE coverage", () => {
+    expect(ceilingRefusalReason(cleanCeiling)).toBeNull();
+    // The same conditions that refuse the file numbers.
+    expect(
+      refusalReason({
+        coverage: 0.783,
+        hadUnproductiveHiddenTime: false,
+        encoderErrored: false,
+        flushRejected: false,
+      }),
+    ).not.toBeNull();
+  });
+
+  it("tells the tester what to do about a short pass", () => {
+    // A refusal with no next step burns the one run we get on a real device.
+    const reason = refusalReason({
+      coverage: 0.783,
+      hadUnproductiveHiddenTime: false,
+      encoderErrored: false,
+      flushRejected: false,
+    });
+    expect(reason).toContain("shorter clip");
+    expect(reason).toContain("encoder speed below is still good");
+  });
+
+  it("refuses the verdict when the BENCHMARK itself is unusable", () => {
+    expect(
+      ceilingRefusalReason({ ...cleanCeiling, encoderErrored: true }),
+    ).toContain("error");
+    expect(
+      ceilingRefusalReason({ ...cleanCeiling, flushRejected: true }),
+    ).toContain("did not finish");
+    expect(
+      ceilingRefusalReason({
+        ...cleanCeiling,
+        hadUnproductiveHiddenTime: true,
+      }),
+    ).toContain("switched away");
+    expect(
+      ceilingRefusalReason({ ...cleanCeiling, measured: false }),
+    ).toContain("did not produce a measurement");
+  });
+});
+
 describe("verdictForRun: the ceiling alone is not enough", () => {
   it("refuses a file the encode made BIGGER, however fast the phone is", () => {
     // Reachable, not hypothetical: the 352x200 walkthrough stays 352x200 under
@@ -609,6 +669,7 @@ describe("formatReport", () => {
         lastModified: 1_753_000_000_000,
       },
       measurement,
+      fileRefusal: null,
       ceilingBytesPerSecond: 3_000_000,
       ceilingBytesPerSecondB: 2_000_000,
       ceilingEncodedBytes: 5_000_000,
@@ -642,12 +703,49 @@ describe("formatReport", () => {
     }
   });
 
+  it("prints the file refusal WHY beside the suppressed crossover", () => {
+    const text = formatReport(
+      input({
+        measurement: null,
+        fileRefusal: "Only 78.3 percent of the frames were encoded.",
+      }),
+    );
+    expect(text).toContain("CROSSOVER:     NOT REPORTED");
+    expect(text).toContain("WHY:           Only 78.3 percent");
+  });
+
+  it("still prints the verdict and the ceiling when the file pass was short", () => {
+    // The whole point: a run like this is USABLE. It answers the question the
+    // spike asks, and only loses the per-file numbers.
+    const text = formatReport(
+      input({
+        outcome: { status: "VALID", verdict: "CAVEAT" },
+        measurement: null,
+        fileRefusal: "Only 78.3 percent of the frames were encoded.",
+      }),
+    );
+    expect(text).toContain("RUN STATUS:      VALID");
+    expect(text).toContain("VERDICT:         CAVEAT");
+    expect(text).toContain("ENCODER CEILING");
+    expect(text).not.toContain("NOT A RESULT");
+  });
+
+  it("does not reference a ratio line that a suppressed file pass never prints", () => {
+    // The audio note said "the ratio below", and a refused file pass prints no
+    // RATIO line at all, so the sentence pointed at nothing.
+    const text = formatReport(
+      input({ measurement: null, fileRefusal: "short" }),
+    );
+    expect(text).not.toContain("ratio below");
+  });
+
   it("says it measured video only, because the analysis reads the narration", () => {
     // gemini.ts: "Treat narration as the primary signal". A canvas pipeline
     // carries no audio, so a good ratio here is not achievable as-is.
     const text = formatReport(input());
     expect(text).toContain("VIDEO ONLY");
-    expect(text).toContain("no audio track");
+    expect(text).toContain("encodes picture only");
+    expect(text).toContain("has to carry");
   });
 
   it("carries no cookie, session or identity, since it is pasted onto a board", () => {
@@ -795,5 +893,212 @@ describe("formatReport", () => {
     expect(text).toContain("NOT A RESULT");
     expect(text).toContain("CROSSOVER:     NOT REPORTED");
     expect(text).toContain("not reported");
+  });
+});
+
+describe("decideOutcome: the seam where every leak lived", () => {
+  // This wiring used to sit inside a React callback that needs a real
+  // VideoEncoder to reach, so the most defect-dense code in the feature was the
+  // only code with no tests. Two independent reviewers plus a triage pass found
+  // four ways a file-side fault reached the verdict. Each is a case below.
+
+  const CLEAN_CEILING = {
+    framesEncoded: 900,
+    elapsedMs: 10_000,
+    encodedBytes: 5_000,
+  };
+  const NO_FAULT = {
+    measured: true,
+    hadUnproductiveHiddenTime: false,
+    encoderErrored: false,
+    flushRejected: false,
+  };
+  const CLEAN_FILE = {
+    coverage: 1,
+    hadUnproductiveHiddenTime: false,
+    encoderErrored: false,
+    flushRejected: false,
+  };
+  const MEASUREMENT = {
+    rawBytes: 315_919_143,
+    encodedBytes: 60_000_000,
+    transcodeMs: 30_000,
+    durationSeconds: 250,
+    framesEncoded: 7_480,
+    framesExpected: 7_500,
+    peakOpenFrames: 3,
+  };
+
+  function decide(over = {}) {
+    return decideOutcome({
+      ceiling: CLEAN_CEILING,
+      ceilingFault: NO_FAULT,
+      ceilingB: CLEAN_CEILING,
+      ceilingBFault: NO_FAULT,
+      measurement: MEASUREMENT,
+      observedFps: 30,
+      undecodable: false,
+      fileFault: CLEAN_FILE,
+      ...over,
+    });
+  }
+
+  it("gives a real verdict for a clean run", () => {
+    const d = decide();
+    expect(d.outcome.status).toBe("VALID");
+    // The exact band, not merely "not refused", which three of the four
+    // possible values would satisfy.
+    expect(d.outcome.verdict).toBe("CAVEAT");
+    expect(d.ceilingBytesPerSecond).not.toBeNull();
+    expect(d.measurement).not.toBeNull();
+  });
+
+  it("KEEPS the verdict when only the file pass was short", () => {
+    // The reason this whole change exists. Four production runs in a row lost a
+    // clean benchmark to a decode that could not keep up.
+    const d = decide({ fileFault: { ...CLEAN_FILE, coverage: 0.783 } });
+    expect(d.outcome.status).toBe("VALID");
+    expect(d.outcome.verdict).not.toBe("REFUSED");
+    expect(d.fileRefusal).toContain("shorter clip");
+    // ...and suppresses the untrustworthy file numbers while doing it.
+    expect(d.measurement).toBeNull();
+    expect(d.ceilingBytesPerSecond).not.toBeNull();
+  });
+
+  it("returns PARTIAL and REFUSED, not NOT_VIABLE, when the file could not be described", () => {
+    // The regression the first version of this split introduced, and the one
+    // both bots missed. A null crossover fell through to verdictFromCeiling,
+    // whose contract says null means the BENCHMARK failed, so an undecodable
+    // file produced the strongest negative conclusion available, at status
+    // VALID, with no crossover printed beside it.
+    const d = decide({
+      measurement: null,
+      observedFps: null,
+      undecodable: true,
+    });
+    expect(d.outcome.status).toBe("PARTIAL");
+    expect(d.outcome.verdict).toBe("REFUSED");
+    expect(d.ceilingBytesPerSecond).toBeNull();
+  });
+
+  it("REFUSES when no source rate was observed, instead of inflating the crossover", () => {
+    // A file pass that dies on its first frame leaves an expected-frame count
+    // of 1. Over a multi-minute clip that reads as a fraction of a frame per
+    // second, which inflates the crossover by orders of magnitude straight
+    // into VIABLE.
+    const d = decide({
+      observedFps: null,
+      measurement: { ...MEASUREMENT, framesEncoded: 1, framesExpected: 1 },
+      fileFault: { ...CLEAN_FILE, encoderErrored: true },
+    });
+    expect(d.outcome.verdict).toBe("REFUSED");
+    expect(d.ceilingBytesPerSecond).toBeNull();
+  });
+
+  it("POSITIVE CONTROL: an observed rate DOES produce a crossover", () => {
+    // Without this the two refusals above would pass against a decideOutcome
+    // that never computed a crossover at all.
+    expect(decide({ observedFps: 30 }).ceilingBytesPerSecond).not.toBeNull();
+  });
+
+  it("keeps the grown-file downgrade even when the file pass is untrusted", () => {
+    // A short pass UNDER-reports the encoded size, so a total that already
+    // exceeds the source on a partial pass exceeds it on a complete one too.
+    // Withholding the measurement threw that conclusive downgrade away.
+    //
+    // THE FIXTURE IS THE INSTRUMENT HERE. An earlier version used a file whose
+    // ceiling already landed under the not-viable floor, so this assertion
+    // passed whether the downgrade fired or not, and a mutation battery walked
+    // two mutants straight past it. These numbers put the two in opposition:
+    // the ceiling alone says VIABLE, and only the grown file pulls it down.
+    const grown = {
+      ...MEASUREMENT,
+      rawBytes: 600_000_000,
+      encodedBytes: 700_000_000,
+    };
+    const ceilingAlone = decide({
+      measurement: { ...grown, encodedBytes: 1_000 },
+    });
+    expect(ceilingAlone.outcome.verdict).toBe("VIABLE");
+
+    const d = decide({
+      fileFault: { ...CLEAN_FILE, coverage: 0.5 },
+      measurement: grown,
+    });
+    expect(d.outcome.status).toBe("VALID");
+    expect(d.outcome.verdict).toBe("NOT_VIABLE");
+    // Still suppressed in the report, because the NUMBERS are untrustworthy
+    // even though the inequality is not.
+    expect(d.measurement).toBeNull();
+  });
+
+  it("lets the BENCHMARK's own faults refuse the verdict", () => {
+    for (const fault of [
+      { encoderErrored: true },
+      { flushRejected: true },
+      { hadUnproductiveHiddenTime: true },
+      { measured: false },
+    ]) {
+      const d = decide({ ceilingFault: { ...NO_FAULT, ...fault } });
+      expect(d.outcome.status).toBe("INVALID");
+      expect(d.outcome.verdict).toBe("REFUSED");
+    }
+  });
+
+  it("names the BENCHMARK as the fault when both refusals apply at once", () => {
+    // The shape production actually produces, and the one the loop above
+    // cannot: a failed benchmark has no ceiling, so `measured` is false AND
+    // the crossover is missing, so both refusals fire together. Reordering
+    // them left the status merely wrong and the REASON factually false, since
+    // it blamed a video that was fine for a benchmark that never ran.
+    const d = decide({
+      ceiling: null,
+      ceilingFault: { ...NO_FAULT, measured: false, encoderErrored: true },
+    });
+    expect(d.outcome.status).toBe("INVALID");
+    expect(d.outcome.verdict).toBe("REFUSED");
+    expect(d.outcome).toHaveProperty("reason");
+    const reason = (d.outcome as { reason: string }).reason;
+    expect(reason).toContain("during the benchmark");
+    expect(reason).not.toContain("never played far enough");
+  });
+
+  it("suppresses the comparison number when THAT pass failed", () => {
+    // Its faults must not refuse the verdict, and must not print a figure with
+    // nothing saying it was short either.
+    const d = decide({ ceilingBFault: { ...NO_FAULT, encoderErrored: true } });
+    expect(d.outcome.status).toBe("VALID");
+    expect(d.ceilingBytesPerSecondB).toBeNull();
+    expect(d.ceilingBytesPerSecond).not.toBeNull();
+  });
+
+  it("does NOT let the comparison benchmark refuse the verdict", () => {
+    // Pass B prints one line and feeds nothing the verdict reads. Letting its
+    // faults refuse the answer was the same over-coupling, one level down.
+    const d = decide({ ceilingB: null });
+    expect(d.outcome.status).toBe("VALID");
+    expect(d.ceilingBytesPerSecondB).toBeNull();
+    expect(d.ceilingBytesPerSecond).not.toBeNull();
+  });
+
+  it("reports the COMPARISON pass's own speed, not a copy of the first", () => {
+    // Every fixture handed B the same object as A, so nothing noticed when the
+    // comparison line was computed from pass A instead. That prints one number
+    // twice under two labels and destroys the only thing the line is for.
+    const d = decide({
+      ceilingB: { framesEncoded: 450, elapsedMs: 10_000, encodedBytes: 5_000 },
+    });
+    expect(d.ceilingBytesPerSecond).not.toBeNull();
+    expect(d.ceilingBytesPerSecondB).not.toBeNull();
+    // Half the frames in the same time is half the throughput.
+    expect(d.ceilingBytesPerSecondB!).toBeCloseTo(
+      d.ceilingBytesPerSecond! / 2,
+      0,
+    );
+  });
+
+  it("refuses when the container reported no duration", () => {
+    const d = decide({ measurement: { ...MEASUREMENT, durationSeconds: 0 } });
+    expect(d.outcome.verdict).toBe("REFUSED");
   });
 });

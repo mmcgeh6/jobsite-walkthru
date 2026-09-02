@@ -8,12 +8,9 @@ import {
 } from "@workspace/video-upload";
 import {
   ENCODE_SETTINGS,
-  bytesPerSecondToMbit,
-  ceilingCrossoverBytesPerSecond,
+  decideOutcome,
   formatReport,
   frameCoverage,
-  refusalReason,
-  verdictForRun,
   type EncodeSetting,
   type Outcome,
   type ReportInput,
@@ -487,75 +484,47 @@ export default function CompressionLab() {
           },
         );
 
-        const coverage = filePass.measurement
-          ? frameCoverage(filePass.measurement)
-          : null;
-        const refusal = filePass.undecodable
-          ? "This phone could not decode the video at all, which is itself an answer."
-          : refusalReason({
-              coverage,
-              // The CEILING's hidden time counts too, and leaving it out was a
-              // real hole: the verdict is drawn from that pass alone, so a
-              // screen locking during it lowered the measured throughput and
-              // could print NOT VIABLE with nothing refusing, because the
-              // refusal only ever looked at the file pass.
-              hadUnproductiveHiddenTime:
-                filePass.hadUnproductiveHiddenTime ||
-                ceilingRun.hadUnproductiveHiddenTime ||
-                ceilingRunB.hadUnproductiveHiddenTime,
-              // All three passes, same as the hidden-time check above. An
-              // errored second ceiling would otherwise print its number with
-              // nothing saying it was short.
-              encoderErrored:
-                filePass.errored || ceilingRun.errored || ceilingRunB.errored,
-              flushRejected:
-                filePass.flushRejected ||
-                ceilingRun.flushRejected ||
-                ceilingRunB.flushRejected,
-            });
-
-        const ceilingBytesPerSecond =
-          ceilingRun.ceiling && filePass.measurement
-            ? ceilingCrossoverBytesPerSecond(ceilingRun.ceiling, {
-                rawBytes: filePass.measurement.rawBytes,
-                durationSeconds: filePass.measurement.durationSeconds,
-                sourceFps:
-                  filePass.measurement.framesExpected /
-                  Math.max(1, filePass.measurement.durationSeconds),
-              })
-            : null;
-
-        const ceilingBytesPerSecondB =
-          ceilingRunB.ceiling && filePass.measurement
-            ? ceilingCrossoverBytesPerSecond(ceilingRunB.ceiling, {
-                rawBytes: filePass.measurement.rawBytes,
-                durationSeconds: filePass.measurement.durationSeconds,
-                sourceFps:
-                  filePass.measurement.framesExpected /
-                  Math.max(1, filePass.measurement.durationSeconds),
-              })
-            : null;
-
-        const outcome: Outcome =
-          refusal === null
-            ? {
-                status: "VALID",
-                // Gated on the measured file as well as the ceiling: a fast
-                // encoder cannot rescue an encode that made the file bigger,
-                // which is reachable on the smallest walkthrough in the set.
-                verdict: verdictForRun(
-                  bytesPerSecondToMbit(ceilingBytesPerSecond),
-                  filePass.measurement,
-                ),
-              }
-            : {
-                status: filePass.undecodable ? "PARTIAL" : "INVALID",
-                verdict: "REFUSED",
-                reason: refusal,
-              };
+        // TWO GATES, NOT ONE. The benchmark decides the verdict and needs no
+        // decoding; the file numbers need a decode that may drop frames.
+        // Coupling them threw away a clean benchmark whenever the decode fell
+        // behind, which on production was every run.
+        // The whole decision, in one tested place. Every defect an
+        // independent review found in this feature lived in this wiring, and
+        // this wiring used to sit here, where a test cannot reach it without a
+        // real encoder.
+        const decision = decideOutcome({
+          ceiling: ceilingRun.ceiling,
+          ceilingFault: {
+            measured: ceilingRun.ceiling !== null,
+            // Pass A only. Pass B prints a comparison line and feeds no
+            // verdict, so letting its faults refuse the answer was the same
+            // over-coupling this change exists to remove, one level down.
+            hadUnproductiveHiddenTime: ceilingRun.hadUnproductiveHiddenTime,
+            encoderErrored: ceilingRun.errored,
+            flushRejected: ceilingRun.flushRejected,
+          },
+          ceilingB: ceilingRunB.ceiling,
+          ceilingBFault: {
+            measured: ceilingRunB.ceiling !== null,
+            hadUnproductiveHiddenTime: ceilingRunB.hadUnproductiveHiddenTime,
+            encoderErrored: ceilingRunB.errored,
+            flushRejected: ceilingRunB.flushRejected,
+          },
+          measurement: filePass.measurement,
+          observedFps: filePass.observedFps,
+          undecodable: filePass.undecodable,
+          fileFault: {
+            coverage: filePass.measurement
+              ? frameCoverage(filePass.measurement)
+              : null,
+            hadUnproductiveHiddenTime: filePass.hadUnproductiveHiddenTime,
+            encoderErrored: filePass.errored,
+            flushRejected: filePass.flushRejected,
+          },
+        });
 
         const reportInput: ReportInput = {
-          outcome,
+          outcome: decision.outcome,
           userAgent: navigator.userAgent,
           webCodecsPresent: support.webCodecs,
           secureContext: support.secure,
@@ -569,15 +538,20 @@ export default function CompressionLab() {
             size: file.size,
             lastModified: file.lastModified,
           },
-          measurement: filePass.measurement,
-          ceilingBytesPerSecond,
-          ceilingBytesPerSecondB,
+          measurement: decision.measurement,
+          fileRefusal: decision.fileRefusal,
+          ceilingBytesPerSecond: decision.ceilingBytesPerSecond,
+          ceilingBytesPerSecondB: decision.ceilingBytesPerSecondB,
           ceilingEncodedBytes: ceilingRun.ceiling?.encodedBytes ?? null,
           hiddenMs: filePass.hiddenMs,
         };
 
         clearPartial();
-        setPhase({ kind: "done", report: formatReport(reportInput), outcome });
+        setPhase({
+          kind: "done",
+          report: formatReport(reportInput),
+          outcome: decision.outcome,
+        });
       } catch (error: unknown) {
         // The failure is about to be reported on screen with its own reason,
         // so leaving a stored partial behind would make the NEXT load open
@@ -674,7 +648,7 @@ export default function CompressionLab() {
             measurement still reports, but it may say the result cannot be
             trusted.
           </li>
-          <li>Choose one of the walkthrough videos below.</li>
+          <li>Pick a walkthrough video with the Choose File button.</li>
           <li>
             Press Measure and keep this screen on. A 4 minute video takes about
             4 minutes.
@@ -694,8 +668,8 @@ export default function CompressionLab() {
             <div className="min-w-0">
               <p className="font-medium">A previous run stopped early.</p>
               <p className="mt-1 font-mono text-xs break-words">
-                {recovered.phase}, {recovered.framesEncoded} of{" "}
-                {recovered.framesExpected} frames, {recovered.at}
+                {recovered.framesEncoded} of {recovered.framesExpected} frames,{" "}
+                {new Date(recovered.at).toLocaleString()}
               </p>
               <p className="mt-1">
                 That usually means the screen locked or the tab was closed.
@@ -784,7 +758,9 @@ export default function CompressionLab() {
             : phase.kind === "file"
               ? `Encoding the video, ${phase.framesEncoded} frames done.`
               : phase.kind === "done"
-                ? "Measurement finished. The result is below."
+                ? phase.outcome.status === "VALID"
+                  ? "Measurement finished. The result is below."
+                  : "Measurement finished, but the result cannot be trusted. The reason is the first line of the block below."
                 : phase.kind === "failed"
                   ? "The measurement stopped."
                   : ""}
@@ -876,6 +852,12 @@ export default function CompressionLab() {
             </Button>
             {copyFailed && (
               <p
+                // ANNOUNCED, not just rendered. Without this a screen reader
+                // user presses Copy, hears nothing, and walks away believing
+                // the block is on the clipboard. `alert` rather than a polite
+                // region because the page already has one for progress and a
+                // failed copy needs to interrupt rather than queue behind it.
+                role="alert"
                 className="mt-2 text-sm flex items-start gap-2"
                 data-testid="copy-failed"
               >
