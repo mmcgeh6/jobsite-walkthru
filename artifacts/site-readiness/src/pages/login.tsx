@@ -15,8 +15,10 @@ import {
   AUTH_QUERY_OPTIONS,
   LOGIN_TIMEOUT_MS,
   clearSessionEnded,
+  hasReturnTarget,
   noteSessionConfirmed,
   sessionDidEnd,
+  takeReturnTarget,
 } from "@/lib/auth";
 import {
   isServerError,
@@ -126,6 +128,22 @@ export function Login() {
    * return and breaks the rules of hooks on the already-signed-in path.
    */
   const [showReason, setShowReason] = useState(sessionDidEnd);
+  /**
+   * Whether that sentence gets its second clause.
+   *
+   * READ AT MOUNT AND NOT CONSUMED. `takeReturnTarget` spends the target, so
+   * reading it here would leave the success handler below with nothing and
+   * land the person on the dashboard: the exact bug, with the sentence
+   * promising otherwise on the way in.
+   *
+   * State rather than a live call for the same reason as `showReason`: the
+   * module value has no subscription, and both are spent together on the first
+   * submit. THEIR LIFETIMES DIFFER AFTER THAT, deliberately. `sessionEnded` is
+   * cleared on submit; the target survives until the sign in SUCCEEDS, because
+   * a failed attempt has not taken anybody anywhere yet. Nothing may gate the
+   * target's consumption on `sessionDidEnd()`.
+   */
+  const [showReturn, setShowReturn] = useState(hasReturnTarget);
 
   /**
    * ON THE HOOK, NOT ON THE `mutate()` CALL, and this side is the one that
@@ -180,7 +198,14 @@ export function Login() {
         // It is ALSO what sweeps the previous person's drafts now, so this call
         // is load-bearing twice over. See `noteSessionConfirmed`.
         noteSessionConfirmed(signedIn.user.id);
-        navigate("/");
+        // The report they were on, if this is the person who was taken off
+        // it. `takeReturnTarget` refuses and clears for anybody else, which is
+        // the shared-phone case: PM A's session lapses, PM B picks the handset
+        // up and signs in, and B gets the dashboard rather than A's jobsite.
+        //
+        // `replace`, like every other sign in detour here: the sign in screen
+        // should not be a place Back can land.
+        navigate(takeReturnTarget(signedIn.user.id) ?? "/", { replace: true });
       },
     },
   });
@@ -205,7 +230,7 @@ export function Login() {
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
   // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
   const { data: me } = useGetCurrentUser(AUTH_QUERY_OPTIONS);
-  if (me?.user) return <Redirect to="/" />;
+  if (me?.user) return <Redirect to="/" replace />;
 
   const showProblem = (next: SignInProblem) => {
     setProblem(next);
@@ -233,6 +258,7 @@ export function Login() {
     // Not on keystroke, the way the failure box clears. The reason is not a
     // claim about what is typed, so typing does not falsify it, and clearing on
     // keystroke would snatch it away mid sentence from a slow reader.
+    if (showReturn) setShowReturn(false);
     if (showReason) {
       setShowReason(false);
       clearSessionEnded();
@@ -383,7 +409,10 @@ export function Login() {
               data-signin-reason="session-ended"
               className="mb-6 border-l-4 border-foreground/30 bg-muted/50 py-2 pl-4 font-mono text-sm"
             >
-              Your session ended. Nothing you saved has been lost.
+              Your session ended. Nothing you saved has been lost
+              {showReturn
+                ? ", and signing in returns you to the report you were on."
+                : "."}
             </p>
           )}
 

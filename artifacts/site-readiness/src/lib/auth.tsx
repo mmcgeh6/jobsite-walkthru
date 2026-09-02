@@ -1,5 +1,11 @@
-import { ReactNode, useEffect, useRef, useState } from "react";
-import { Link, Redirect, useLocation } from "wouter";
+import {
+  ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { Link, useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle } from "lucide-react";
 import {
@@ -272,6 +278,119 @@ let tabUserId: number | null = null;
 let identityEpoch = 0;
 let signOutRequestedFor: number | null = null;
 let sessionEnded = false;
+/**
+ * Where to put a project manager back once they sign in again, and whose it is.
+ *
+ * ONLY A REPORT IS EVER A TARGET. A session ending on the dashboard would
+ * record `/`, and navigating to `/` is byte for byte what this screen already
+ * did, so recording it buys nothing and costs the guarantee that a held target
+ * is always a report. The sign in screen's sentence depends on that.
+ *
+ * THE OWNER IS NOT OPTIONAL, and the case is ordinary rather than contrived.
+ * `draft-stash.ts` and `noteSessionConfirmed` both spell out that a session
+ * expiring followed by somebody ELSE signing in passes through no sign out and
+ * no reload at all: on a shared jobsite phone the tab stays open all day. Sent
+ * back without an owner check, the next person to sign in lands on the
+ * previous person's report, with an editing surface on it. Every read is
+ * authorised server side and no PM is scoped out of any report, so this is a
+ * wrong-place landing rather than an exposure. It is still the axis
+ * `draft-stash.ts` picked a side on: prefer losing something over putting it
+ * in front of the wrong person.
+ *
+ * THE OWNER CANNOT COME FROM `confirmedTabUser()`, which is the trap. By the
+ * time a redirect renders, `noteProbeAnswer` has already set `tabUserId` to
+ * null, so the only place the lost person is still known is inside that
+ * function. It is captured there.
+ */
+let returnTargetPath: string | null = null;
+let returnTargetOwner: number | null = null;
+/** Who the session that just ended belonged to. Set beside `sessionEnded`. */
+let sessionEndedFor: number | null = null;
+
+/**
+ * The only paths this app will ever navigate to from a stored value.
+ *
+ * AN ALLOWLIST, NOT A SHAPE CHECK, and the difference is a live defect rather
+ * than a preference. `wouter/src/paths.js` runs `decodeURI` on the pathname
+ * before handing it to `useLocation`, so visiting `/%5Cevil.com` yields
+ * `/\evil.com`. That starts with exactly one slash, so "no scheme, no
+ * protocol-relative `//`" accepts it, and the URL parser then treats the
+ * backslash as a slash and reads it as cross origin. `history.pushState`
+ * refuses:
+ *
+ *     SecurityError: pushState() cannot update history to the URL https://evil.com/
+ *
+ * so it is not an open redirect. It is an uncaught exception thrown inside the
+ * sign in success handler AFTER the session has been created: the person is
+ * signed in, the screen does not move, and one crafted link handed to a signed
+ * out project manager does it. Matching the routes this app actually has costs
+ * the same line and cannot express any of that.
+ */
+const RETURN_TARGET = /^\/reports\/\d+$/;
+
+/**
+ * Remember where to come back to. Called only from `RedirectToLogin`.
+ *
+ * THE GATE IS IN HERE RATHER THAN AT THE CALL SITE so that a caller cannot
+ * forget it. Recording only when a session ENDED is what keeps three separate
+ * problems from existing: a cold start records nothing, so signing in from a
+ * bookmark still lands on the dashboard the way the card asks; every stored
+ * target therefore has a known owner, so no clock is needed, because a stale
+ * target can only ever be spent by the person it belongs to; and a 403, which
+ * `noteProbeAnswer` deliberately does not treat as an expiry, records nothing
+ * rather than looping somebody through a report they cannot open.
+ *
+ * THE PATH MUST BE A RENDER-PHASE READING of `useLocation()`, and passing
+ * `window.location.pathname` here is the mistake this comment exists to stop.
+ * By the time any effect in the redirecting tree runs, the URL has already
+ * moved to `/login`, so that reads back the sign in screen: the person is sent
+ * to the screen they just left, which bounces them to the dashboard, and the
+ * feature is a silent no-op that every direct-call test passes. `useLocation`
+ * is also base-relative both ways, so its value survives a `BASE_PATH` that is
+ * not `/` while `window.location.pathname` would have the base applied twice.
+ */
+export function rememberReturnTarget(path: string): void {
+  if (!sessionEnded || sessionEndedFor === null) return;
+  if (!RETURN_TARGET.test(path)) return;
+  returnTargetPath = path;
+  returnTargetOwner = sessionEndedFor;
+}
+
+/**
+ * Is there somewhere to go back to? Does NOT spend it.
+ *
+ * Separate from the consuming read because the sign in screen has to know
+ * whether to say so before anybody has signed in, and a consuming read there
+ * would leave the success handler with nothing and land the person on the
+ * dashboard, with an end-to-end test still green if that test renders a tree
+ * without the sentence in it.
+ */
+export function hasReturnTarget(): boolean {
+  return returnTargetPath !== null;
+}
+
+/**
+ * Spend the target, if it belongs to the person who just signed in.
+ *
+ * THE ID IS AN ARGUMENT rather than a call to `confirmedTabUser()`. The caller
+ * has `signedIn.user.id` in hand, and reading the module value instead would
+ * make this depend on `noteSessionConfirmed` having run first, inside a
+ * handler that already documents three separate ordering constraints.
+ *
+ * A mismatch CLEARS rather than keeping: somebody else is signing in, so the
+ * target is stale, and leaving it armed hands it to the next sign in.
+ */
+export function takeReturnTarget(userId: number): string | null {
+  const path = returnTargetOwner === userId ? returnTargetPath : null;
+  clearReturnTarget();
+  return path;
+}
+
+/** Forget it. A sign out that worked, and the tests. */
+export function clearReturnTarget(): void {
+  returnTargetPath = null;
+  returnTargetOwner = null;
+}
 
 /**
  * Record that this person asked to sign out, so the sign in screen stays quiet.
@@ -402,6 +521,10 @@ export function noteProbeAnswer(status: number | undefined): void {
     return;
   }
   sessionEnded = true;
+  // The ONLY moment the lost person is still known. `tabUserId` was cleared
+  // above, one shot, so `confirmedTabUser()` answers null from here onwards and
+  // the return target would have nobody to belong to.
+  sessionEndedFor = lost;
 }
 
 /** Did a session end on its own? Read by the sign in screen. */
@@ -425,6 +548,48 @@ export function resetSessionSignals(): void {
   identityEpoch = 0;
   signOutRequestedFor = null;
   sessionEnded = false;
+  sessionEndedFor = null;
+  clearReturnTarget();
+}
+
+/**
+ * Leave for the sign in screen, remembering where we left from.
+ *
+ * NOT wouter's `<Redirect>`, and that is the whole reason this component
+ * exists. `wouter/src/index.js` navigates inside `useIsomorphicLayoutEffect`,
+ * which is `useLayoutEffect` in a browser, so wrapping it and recording in a
+ * `useEffect` beside it puts the recording AFTER the URL has already moved.
+ * Measured, in four tree shapes: the passive effect does still run, so nothing
+ * is skipped, but `window.location.pathname` reads back `/login` by then.
+ * Parent, child and sibling ordering are all irrelevant, because a layout
+ * effect precedes every passive effect in a commit wherever it sits.
+ *
+ * One layout effect doing both, in order, removes the argument entirely. The
+ * path comes from RENDER, which is the only phase in which it is still the
+ * page the person was on.
+ *
+ * Note that the two statements' order is NOT observable and no test can pin
+ * it: `navigate` schedules an update React will not flush in the middle of a
+ * layout effect, so a statement after it still runs. The safety here is the
+ * shape, not a test.
+ *
+ * `replace` rather than a push, at every one of this app's sign in detours.
+ * History should record where somebody went, not where the app sent them. With
+ * a push, Back from the report they were just returned to lands on the sign in
+ * screen, which redirects to the dashboard, so Back becomes a loop between two
+ * screens with no way past either. That was already half true before anything
+ * returned them anywhere; making the landing feel like an ordinary navigation
+ * is what makes a thumb reach for Back and find it broken.
+ */
+function RedirectToLogin() {
+  const [from, navigate] = useLocation();
+  useLayoutEffect(() => {
+    rememberReturnTarget(from);
+    navigate("/login", { replace: true });
+    // Mount only. This tree is leaving.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return null;
 }
 
 /**
@@ -475,9 +640,9 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   const { data, error, errorUpdateCount, isPending, isFetching, refetch } =
     useGetCurrentUser(AUTH_QUERY_OPTIONS);
 
-  if (isSettledClientError(error)) return <Redirect to="/login" />;
+  if (isSettledClientError(error)) return <RedirectToLogin />;
   if (data?.user) return <>{children}</>;
-  if (data) return <Redirect to="/login" />;
+  if (data) return <RedirectToLogin />;
 
   // Once this has failed the panel stays up while it retries, which needs more
   // than `error`: see `isRetryingAfterFailure`, which this diff hoisted for the
@@ -494,7 +659,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     );
   }
   if (isPending) return <FullPageSpinner />;
-  return <Redirect to="/login" />;
+  return <RedirectToLogin />;
 }
 
 /** The current user, or undefined when not loaded / not authenticated. */
@@ -588,6 +753,14 @@ export function useLogoutAction() {
         // still be alive and that person may still be the one holding the
         // phone.
         clearAllDrafts();
+        // Beside the draft sweep and BELOW the epoch guard, for the same
+        // reason: a tab that changed hands must not have the newcomer's target
+        // destroyed by the previous person's late answer. Structurally this is
+        // the second of two guarantees for the same property, because a
+        // deliberate sign out never sets `sessionEnded` at all, so nothing was
+        // recorded to clear. Both are pinned separately, since either one alone
+        // keeps the suite green while the other is deleted.
+        clearReturnTarget();
       },
     },
   });
