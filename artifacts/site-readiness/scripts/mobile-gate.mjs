@@ -1811,9 +1811,10 @@ check(
 // control added before the dropzone is worth a deliberate look, and the failure
 // prints the count. Same shape as the ring-offset constant below.
 // The count is state-dependent by design: the stops before the dropzone are the
-// header link and Sign Out, and Sign Out only renders when someone is signed in,
-// so 2 and 3 are both legitimate. The cap allows one more than the measurement.
-// 5 since the guide link joined the header ahead of Sign Out.
+// brand link, the guide link and Sign Out, and the last two only render when
+// someone is signed in, so 3 and 4 are both legitimate. The cap allows one more
+// than the measurement, and it moved from 4 when the guide link joined the
+// header.
 const MAX_TAB_STOPS_TO_DROPZONE = 5;
 check(
   "the dropzone is where the reset says it should be in the tab order",
@@ -1825,7 +1826,7 @@ check(
   // live causes are named, since the check above already tells them apart.
   !dropzoneReached
     ? "(never reached the dropzone, so there is no position to judge)"
-    : `(${tabsUsed} of at most ${MAX_TAB_STOPS_TO_DROPZONE}; either a control was added ahead of the dropzone, or the reset only blurred, which measures 7)`,
+    : `(${tabsUsed} of at most ${MAX_TAB_STOPS_TO_DROPZONE}; either a control was added ahead of the dropzone, or the reset only blurred, which measures 8)`,
 );
 
 // The focus ring, read as PIXELS rather than as a computed style, for the same
@@ -5822,7 +5823,9 @@ check(
 // unit test can, because nothing in the package mounts the router or lays
 // anything out.
 console.log("\n-- the how to guide --");
-{
+// LABELLED so the tap check below can bail out of the rest: this is a bare
+// block at module top level, where `return` is a syntax error.
+guideChecks: {
   await page.goto(`${base}/`, { waitUntil: "networkidle" });
   const guideLink = page.getByRole("link", { name: /how to use this app/i });
   const guideBox = await guideLink.boundingBox().catch(() => null);
@@ -5856,7 +5859,20 @@ console.log("\n-- the how to guide --");
     arrived && new URL(page.url()).pathname === "/how-to",
     `(landed on ${new URL(page.url()).pathname})`,
   );
-  await page.screenshot({ path: `${OUT}/19-how-to.png`, fullPage: true });
+  // 25, not 19: the duplicate-names page already files 19.
+  await page.screenshot({ path: `${OUT}/25-how-to.png`, fullPage: true });
+
+  // NOTHING BELOW MEANS ANYTHING IF THE TAP DID NOT LAND. Without this the
+  // dashboard gets measured and filed as the guide, and every check passes
+  // about the wrong page, which is worse than a red run.
+  if (!arrived) {
+    check(
+      "the guide was reached, so the checks below measure it",
+      false,
+      "(still on the dashboard; the checks below are skipped)",
+    );
+    break guideChecks;
+  }
 
   check(
     "no horizontal overflow on the guide",
@@ -5870,30 +5886,39 @@ console.log("\n-- the how to guide --");
   // covering the sticky header would leave the heading hidden under it.
   const jumps = await page.locator('nav[aria-label="Sections"] a').all();
   const jumpBoxes = await Promise.all(jumps.map((j) => j.boundingBox()));
+  // The COUNT is the unit test's job, in the one file CI runs. Here the
+  // question is whether each link a thumb can see is a target, so a count
+  // pinned in a fourth place would only go stale.
   check(
     `every section link is at the touch floor (${jumps.length} links)`,
-    jumps.length === 9 &&
+    jumps.length > 0 &&
       jumpBoxes.every((b) => b && b.height >= MIN_TOUCH_TARGET_PX),
     `(${jumpBoxes.map((b) => (b ? b.height.toFixed(0) : "none")).join(", ")})`,
   );
-  let landedUnderHeader = 0;
+  // BOUNDED IN BOTH DIRECTIONS, because one bound alone passes on a tap that
+  // did nothing: a jump that never navigated leaves a later heading far below
+  // the fold, which is not "under the header" and was the only rejected
+  // outcome. And a missing header box is a failure rather than a zero, since
+  // `headerBottom = 0` makes every comparison against it vacuously true.
+  const misplaced = [];
   for (const jump of jumps) {
     await jump.tap();
-    const headerBottom = await page
-      .locator("header")
-      .boundingBox()
-      .then((b) => (b ? b.y + b.height : 0));
+    const headerBox = await page.locator("header").boundingBox();
     const id = (await jump.getAttribute("href"))?.slice(1) ?? "";
-    const headingTop = await page
-      .locator(`#${id}-heading`)
-      .boundingBox()
-      .then((b) => (b ? b.y : -1));
-    if (headingTop < headerBottom) landedUnderHeader += 1;
+    const headingBox = await page.locator(`#${id}-heading`).boundingBox();
+    if (!headerBox || !headingBox) {
+      misplaced.push(`${id}: no box`);
+      continue;
+    }
+    const headerBottom = headerBox.y + headerBox.height;
+    if (headingBox.y < headerBottom) misplaced.push(`${id}: under the header`);
+    else if (headingBox.y >= VIEWPORT.height)
+      misplaced.push(`${id}: below the fold, so the jump did nothing`);
   }
   check(
-    "every jump lands its heading below the sticky header",
-    jumps.length > 0 && landedUnderHeader === 0,
-    `(${landedUnderHeader} landed under it)`,
+    "every jump lands its heading in view, below the sticky header",
+    jumps.length > 0 && misplaced.length === 0,
+    misplaced.length ? `(${misplaced.join("; ")})` : `(${jumps.length} jumps)`,
   );
 
   // THREE CONSTRAINTS ON WHAT MAY BE MEASURED HERE, each learned from a
@@ -6092,7 +6117,7 @@ check(
 // same `>= 1` weakness one size up.
 const bySurface = (name) =>
   paintedFaces.filter((f) => f.surface === name).length;
-const APP_PAGE_FLOOR = 6;
+const APP_PAGE_FLOOR = 7;
 const HARNESS_FLOOR = 30;
 check(
   `glyphs were sampled on both surfaces (app ${bySurface("app")}, harness ${bySurface("harness")})`,

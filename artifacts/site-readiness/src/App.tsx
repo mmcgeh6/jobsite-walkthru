@@ -13,13 +13,17 @@ import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
-import { HowTo } from "@/pages/how-to";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
 
 // Lazy so the encoder plumbing stays out of the main bundle. See the route.
 const CompressionLab = lazy(() => import("@/pages/compression-lab"));
+// Lazy for its own reason: 13kB of static prose that most sessions never open,
+// downloaded on jobsite signal by every project manager who signs in.
+const HowTo = lazy(() =>
+  import("@/pages/how-to").then((m) => ({ default: m.HowTo })),
+);
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
 // expired session), so a global handler must ignore them.
@@ -117,6 +121,23 @@ function Router() {
           <ReportDetail />
         </RequireAuth>
       </Route>
+      {/* The guide, reached from the header on every signed-in screen. Lazy
+          for the same reason as its neighbour below, and its fallback carries
+          the same argument: on a jobsite link a blank screen and a wrong
+          address look identical. */}
+      <Route path="/how-to">
+        <RequireAuth>
+          <Suspense
+            fallback={
+              <p className="p-6 text-sm text-muted-foreground">
+                Loading the guide…
+              </p>
+            }
+          >
+            <HowTo />
+          </Suspense>
+        </RequireAuth>
+      </Route>
       {/*
         A diagnostic, not a product screen: unlinked, and it says so on the
         page. It measures whether a phone can usefully compress a walkthrough
@@ -128,11 +149,6 @@ function Router() {
         without one, the first thing the tester sees on a slow link is a blank
         screen, and a blank screen is indistinguishable from a broken address.
       */}
-      <Route path="/how-to">
-        <RequireAuth>
-          <HowTo />
-        </RequireAuth>
-      </Route>
       <Route path="/lab/compression">
         <RequireAuth>
           <Suspense

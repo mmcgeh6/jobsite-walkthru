@@ -1,4 +1,4 @@
-import { ReactNode } from "react";
+import { ReactNode, useEffect } from "react";
 import { Link } from "wouter";
 import { ArrowLeft } from "lucide-react";
 import { Layout } from "@/components/layout";
@@ -27,6 +27,25 @@ import { Button } from "@/components/ui/button";
  * link.
  */
 export function HowTo() {
+  // A FORWARDED LINK HAS TO LAND WHERE IT POINTS, and the browser cannot do it
+  // for us: the page renders behind the auth gate, so by the time a section
+  // exists the browser has already tried the anchor and failed.
+  //
+  // The hash is matched against the nine ids rather than handed to
+  // `querySelector`, because it arrives from a URL somebody else wrote.
+  // `decodeURIComponent` throws on a malformed escape, so it is guarded rather
+  // than trusted.
+  useEffect(() => {
+    let wanted = window.location.hash.slice(1);
+    try {
+      wanted = decodeURIComponent(wanted);
+    } catch {
+      return;
+    }
+    if (!SECTIONS.some((section) => section.id === wanted)) return;
+    document.getElementById(wanted)?.scrollIntoView();
+  }, []);
+
   return (
     <Layout>
       <div className="container mx-auto px-4 md:px-8 py-8 max-w-3xl space-y-10">
@@ -102,17 +121,21 @@ function Section({
   children: ReactNode;
 }) {
   return (
-    // `scroll-mt-24`: the header is sticky, 64px tall and 88px while a failed
-    // sign out is reported, so an anchor jump without it lands the heading
-    // under the header. `tabIndex={-1}` makes the jump land focus on the
-    // section in every browser rather than leaving it browser-dependent; the
-    // outline is off because a programmatic focus after a tap is not
-    // focus-visible and the ring would read as a stray border.
+    // `scroll-mt-28`: the header is sticky and 64px tall, and 105px while a
+    // failed sign out is reported, measured in a browser rather than added up
+    // from the notice's font size, which is how an earlier 96px got here and
+    // left 8 of the 9 jumps under the header in that state.
+    //
+    // `tabIndex={-1}` makes the jump land focus on the section in every
+    // browser rather than leaving it browser-dependent. The ring is the
+    // `focus-visible` spelling, never `focus`, so a tap draws nothing while
+    // Enter on a jump link still shows a keyboard user where they landed;
+    // `focus:outline-none` took that away from them.
     <section
       id={id}
       aria-labelledby={`${id}-heading`}
       tabIndex={-1}
-      className="scroll-mt-24 focus:outline-none"
+      className="scroll-mt-28 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
     >
       <div className="mb-4 border-b-2 border-primary pb-2">
         <h2
@@ -173,8 +196,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           administrator.
         </li>
         <li>
-          If your session ends, sign in again. Nothing you saved is lost, and
-          you are returned to the report you were on.
+          If your session ends while you are working, sign in again in the same
+          tab. Nothing you saved is lost, and you are returned to the report you
+          were on.
         </li>
         <li>
           <Ui>Sign Out</Ui> is in the top bar. Use it on a shared phone.
@@ -194,16 +218,18 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         <li>
           Under <Ui>Project</Ui>, tap <Ui>Select a project</Ui> and pick the
           jobsite, or tap <Ui>New Project</Ui> to add one. If a jobsite with
-          that name already exists the app says so, so you do not make a second
-          one.
+          that name already exists the app warns you and still lets you add it,
+          so read the warning before you do.
         </li>
         <li>
           Tap <Ui>Generate Report</Ui>. Keep the page open while the app says it
           is uploading the video. A lost signal here means uploading again.
         </li>
         <li>
-          <Ui>Upload Failed</Ui> means the video never reached the server. Find
-          signal and tap <Ui>Generate Report</Ui> again.
+          <Ui>Upload Failed</Ui> means the phone did not hear back. The upload
+          may still have arrived, so look under <Ui>Uploads</Ui> first. Tap{" "}
+          <Ui>Generate Report</Ui> again only if nothing is there, or the
+          contractor gets two reports.
         </li>
         <li>
           When you see <Ui>Upload received</Ui>, you can put the phone away.
@@ -224,13 +250,15 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           walkthrough.
         </li>
         <li>
-          <Ui>Report ready</Ui> appears when it is done, and the report is at
-          the top of <Ui>Recent Inspections</Ui>.
+          <Ui>Report ready</Ui> appears if this page is still open when it
+          finishes. Either way the report is at the top of{" "}
+          <Ui>Recent Inspections</Ui> next time you look.
         </li>
         <li>
-          If it says <Ui>Report failed</Ui>, tap the retry arrow beside it to
-          try again with the same video. If the video is no longer stored,
-          upload the walkthrough again.
+          A failure shows as <Ui>Report failed</Ui> and leaves a row under{" "}
+          <Ui>Uploads</Ui>. Tap the retry arrow on that row to try again with
+          the same video. The arrow is gone once the video is no longer stored,
+          and the row then says <Ui>Upload the walkthrough again to try.</Ui>
         </li>
       </>
     ),
@@ -252,8 +280,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           <Ui>Action Items for General Contractor</Ui>.
         </li>
         <li>
-          <Ui>Inspection Log & Findings</Ui> lists every item with a picture
-          from the moment you called it out. Narrow it with <Ui>All</Ui>,{" "}
+          <Ui>Inspection Log & Findings</Ui> lists every item, most with a
+          picture from the moment you called it out. One with none says{" "}
+          <Ui>No Image Available</Ui>. Narrow it with <Ui>All</Ui>,{" "}
           <Ui>Not Ready</Ui>, <Ui>Partially Ready</Ui> and <Ui>Complete</Ui>.
         </li>
         <li>
@@ -288,9 +317,10 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         </li>
         <li>
           Something the report missed? Tap <Ui>Add finding</Ui>, fill in{" "}
-          <Ui>Title</Ui>, <Ui>Location</Ui>, <Ui>Trade</Ui>, <Ui>Status</Ui> and{" "}
-          <Ui>Deficiency</Ui>, add a <Ui>Photo (optional)</Ui> from the camera
-          roll, and tap <Ui>Add finding</Ui> again to save it.
+          <Ui>Title</Ui>, <Ui>Location</Ui>, <Ui>Trade (optional)</Ui>,{" "}
+          <Ui>Status</Ui> and <Ui>Deficiency</Ui>, add a{" "}
+          <Ui>Photo (optional)</Ui> from the camera roll, and tap{" "}
+          <Ui>Add finding</Ui> again to save it.
         </li>
         <li>
           Not a finding? Tap <Ui>Delete</Ui> on it and confirm.
@@ -314,15 +344,21 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           version and then a corrected one.
         </li>
         <li>
-          The <Ui>Delivery to Dropbox</Ui> panel at the bottom of the report
-          says where it stands: <Ui>Queued</Ui>, <Ui>Delivered</Ui>,{" "}
-          <Ui>Trying again</Ui>, <Ui>Keeps failing</Ui> or{" "}
-          <Ui>Not delivered</Ui>. The last two are for your administrator.{" "}
-          <Ui>Not sending</Ui> means delivery is switched off for this site.
+          The <Ui>Delivery to Dropbox</Ui> panel says where it stands. It sits
+          beside the summary, or just under it on a phone. <Ui>Queued</Ui>,{" "}
+          <Ui>Delivered</Ui> and <Ui>Trying again</Ui> all mean it is on its
+          way.
         </li>
         <li>
-          <Ui>Open the jobsite folder</Ui> opens the Dropbox folder.{" "}
-          <Ui>Send again</Ui> queues the current version once more.
+          Four states mean it is not. <Ui>Not delivered</Ui> is the one you can
+          act on: tap <Ui>Send again</Ui>, which is offered in that state and no
+          other. <Ui>Keeps failing</Ui> is for your administrator.{" "}
+          <Ui>Not sent</Ui> means the report is older than the delivery cutoff,
+          and editing it puts it back in the queue. <Ui>Not sending</Ui> means
+          automatic delivery is switched off.
+        </li>
+        <li>
+          <Ui>Open the jobsite folder</Ui> opens the Dropbox folder itself.
         </li>
       </>
     ),
@@ -334,8 +370,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
       <>
         <li>
           <Ui>Rename</Ui>, next to the project name on a report, renames the
-          jobsite everywhere. Dropbox keeps the copy it already has under the
-          old name.
+          jobsite everywhere in the app. A folder already created in Dropbox
+          keeps the old name, and the document inside it picks up the new one on
+          the next delivery.
         </li>
         <li>
           Filed under the wrong jobsite? Tap <Ui>Move to another jobsite</Ui>,
