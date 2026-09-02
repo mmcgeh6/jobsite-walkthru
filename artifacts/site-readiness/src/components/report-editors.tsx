@@ -118,17 +118,36 @@ function useSectionFocus(editing: boolean) {
   const firstFieldRef = useRef<HTMLElement | null>(null);
   const editButtonRef = useRef<HTMLButtonElement | null>(null);
   const wasEditing = useRef(editing);
+  /**
+   * Where an OPEN should send focus instead of the first field, for one open.
+   *
+   * Set by the caller inside the handler that opens the form, and consumed by
+   * the effect below, which then clears it. A parameter rather than a second
+   * effect racing this one: the transition fires unconditionally
+   * (`editing !== wasEditing.current`), so focusing something else afterwards
+   * does not undo the first field having been focused. On a phone that is not
+   * cosmetic, because focusing a text input opens the software keyboard and
+   * halves the viewport.
+   *
+   * One open only. A form opened normally after a redirected one must go back
+   * to its first field, or the redirect silently becomes the new default.
+   */
+  const focusInsteadRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (editing !== wasEditing.current) {
       // Only on the transition. Focusing on every render would steal the caret
       // back to the first field on every keystroke in any other one.
-      (editing ? firstFieldRef.current : editButtonRef.current)?.focus();
+      const target = editing
+        ? (focusInsteadRef.current ?? firstFieldRef.current)
+        : editButtonRef.current;
+      focusInsteadRef.current = null;
+      target?.focus();
       wasEditing.current = editing;
     }
   }, [editing]);
 
-  return { firstFieldRef, editButtonRef };
+  return { firstFieldRef, editButtonRef, focusInsteadRef };
 }
 
 /**
@@ -633,46 +652,24 @@ function EditorActions({
     wasPanelOpen.current = panelOpen;
   }, [panelOpen, missing]);
 
-  const missingNoticeRef = useRef<HTMLDivElement | null>(null);
-  const wasMissing = useRef(false);
-  /**
-   * Catch focus when the row disappears out from under it.
+  /*
+   * THE MISSING NOTICE IS NOT RENDERED HERE ANY MORE, and `missing` is now
+   * purely a suppression flag: Save off, the reload gone, the outline variant,
+   * the dimming, and the reason line beside the button.
    *
-   * Two independent ways this state strands a keyboard or screen reader user,
-   * and neither is hypothetical. The reload button is removed, and it is the
-   * control the PM most likely just used, since this state normally arrives
-   * from the reload they asked for. And the verdict watcher closes any open
-   * panel the instant `currentKey` changes, which a delete does, so the panel
-   * destroys its own focused element and hands focus to a reload button that is
-   * no longer rendered.
+   * It moved to `FindingEditor`, above the first field, and the reason is
+   * PLACEMENT rather than ownership. This component renders after Title,
+   * Location, Trade, the Status select and a five-row Textarea, which the page
+   * measures as roughly a screen and a half down on a 390px phone. The notice
+   * now carries a control that hands the PM's text to the add-finding form,
+   * and that form is ABOVE the card, off screen upward. A control that far
+   * from its own effect is the shape this file has already paid for twice.
    *
-   * Moved ONLY when focus was actually lost, which is what keeps it from
-   * yanking the caret out of a sentence the PM is still typing. Save and every
-   * field are still mounted in this state, and Save is `aria-disabled` rather
-   * than `disabled` precisely so it keeps focus, so an empty `activeElement`
-   * here means the element that had it is one this state removed. Opening an
-   * editor also focuses its first field, so "nobody ever focused anything" is
-   * not a state this component reaches.
-   *
-   * The notice keeps its alert role AND takes focus, which does announce it
-   * twice on the stranded path. Accepted, and the alternative was weighed:
-   * dropping the role whenever focus is about to move gives a live region
-   * whose role appears and disappears between renders, which assistive
-   * technology treats inconsistently, and the decision would have to be
-   * committed a render before the focus call. Announcing twice is a small
-   * cost paid only where the alternative is landing the reader on the document
-   * body, and the role is what carries the other path on its own: a delete
-   * arriving on a background refetch moves no focus at all, and without the
-   * role that path is silent.
+   * Its focus catch moved WITH it, all three members. Moving the markup alone
+   * would leave a keyboard or screen reader user on <body> when the reload
+   * button is removed from under them, which is the one thing that effect
+   * exists to prevent.
    */
-  useEffect(() => {
-    if (missing && !wasMissing.current) {
-      const stranded =
-        !document.activeElement || document.activeElement === document.body;
-      if (stranded) missingNoticeRef.current?.focus();
-    }
-    wasMissing.current = missing;
-  }, [missing]);
 
   /**
    * Throw the verdict away when the section moves under it.
@@ -728,39 +725,6 @@ function EditorActions({
 
   return (
     <div className="mt-4 space-y-2">
-      {missing && (
-        <div
-          ref={missingNoticeRef}
-          tabIndex={-1}
-          role="alert"
-          /* `focus:` rather than `focus-visible:`, and a 2px ring with an
-             offset. This element is focused by CODE, on a path whose last input
-             was a touch, so `:focus-visible` does not match and a
-             focus-visible-only indicator paints nothing at all. The offset
-             keeps it off the 2px border it sits inside. */
-          className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 space-y-2 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
-        >
-          {/* "is no longer in the report", not "was deleted by somebody else".
-              The client cannot establish who did it and is never told: this
-              PM's own second tab reaches this state, and the banner below
-              already refuses to name a person for exactly that reason. A
-              product that tells somebody a colleague deleted their work when
-              they did it themselves has no way to walk that back. */}
-          <p>
-            This {label} is no longer in the report. Your changes are still
-            here, but there is nothing left to save them to.
-          </p>
-          {/* Says where the text can go, because the alternative is a screen
-              whose only remaining control destroys it. Copying is a poor
-              recovery and it is deliberately the honest one: turning an
-              orphaned draft into a new finding is its own card, and promising
-              it here would be worse than admitting the gap. */}
-          <p className="text-xs">
-            Copy anything you want to keep before you close this. Your text is
-            held in this tab only.
-          </p>
-        </div>
-      )}
       {/* `!missing` for the same reason its three siblings carry it. The normal
           path into the missing state is a 409 followed by the reload, so both
           alerts would otherwise stack: two role="alert" boxes, same geometry,
@@ -2797,6 +2761,8 @@ export function FindingEditor({
   onDeleted,
   onEditingChange,
   missingFromReport = false,
+  onRequestHandover,
+  handoverResult,
 }: {
   report: Report;
   finding: Finding;
@@ -2834,6 +2800,24 @@ export function FindingEditor({
    * to fire.
    */
   missingFromReport?: boolean;
+  /**
+   * Ask the page to hand this draft to the add-finding form.
+   *
+   * The page owns the channel because the two components are siblings and the
+   * destination is rendered EARLIER in the tree. Passing the draft rather than
+   * a reference: it is a plain object of five strings, and handing over a live
+   * setter would give the destination a second writer of this editor's state.
+   */
+  onRequestHandover?: (findingId: number, draft: FindingDraft) => void;
+  /**
+   * What came back, for THIS finding only.
+   *
+   * `accepted` closes the editor. A refusal string renders in place of the
+   * control. Null means nothing is outstanding. The page keys this by finding
+   * id rather than broadcasting, because two findings can be orphaned at once
+   * and a refusal published to the page would otherwise appear on both cards.
+   */
+  handoverResult?: { accepted: true } | { accepted: false; reason: string } | null;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<FindingDraft>(() =>
@@ -2946,6 +2930,76 @@ export function FindingEditor({
   );
   useUnsavedChangesWarning(editing && dirty);
 
+  /**
+   * The row is gone, as ONE value, computed here and passed to both readers.
+   *
+   * `EditorActions` needs it as a suppression flag and the notice above the
+   * first field needs it as a render condition, and deriving it twice is how
+   * the two drift. The 404 half is load-bearing and easy to drop: the route
+   * that is demonstrably reachable is `missingFromReport`, but the PATCH's own
+   * 404 is defence in depth against a version skew between this bundle and the
+   * API, and it has a test.
+   */
+  const missing = missingFromReport || isNotFound(error);
+  const missingNoticeRef = useRef<HTMLDivElement | null>(null);
+  const wasMissing = useRef(false);
+  /**
+   * Catch focus when the row disappears out from under it.
+   *
+   * MOVED HERE WITH THE NOTICE, from `EditorActions`, unchanged. Two
+   * independent ways this state strands a keyboard or screen reader user, and
+   * neither is hypothetical. The reload button is removed, and it is the
+   * control the PM most likely just used, since this state normally arrives
+   * from the reload they asked for. And the verdict watcher closes any open
+   * panel the instant `currentKey` changes, which a delete does, so the panel
+   * destroys its own focused element and hands focus to a reload button that
+   * is no longer rendered.
+   *
+   * Moved ONLY when focus was actually lost, which is what keeps it from
+   * yanking the caret out of a sentence the PM is still typing. Save and every
+   * field are still mounted in this state, and Save is `aria-disabled` rather
+   * than `disabled` precisely so it keeps focus, so an empty `activeElement`
+   * here means the element that had it is one this state removed.
+   *
+   * The notice keeps its alert role AND takes focus, which does announce it
+   * twice on the stranded path. Accepted, and the alternative was weighed:
+   * dropping the role whenever focus is about to move gives a live region
+   * whose role appears and disappears between renders, which assistive
+   * technology treats inconsistently. Announcing twice is a small cost paid
+   * only where the alternative is landing the reader on the document body.
+   */
+  useEffect(() => {
+    if (missing && !wasMissing.current) {
+      const stranded =
+        !document.activeElement || document.activeElement === document.body;
+      if (stranded) missingNoticeRef.current?.focus();
+    }
+    wasMissing.current = missing;
+  }, [missing]);
+
+  /**
+   * An ACCEPTED handover closes this editor, and closing is ALL it does.
+   *
+   * The stash is deliberately NOT cleared. Acceptance can only ever mean "the
+   * destination scheduled its state update", never "the destination's write
+   * landed": `writeDraft` reports a quota or private-mode failure and the hook
+   * then clears its own key, so a source that gave up its copy on the earlier
+   * signal could leave ZERO durable copies. On a card about not losing a
+   * dictated paragraph, that is the defect wearing the fix's clothes.
+   *
+   * What the surviving entry costs: nothing readable. The finding is deleted,
+   * so after any reload no card renders for it and nothing reads that key
+   * again, and sessionStorage goes with the tab regardless.
+   */
+  const handoverAccepted = handoverResult?.accepted === true;
+  useEffect(() => {
+    if (!handoverAccepted) return;
+    setEditing(false);
+    onEditingChange?.(false);
+  }, [handoverAccepted, onEditingChange]);
+  const handoverRefusal =
+    handoverResult && !handoverResult.accepted ? handoverResult.reason : null;
+
   if (!editing) {
     return (
       <>
@@ -2992,6 +3046,80 @@ export function FindingEditor({
 
   return (
     <div className="p-5 md:p-6 space-y-4">
+      {missing && (
+        <div
+          ref={missingNoticeRef}
+          tabIndex={-1}
+          role="alert"
+          /* `focus:` rather than `focus-visible:`, and a 2px ring with an
+             offset. This element is focused by CODE, on a path whose last input
+             was a touch, so `:focus-visible` does not match and a
+             focus-visible-only indicator paints nothing at all. The offset
+             keeps it off the 2px border it sits inside. */
+          className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 space-y-2 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+        >
+          {/* "is no longer in the report", not "was deleted by somebody else".
+              The client cannot establish who did it and is never told: this
+              PM's own second tab reaches this state, and the banner below
+              already refuses to name a person for exactly that reason. A
+              product that tells somebody a colleague deleted their work when
+              they did it themselves has no way to walk that back. */}
+          <p>
+            This finding is no longer in the report. Your changes are still
+            here, but there is nothing left to save them to.
+          </p>
+          {/* THE CONTROL IS GATED ON `dirty`, and that gate is the whole
+              difference between a rescue and a resurrection.
+
+              `missing` says nothing about whether the PM typed. An editor
+              opens seeded from the row's own stored text, so on a clean draft
+              this offer would read "start a new finding with this text" over
+              words the PM never wrote, and two taps would re-create a row
+              somebody else deliberately deleted, minus its screenshot. Nothing
+              to rescue means nothing to offer, and the sentence below is then
+              the honest end of the state. Found by the engineering review. */}
+          {dirty ? (
+            <>
+              <p className="text-xs">
+                Your text can go into a new finding. The screenshot does not
+                come with it.
+              </p>
+              {handoverRefusal ? (
+                /* In place of the control, not beside it. A live button next
+                   to the reason it cannot work is the dead-control shape this
+                   file spent a card removing. `aria-describedby` on the
+                   element that replaced it would describe nothing, so the
+                   refusal is simply the thing that is rendered. */
+                <p
+                  role="status"
+                  className="text-xs font-mono text-destructive"
+                >
+                  {handoverRefusal}
+                </p>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => onRequestHandover?.(finding.id, draft)}
+                  /* No `focus:` treatment copied from the notice around it.
+                     That element is focused by code after a touch; a button is
+                     reached by tap or by Tab, so the base `focus-visible` ring
+                     is the correct one. The 44px floor comes free from
+                     `Button` itself; `w-full` is what makes the target span
+                     the column at 390px, matching Add finding. */
+                  className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation w-full sm:w-auto"
+                >
+                  Start a new finding with this text
+                </Button>
+              )}
+            </>
+          ) : (
+            <p className="text-xs">
+              Nothing here was changed, so there is nothing to keep.
+            </p>
+          )}
+        </div>
+      )}
       {/* The " at <time>" clause is dropped whole when there is no timestamp,
         which is the case for a finding a PM added by hand. Interpolating null
         into the middle of a sentence leaves "Editing finding #3 at " with the
@@ -3094,7 +3222,9 @@ export function FindingEditor({
         onReload={reload}
         /**
          * The 404 counts as gone, and folding it in HERE rather than inside
-         * EditorActions is the whole point.
+         * EditorActions is the whole point. The value is now hoisted to the top
+         * of this component, because the notice above the first field reads it
+         * too and two derivations of one fact drift.
          *
          * `missingFromReport` is the route that is demonstrably reachable: the
          * report this client holds no longer contains the row.
@@ -3114,7 +3244,7 @@ export function FindingEditor({
          * section editors share EditorActions and their endpoint's 404 means
          * the whole report is unavailable, which is a different sentence.
          */
-        missing={missingFromReport || isNotFound(error)}
+        missing={missing}
         currentKey={currentKey}
         /* All FIVE fields this editor can write, not the three it used to
            show. The omission mattered on its own (a PM comparing versions
@@ -3367,7 +3497,24 @@ function ProofreadSuggestion({
   );
 }
 
-export function AddFindingSection({ report }: { report: Report }) {
+export function AddFindingSection({
+  report,
+  rescue,
+  onRescueAccepted,
+  onRescueRefused,
+}: {
+  report: Report;
+  /**
+   * A draft rescued from a finding that no longer exists, waiting to be taken.
+   *
+   * `seq` is the identity, not the finding id: a second request for the same
+   * finding after a refusal has to be distinguishable from a re-fire of the
+   * first, and only a monotonic value does that.
+   */
+  rescue?: { seq: number; findingId: number; draft: FindingDraft } | null;
+  onRescueAccepted?: (findingId: number) => void;
+  onRescueRefused?: (findingId: number, reason: string) => void;
+}) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<NewFindingDraft>(emptyNewFindingDraft);
   const queryClient = useQueryClient();
@@ -3384,6 +3531,31 @@ export function AddFindingSection({ report }: { report: Report }) {
   const refreshReasonId = useId();
   const problemId = useId();
   const proofreadHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  /**
+   * The section heading, as a focus TARGET for an arriving rescue.
+   *
+   * tabIndex -1 for the same reason the findings heading carries it: reachable
+   * by code, never a stop on the way through the page.
+   */
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  /**
+   * This form is holding text rescued from a deleted finding.
+   *
+   * Drives a STANDING notice rather than a one-time warning. The warning
+   * before the tap says the screenshot will not travel; this says it still has
+   * not, at the moment the PM is deciding about the photo control, which is
+   * the next decision they make and several fields below where they read the
+   * warning.
+   */
+  const [rescued, setRescued] = useState(false);
+  /**
+   * The primed Discard, mirroring `EditorActions`, reset the same way.
+   *
+   * The reset is not tidiness: a draft that stops being dirty (the PM undid
+   * their own change, or a create landed) must not leave a primed Discard
+   * behind for the next session to fire on one tap.
+   */
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const photoControlRef = useRef<HTMLButtonElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   /**
@@ -3399,9 +3571,16 @@ export function AddFindingSection({ report }: { report: Report }) {
    */
   const returnFocusToPhotoInput = useRef(false);
   const staleNoticeRef = useRef<HTMLDivElement | null>(null);
-  const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
+  const { firstFieldRef, editButtonRef, focusInsteadRef } =
+    useSectionFocus(editing);
 
   const dirty = newFindingIsDirty(draft);
+  // Same reset as every other editor's, and the reason is the same: a clean
+  // draft has nothing to confirm, so a primed Discard left standing would fire
+  // on the next single tap.
+  useEffect(() => {
+    if (!dirty) setConfirmingDiscard(false);
+  }, [dirty]);
   // Stashed like every other editor, but WITHOUT the photo: a File cannot be
   // serialised into sessionStorage, and a stash that silently dropped it would
   // restore a draft the PM believes still has their picture attached.
@@ -3532,6 +3711,7 @@ export function AddFindingSection({ report }: { report: Report }) {
         );
         stash.forget();
         setDraft(emptyNewFindingDraft());
+        setRescued(false);
         // Deliberately NOT proof.reset(). The form collapses on success, and
         // the "check did not run" notice has to outlive it: a PM who saved on
         // the fail-open path would otherwise be told nothing at all, because
@@ -3544,6 +3724,118 @@ export function AddFindingSection({ report }: { report: Report }) {
 
   const save = newFindingSaveState(report, draft);
   const checking = proof.phase.kind === "checking";
+
+  /**
+   * Opening the form, in ONE place, for both the normal open and a rescue.
+   *
+   * Shared rather than duplicated for two reasons that point the same way. The
+   * source rule in report-editors.test.tsx counts the literal `stash.restore(`
+   * sites so a new stash surface cannot arrive unnoticed, and a second literal
+   * here would trip it: sharing keeps the count describing reality instead of
+   * bumping a number nobody re-reads. And every member below has already been
+   * the subject of its own defect (the generation, the in-flight guard, the
+   * frozen owner), so a second opener would be a second place to forget one.
+   *
+   * `seed` null is the ordinary open. A seed is a draft rescued from a finding
+   * that no longer exists, and it REPLACES the restored text while KEEPING
+   * whatever photo this form already holds: the rescued finding's screenshot
+   * is what cannot travel, not a picture the PM attached here themselves.
+   *
+   * `stash.restore()` is called on BOTH paths and its result is discarded on
+   * the seeded one. That is not waste. It is the only writer of the frozen
+   * owner, and the stash effect writes nothing while that is null, so a seeded
+   * open that skipped it would leave the rescued text in React memory alone,
+   * which is a weaker place than the one it came from.
+   *
+   * Every state change is in this ONE body on purpose. The stash effect clears
+   * its key whenever the form is open and clean, so an acceptance that set
+   * `editing` in one commit and the draft in the next would run a commit with
+   * an open empty form and actively delete the destination key.
+   */
+  const open = (seed: FindingDraft | null) => {
+    reset();
+    proof.reset();
+    // A NEW form session. The generation bump is what stops a refresh the PM
+    // abandoned from landing here, and clearing the in-flight guard is the
+    // other half: that guard is only released by a settle belonging to the
+    // same session, so without this a discarded refresh would leave the new
+    // session's button enabled and inert.
+    formGeneration.current += 1;
+    refreshInFlight.current = false;
+    setRefreshed(null);
+    // Restores everything except the photo, which sessionStorage cannot hold.
+    // See the stash comment above. UNKNOWN_ANCHOR rather than a live pair, and
+    // it is discarded either way: this form has no frozen token to restore,
+    // because a create is additive and carries the CURRENT revision on
+    // purpose. See newFindingSaveState.
+    const restored = stash.restore(emptyNewFindingDraft(), UNKNOWN_ANCHOR).draft;
+    setDraft((existing) =>
+      seed === null
+        ? { ...restored, photo: null }
+        : { ...seed, photo: existing.photo },
+    );
+    if (seed !== null) {
+      // The HEADING, never the first field. Focusing a text input opens the
+      // software keyboard on a phone and halves the viewport, on a form whose
+      // fields are already filled and whose only remaining decision is the
+      // photo control, which the keyboard would push off screen.
+      focusInsteadRef.current = headingRef.current;
+    }
+    setEditing(true);
+  };
+
+  /**
+   * Why a rescue cannot be accepted right now, or null.
+   *
+   * ONE SENTENCE PER REASON, and that is a testability requirement rather than
+   * copy-writing. Two of these states imply a dirty draft (nothing can be
+   * saving, and no suggestions can be on screen, over empty fields), so a
+   * single shared refusal string would let the whole predicate collapse to
+   * `dirty` with every refusal test still green. Distinct sentences are what
+   * make each fixture prove its own branch.
+   */
+  const refuseRescue = (): string | null => {
+    if (isPending)
+      return "The New finding form is saving. Try again when it finishes.";
+    if (proof.phase.kind === "checking" || proof.phase.kind === "reviewing")
+      return "The New finding form is still checking its spelling. Try again in a moment.";
+    // A photo on its own does NOT refuse. `newFindingIsDirty` counts one, but
+    // the seed carries no photo and the open above keeps whatever is attached,
+    // so there is no conflict to refuse over.
+    if (editing && newFindingIsDirty({ ...draft, photo: null }))
+      return "The New finding form already has unsaved text in it. Finish or discard it first.";
+    if (!editing && stash.stashed)
+      return "The New finding form has a saved draft waiting. Open it and finish or discard it first.";
+    return null;
+  };
+
+  /**
+   * Consume a rescue request exactly once, by sequence number.
+   *
+   * A boolean cannot do this across a state round trip: a second request for
+   * the same finding after a refusal is indistinguishable from a re-fire of
+   * the first. The sequence is compared rather than the object because the
+   * page re-renders on every cache advance, and `report` is replaced on every
+   * background refetch, every other section's save and every own-write commit.
+   */
+  const servedSeq = useRef<number | null>(null);
+  useEffect(() => {
+    if (!rescue || rescue.seq === servedSeq.current) return;
+    servedSeq.current = rescue.seq;
+    const reason = refuseRescue();
+    if (reason !== null) {
+      onRescueRefused?.(rescue.findingId, reason);
+      return;
+    }
+    open(rescue.draft);
+    setRescued(true);
+    onRescueAccepted?.(rescue.findingId);
+    // `open` and the two callbacks are recreated every render, so they are
+    // deliberately NOT dependencies: including them would re-run this body on
+    // every cache advance and reseed over whatever the PM has typed since.
+    // The sequence guard above is what makes one run per request.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rescue]);
 
   // Move focus to the panel when it appears. It is inserted between the form
   // and the buttons, so without this a PM on a screen reader taps Add finding,
@@ -3703,29 +3995,7 @@ export function AddFindingSection({ report }: { report: Report }) {
           ref={editButtonRef}
           type="button"
           variant="outline"
-          onClick={() => {
-            reset();
-            proof.reset();
-            // A NEW form session. The generation bump is what stops a refresh
-            // the PM abandoned from landing here, and clearing the in-flight
-            // guard is the other half: that guard is only released by a settle
-            // belonging to the same session, so without this a discarded
-            // refresh would leave the new session's button enabled and inert.
-            formGeneration.current += 1;
-            refreshInFlight.current = false;
-            setRefreshed(null);
-            // Restores everything except the photo, which sessionStorage
-            // cannot hold. See the stash comment above.
-            // UNKNOWN_ANCHOR rather than a live pair, and it is discarded
-            // either way: this form has no frozen token to restore, because a
-            // create is additive and carries the CURRENT revision on purpose.
-            // See newFindingSaveState.
-            setDraft({
-              ...stash.restore(emptyNewFindingDraft(), UNKNOWN_ANCHOR).draft,
-              photo: null,
-            });
-            setEditing(true);
-          }}
+          onClick={() => open(null)}
           // The waiting draft is in the name here for the same reason it is on
           // every section's Edit button: the notice below is announced on
           // insertion, which is the case that commonly does not announce at
@@ -3778,10 +4048,24 @@ export function AddFindingSection({ report }: { report: Report }) {
     >
       <h3
         id={sectionLabelId}
-        className="font-mono text-xs uppercase text-muted-foreground"
+        ref={headingRef}
+        tabIndex={-1}
+        className="font-mono text-xs uppercase text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         New finding
       </h3>
+      {/* STANDING, not a one-off. The warning on the orphaned card is read
+        before the tap; this is on screen while the PM decides about the photo
+        control, which is the next thing they do and which is what the missing
+        screenshot is actually about. role="status" rather than "alert":
+        nothing here is wrong, and it is inserted with focus arriving on the
+        heading directly above it, so it is read either way. */}
+      {rescued && (
+        <p role="status" className="text-sm border-2 border-border p-3">
+          This text came from a finding that is no longer in the report. Its
+          screenshot did not come with it.
+        </p>
+      )}
 
       <div className="space-y-1.5">
         {/* Two different labelling mechanisms, because the control changes.
@@ -4290,20 +4574,37 @@ export function AddFindingSection({ report }: { report: Report }) {
           </Button>
           <Button
             type="button"
-            variant="outline"
+            variant={confirmingDiscard ? "destructive" : "outline"}
             onClick={() => {
-              // Live during the check, and it aborts it. Disabling this for up
-              // to eight seconds would leave a PM who changed their mind unable
-              // to back out of a form they are standing in a warehouse holding.
+              // ABORTING THE CHECK STAYS ON THE FIRST TAP, and that is the
+              // half of the old behaviour it would have been easy to lose.
+              // Cancel is live during the check on purpose: disabling it for
+              // up to eight seconds would leave a PM who changed their mind
+              // unable to back out of a form they are standing in a warehouse
+              // holding. Under two taps, the first one still stops the check.
               proof.reset();
+              // Two taps to throw away typed text, the same protocol every
+              // other editor on this page has had since a mistap on the
+              // adjacent button discarded a draft silently. This form was the
+              // only one without it, and it is now also where text rescued
+              // from a deleted finding lands, so a one-tap discard here would
+              // destroy the last copy of a paragraph somebody dictated on a
+              // jobsite. Nothing about that is specific to the rescue, which
+              // is why the guard is not conditional on it: a PM's own typed
+              // text was always worth the same protection.
+              if (dirty && !confirmingDiscard) {
+                setConfirmingDiscard(true);
+                return;
+              }
               stash.forget();
               setDraft(emptyNewFindingDraft());
+              setRescued(false);
               setEditing(false);
             }}
             disabled={isPending}
             className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
           >
-            Cancel
+            {confirmingDiscard ? "Discard changes" : "Cancel"}
           </Button>
         </div>
         {/* A disabled Save always states why, in text, next to it. Without this

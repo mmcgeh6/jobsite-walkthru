@@ -44,6 +44,7 @@ import {
   ReportDetailsEditor,
   SummaryEditor,
 } from "@/components/report-editors";
+import type { FindingDraft } from "@/lib/report-editing";
 import { format } from "date-fns";
 import { formatCalendarDay } from "@/lib/calendar-day";
 
@@ -182,6 +183,41 @@ export function ReportDetail() {
     reportId,
     byId: new Map(),
   });
+
+  /**
+   * A draft rescued from a deleted finding, in flight between two siblings.
+   *
+   * The finding editor and the add-finding form cannot see each other: the
+   * form is rendered EARLIER in this tree, above the findings list, so the
+   * draft travels through here.
+   *
+   * Keyed by report for the reason `pinState` above is, and carrying the
+   * FINDING id as well, which is not the same guard. Two findings can be
+   * orphaned at once and the repo already ships that fixture; a refusal
+   * published with only a report id would render on both cards. `seq` is the
+   * identity the consumer compares, because a second request for the same
+   * finding after a refusal has to be distinguishable from a re-fire of the
+   * first.
+   *
+   * React state rather than the stash: writing another component's
+   * sessionStorage key from here would bypass the ownership freeze that
+   * `restore()` exists to perform, and would silently overwrite a new-finding
+   * draft the PM already had.
+   */
+  const [rescue, setRescue] = useState<{
+    seq: number;
+    reportId: number;
+    findingId: number;
+    draft: FindingDraft;
+  } | null>(null);
+  const [rescueResult, setRescueResult] = useState<{
+    reportId: number;
+    findingId: number;
+    outcome: { accepted: true } | { accepted: false; reason: string };
+  } | null>(null);
+  const rescueSeq = useRef(0);
+  const rescuedCount = useRef(0);
+  const [rescuedNote, setRescuedNote] = useState("");
   if (lastSeen.current.reportId !== reportId) {
     lastSeen.current = { reportId, byId: new Map() };
   }
@@ -793,7 +829,37 @@ export function ReportDetail() {
             PM wants it is right after they have looked at what is already
             there. It also stays reachable when the list is empty, which is the
             case where adding one by hand matters most. */}
-            <AddFindingSection report={report} />
+            <AddFindingSection
+              report={report}
+              /* Ownership compared during render, never repaired afterwards,
+                for the same reason `pinned` is: this page re-renders with a
+                new id instead of remounting, and finding ids collide across
+                reports freely. */
+              rescue={rescue?.reportId === reportId ? rescue : null}
+              onRescueAccepted={(findingId) => {
+                setRescue(null);
+                setRescueResult({
+                  reportId,
+                  findingId,
+                  outcome: { accepted: true },
+                });
+                // The counter is what makes a SECOND rescue audible. A live
+                // region only speaks when its contents change, and this
+                // sentence is identical every time.
+                rescuedCount.current += 1;
+                setRescuedNote(
+                  `Your text is now in the New finding form. The screenshot did not come with it. (${rescuedCount.current})`,
+                );
+              }}
+              onRescueRefused={(findingId, reason) => {
+                setRescue(null);
+                setRescueResult({
+                  reportId,
+                  findingId,
+                  outcome: { accepted: false, reason },
+                });
+              }}
+            />
 
             {/* Announcements for changes a screen reader would otherwise miss
             entirely: a card disappearing, and the list shrinking under a filter.
@@ -821,6 +887,18 @@ export function ReportDetail() {
               className="sr-only"
             >
               {refreshedNote}
+            </p>
+
+            {/* Same shape and the same reason as its two siblings, including
+              the counter behind it: a live region only speaks when its
+              contents CHANGE, and two rescues in a row produce the identical
+              sentence, so the second one would be silent. */}
+            <p
+              data-live="finding-rescued"
+              aria-live="polite"
+              className="sr-only"
+            >
+              {rescuedNote}
             </p>
 
             {report.findings.length > 0 && (
@@ -966,6 +1044,27 @@ export function ReportDetail() {
                       report={report}
                       finding={finding}
                       missingFromReport={!presentIds.has(finding.id)}
+                      onRequestHandover={(findingId, draft) => {
+                        rescueSeq.current += 1;
+                        // Clearing the previous outcome in the same update as
+                        // the new request, or a card that was refused once
+                        // would still be rendering that refusal while its
+                        // second attempt is in flight.
+                        setRescueResult(null);
+                        setRescue({
+                          seq: rescueSeq.current,
+                          reportId,
+                          findingId,
+                          draft,
+                        });
+                      }}
+                      handoverResult={
+                        rescueResult &&
+                        rescueResult.reportId === reportId &&
+                        rescueResult.findingId === finding.id
+                          ? rescueResult.outcome
+                          : null
+                      }
                       onEditingChange={(open) =>
                         setEditorOpen(report.id, finding.id, open)
                       }

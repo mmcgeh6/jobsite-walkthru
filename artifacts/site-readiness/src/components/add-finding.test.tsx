@@ -439,7 +439,16 @@ describe("AddFindingSection", () => {
 
       // Abandon it and start over, all the way to a second refusal so the
       // conflict box is on screen again.
+      //
+      // TWO taps, because this form discards on two now, like every other
+      // editor on the page. Incidental to what this test is about (the
+      // abandoned refresh landing in a session that never asked for it), but
+      // it has to be a real discard or the form never closes and the rest of
+      // this reads a session that was never restarted.
       await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+      await user.click(
+        screen.getByRole("button", { name: /^discard changes$/i }),
+      );
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
