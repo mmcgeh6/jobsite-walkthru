@@ -1,6 +1,6 @@
 import { ReactNode } from "react";
 import { Link } from "wouter";
-import { Activity, LogOut, Loader2, User } from "lucide-react";
+import { Activity, CircleHelp, LogOut, Loader2, User } from "lucide-react";
 import { useGetReportStats } from "@workspace/api-client-react";
 import { BrandMark, BrandPlate } from "@/components/brand-mark";
 import { Button } from "@/components/ui/button";
@@ -87,6 +87,23 @@ export function Layout({ children }: { children: ReactNode }) {
                   <User className="w-3 h-3 shrink-0" aria-hidden="true" />
                   <span className="truncate">{user.name}</span>
                 </span>
+                {/* The guide, one tap from every screen. Same treatment as
+                    Sign Out beside it, except the text stays VISIBLE at every
+                    width: a first-time PM has to find this without knowing
+                    what a question-mark icon opens, while Sign Out is a
+                    control they already know. The label is explicit because
+                    the visible text does not say what the page is. */}
+                <Button
+                  asChild
+                  variant="outline"
+                  size="sm"
+                  className="font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
+                >
+                  <Link href="/how-to" aria-label="How to use this app">
+                    <CircleHelp className="w-3 h-3 mr-2" aria-hidden="true" />
+                    How To
+                  </Link>
+                </Button>
                 <Button
                   variant="outline"
                   size="sm"

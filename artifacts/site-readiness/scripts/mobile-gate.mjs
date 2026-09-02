@@ -1811,9 +1811,11 @@ check(
 // control added before the dropzone is worth a deliberate look, and the failure
 // prints the count. Same shape as the ring-offset constant below.
 // The count is state-dependent by design: the stops before the dropzone are the
-// header link and Sign Out, and Sign Out only renders when someone is signed in,
-// so 2 and 3 are both legitimate. The cap allows one more than the measurement.
-const MAX_TAB_STOPS_TO_DROPZONE = 4;
+// brand link, the guide link and Sign Out, and the last two only render when
+// someone is signed in, so 3 and 4 are both legitimate. The cap allows one more
+// than the measurement, and it moved from 4 when the guide link joined the
+// header.
+const MAX_TAB_STOPS_TO_DROPZONE = 5;
 check(
   "the dropzone is where the reset says it should be in the tab order",
   dropzoneReached && tabsUsed <= MAX_TAB_STOPS_TO_DROPZONE,
@@ -1824,7 +1826,7 @@ check(
   // live causes are named, since the check above already tells them apart.
   !dropzoneReached
     ? "(never reached the dropzone, so there is no position to judge)"
-    : `(${tabsUsed} of at most ${MAX_TAB_STOPS_TO_DROPZONE}; either a control was added ahead of the dropzone, or the reset only blurred, which measures 7)`,
+    : `(${tabsUsed} of at most ${MAX_TAB_STOPS_TO_DROPZONE}; either a control was added ahead of the dropzone, or the reset only blurred, which measures 8)`,
 );
 
 // The focus ring, read as PIXELS rather than as a computed style, for the same
@@ -5815,6 +5817,156 @@ check(
 );
 
 // ---------------------------------------------------------------------------
+// The How To guide, reached the way a project manager reaches it: from the
+// header, on a phone, signed in. The unit test proves the labels it quotes
+// exist; this proves the page is reachable and readable at 390px, which no
+// unit test can, because nothing in the package mounts the router or lays
+// anything out.
+console.log("\n-- the how to guide --");
+// LABELLED so the tap check below can bail out of the rest: this is a bare
+// block at module top level, where `return` is a syntax error.
+guideChecks: {
+  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  const guideLink = page.getByRole("link", { name: /how to use this app/i });
+  const guideBox = await guideLink.boundingBox().catch(() => null);
+  check(
+    "the header offers the guide at the touch floor, inside the viewport",
+    Boolean(
+      guideBox &&
+      guideBox.height >= MIN_TOUCH_TARGET_PX &&
+      guideBox.width >= MIN_TOUCH_TARGET_PX &&
+      guideBox.x >= 0 &&
+      guideBox.x + guideBox.width <= VIEWPORT.width,
+    ),
+    guideBox
+      ? `(${guideBox.width.toFixed(0)}x${guideBox.height.toFixed(0)} at x=${guideBox.x.toFixed(0)})`
+      : "(no link in the header)",
+  );
+
+  // A real tap, not a goto: the assertion is that the header control takes a
+  // thumb to the page, and a goto would pass with the link pointing anywhere.
+  let arrived = false;
+  if (guideBox) {
+    await guideLink.tap();
+    arrived = await page
+      .getByRole("heading", { level: 1, name: /how to/i })
+      .waitFor({ state: "visible", timeout: 15000 })
+      .then(() => true)
+      .catch(() => false);
+  }
+  check(
+    "tapping it opens the guide",
+    arrived && new URL(page.url()).pathname === "/how-to",
+    `(landed on ${new URL(page.url()).pathname})`,
+  );
+  // 25, not 19: the duplicate-names page already files 19.
+  await page.screenshot({ path: `${OUT}/25-how-to.png`, fullPage: true });
+
+  // NOTHING BELOW MEANS ANYTHING IF THE TAP DID NOT LAND. Without this the
+  // dashboard gets measured and filed as the guide, and every check passes
+  // about the wrong page, which is worse than a red run.
+  if (!arrived) {
+    check(
+      "the guide was reached, so the checks below measure it",
+      false,
+      "(still on the dashboard; the checks below are skipped)",
+    );
+    break guideChecks;
+  }
+
+  check(
+    "no horizontal overflow on the guide",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // Every section link is a target and lands on a section, measured in the
+  // real layout rather than by id lookup alone: a `scroll-mt` that stops
+  // covering the sticky header would leave the heading hidden under it.
+  const jumps = await page.locator('nav[aria-label="Sections"] a').all();
+  const jumpBoxes = await Promise.all(jumps.map((j) => j.boundingBox()));
+  // The COUNT is the unit test's job, in the one file CI runs. Here the
+  // question is whether each link a thumb can see is a target, so a count
+  // pinned in a fourth place would only go stale.
+  check(
+    `every section link is at the touch floor (${jumps.length} links)`,
+    jumps.length > 0 &&
+      jumpBoxes.every((b) => b && b.height >= MIN_TOUCH_TARGET_PX),
+    `(${jumpBoxes.map((b) => (b ? b.height.toFixed(0) : "none")).join(", ")})`,
+  );
+  // BOUNDED IN BOTH DIRECTIONS, because one bound alone passes on a tap that
+  // did nothing: a jump that never navigated leaves a later heading far below
+  // the fold, which is not "under the header" and was the only rejected
+  // outcome. And a missing header box is a failure rather than a zero, since
+  // `headerBottom = 0` makes every comparison against it vacuously true.
+  const misplaced = [];
+  for (const jump of jumps) {
+    await jump.tap();
+    const headerBox = await page.locator("header").boundingBox();
+    const id = (await jump.getAttribute("href"))?.slice(1) ?? "";
+    const headingBox = await page.locator(`#${id}-heading`).boundingBox();
+    if (!headerBox || !headingBox) {
+      misplaced.push(`${id}: no box`);
+      continue;
+    }
+    const headerBottom = headerBox.y + headerBox.height;
+    if (headingBox.y < headerBottom) misplaced.push(`${id}: under the header`);
+    else if (headingBox.y >= VIEWPORT.height)
+      misplaced.push(`${id}: below the fold, so the jump did nothing`);
+  }
+  check(
+    "every jump lands its heading in view, below the sticky header",
+    jumps.length > 0 && misplaced.length === 0,
+    misplaced.length ? `(${misplaced.join("; ")})` : `(${jumps.length} jumps)`,
+  );
+
+  // THREE CONSTRAINTS ON WHAT MAY BE MEASURED HERE, each learned from a
+  // failing run on this page, and all three are about the instrument rather
+  // than the design. Any target that breaks one produces a number nobody
+  // should act on, so they are written down.
+  //
+  // 1. IT MUST PAINT ITS OWN TEXT. The section index nav reported 1.015 with
+  //    the face probe resolving no font at all: a nav keeps its text in
+  //    descendant links, so the grid sampled the gaps between rows. A ratio
+  //    near 1 beside a face probe that resolved nothing is what a container
+  //    looks like, and it is not a claim about legibility.
+  // 2. ITS BOX MUST BE INSIDE THE VIEWPORT. The sampler clips 1px screenshots
+  //    at viewport coordinates, so an off-screen box throws and the caller
+  //    reports "not measured". That killed both the full-height container,
+  //    measured while the jumps above had left the page at the last section,
+  //    and the first bullet of the narration section, which sits below the
+  //    fold even at the top of the page.
+  // 3. ITS TOP-LEFT CORNER MUST BE GROUND. The ground sample is two pixels in,
+  //    so a node whose glyphs start in that corner compares text with text.
+  // 4. THE SELECTOR MUST MATCH EXACTLY ONE NODE. `a:first-of-type` reads as
+  //    "the first link" and matches all nine, because each one is the only
+  //    link inside its own list item, so `boundingBox()` raised a strict-mode
+  //    violation. That is worth its own constraint because of how it presents:
+  //    the throw happens before any sampling, so with FONT_DEBUG on there is
+  //    no NO BOX line and no UNIFORM line, just "not measured". An absent
+  //    debug line is the signature of a throw, and it is the one shape that
+  //    says nothing at all about the page.
+  //
+  // The first section-index link satisfies all four: an anchor holding its own
+  // text, above the fold once the page is back at the top, glyphs centred in a
+  // 44px row so the corner is page fill, and addressed through its list item
+  // so the selector is singular.
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const guideContrast = await paintedTextContrast(
+    page,
+    'nav[aria-label="Sections"] li:first-child a',
+  ).catch(() => null);
+  check(
+    "the guide's body text is legible",
+    guideContrast !== null && guideContrast >= LABEL_FLOOR,
+    guideContrast === null
+      ? "(not measured)"
+      : `contrast ${guideContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // The typeface snapshot, asserted. Each check below exists because the others
 // cannot carry it.
 console.log("\n-- the typeface the floors were measured against --");
@@ -5965,7 +6117,7 @@ check(
 // same `>= 1` weakness one size up.
 const bySurface = (name) =>
   paintedFaces.filter((f) => f.surface === name).length;
-const APP_PAGE_FLOOR = 6;
+const APP_PAGE_FLOOR = 7;
 const HARNESS_FLOOR = 30;
 check(
   `glyphs were sampled on both surfaces (app ${bySurface("app")}, harness ${bySurface("harness")})`,

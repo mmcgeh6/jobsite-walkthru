@@ -1,0 +1,304 @@
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { screen, within } from "@testing-library/react";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+import { HowTo } from "./how-to";
+import { jsonResponse, renderSignedIn, stubFetch } from "@/test/utils";
+
+/**
+ * Two things about the guide, and the second is the one that matters.
+ *
+ * The first is that it renders what a project manager needs: a heading, the
+ * sections in the order the work happens, a way to jump to each, and the one
+ * instruction the whole product depends on, narrating while filming.
+ *
+ * The second is that every on-screen name the guide quotes still exists on a
+ * screen. The page marks each one with `<Ui>`; this file reads the page's
+ * source, extracts them, and looks for each verbatim in the rest of `src/`.
+ * A button renamed in one component and not in the guide goes red here, in
+ * CI, which is the only place that comparison can be made: no browser test
+ * renders the guide and every other screen at once.
+ */
+
+const SRC = path.resolve(import.meta.dirname, "..");
+const PAGE = path.join(SRC, "pages", "how-to.tsx");
+
+function stubStats() {
+  return stubFetch((url) => {
+    if (url.includes("/api/reports/stats")) {
+      return jsonResponse({ total_reports: 0, total_findings: 0 });
+    }
+    return jsonResponse({});
+  });
+}
+
+beforeEach(() => {
+  stubStats();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  window.history.pushState({}, "", "/");
+});
+
+describe("the how to page", () => {
+  it("walks the job in the order it happens", async () => {
+    renderSignedIn(<HowTo />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /how to/i }),
+    ).toBeInTheDocument();
+
+    const titles = screen
+      .getAllByRole("heading", { level: 2 })
+      .map((h) => h.textContent?.trim());
+    expect(titles).toEqual([
+      "Film and narrate",
+      "Sign in",
+      "Upload",
+      "Wait",
+      "Read the report",
+      "Fix the report",
+      "Delivery to Dropbox",
+      "Rename, move, delete",
+      "When something goes wrong",
+    ]);
+  });
+
+  it("lets a PM jump to any section, and every jump lands somewhere", async () => {
+    renderSignedIn(<HowTo />);
+    const nav = await screen.findByRole("navigation", { name: /sections/i });
+    const links = within(nav).getAllByRole("link");
+    expect(links).toHaveLength(9);
+    for (const link of links) {
+      const href = link.getAttribute("href") ?? "";
+      expect(href).toMatch(/^#[a-z-]+$/);
+      const target = document.getElementById(href.slice(1));
+      expect(target, `nothing has the id ${href}`).not.toBeNull();
+      expect(target?.tagName).toBe("SECTION");
+    }
+  });
+
+  it("tells the PM to narrate, because the analysis is built from the narration", async () => {
+    // `gemini.ts` says "Treat narration as the primary signal". A silent
+    // walkthrough produces an empty report and the PM blames the app, so
+    // this is the one sentence the guide cannot lose.
+    renderSignedIn(<HowTo />);
+    const film = await screen.findByRole("region", {
+      name: /film and narrate/i,
+    });
+    expect(film).toHaveTextContent(/talk while you film/i);
+    expect(film).toHaveTextContent(/built from what you say/i);
+    expect(film).toHaveTextContent(/MP4, MOV up to 500MB/);
+  });
+
+  it("lands a forwarded link on the section it names", async () => {
+    // The case the page exists for: somebody forwards /how-to#dropbox. The
+    // browser's own hash scroll runs before the auth gate has rendered
+    // anything, so without the effect the reader lands at the top and has to
+    // find the section themselves.
+    window.history.pushState({}, "", "/how-to#dropbox");
+    const scrollIntoView = vi.fn();
+    vi.spyOn(window.HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      scrollIntoView,
+    );
+    renderSignedIn(<HowTo />);
+    await screen.findByRole("heading", { level: 1 });
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    // The element it scrolled to, not merely that it scrolled.
+    expect(scrollIntoView.mock.instances[0]).toBe(
+      document.getElementById("dropbox"),
+    );
+  });
+
+  it("ignores a hash that names no section, however it is spelt", async () => {
+    // Two shapes, and both reach the same line. `#nope` is a name this page
+    // does not have; `#%` is a malformed escape, which throws inside
+    // `decodeURIComponent` rather than returning anything. A crafted hash must
+    // not reach a selector and must not take the page down.
+    // `#film-heading` is the case that pins the allowlist rather than the
+    // `?.`: it names an element that really is in this page, so without the
+    // nine-id check the effect scrolls to a heading nobody asked for, and with
+    // an id that matches nothing the optional call would have swallowed it and
+    // the check could have been deleted unnoticed.
+    for (const hash of ["#nope", "#%", "#dropbox%E0", "#film-heading"]) {
+      window.history.pushState({}, "", `/how-to${hash}`);
+      const scrollIntoView = vi.fn();
+      vi.spyOn(
+        window.HTMLElement.prototype,
+        "scrollIntoView",
+      ).mockImplementation(scrollIntoView);
+      const view = renderSignedIn(<HowTo />);
+      await screen.findByRole("heading", { level: 1 });
+      expect(scrollIntoView, `hash ${hash}`).not.toHaveBeenCalled();
+      view.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("addresses the PM, not a developer", async () => {
+    renderSignedIn(<HowTo />);
+    await screen.findByRole("heading", { level: 1 });
+    expect(document.body.textContent).not.toMatch(
+      /router|developer|component|endpoint|API\b/,
+    );
+  });
+});
+
+/**
+ * Labels the app renders from a template, so the rendered form the guide
+ * quotes never appears as one literal anywhere. Each entry names the fragments
+ * that must all be present in the source instead, so renaming either half of
+ * the template still goes red.
+ */
+const RENDERED_FROM_TEMPLATE: Record<string, string[]> = {
+  "Save summary": ["`Save ${label}`", 'label="summary"'],
+  "Save action items": ["`Save ${label}`", 'label="action items"'],
+  "Save details": ["`Save ${label}`", 'label="details"'],
+  "Save finding": ["`Save ${label}`", 'label="finding"'],
+};
+
+/**
+ * What a screen paints, split into two collections, because they are matched
+ * two different ways.
+ *
+ * `painted` is compared by EQUALITY, and substring matching is what it
+ * replaces. A guide label found anywhere inside a longer rendered string
+ * passes on text that is not the control: renaming the visible word on the
+ * Edit button to "Change" left this green, because the button's accessible
+ * name is built from `Edit ${label}` and that template's head still carried
+ * the word. The accessible name is a real string, but it is not the word a
+ * project manager reads on the button, which is what the guide quotes.
+ *
+ * `sourceForms` holds the source spelling of templates and JSX attributes,
+ * which is the only exact shape a templated label has, and it is matched by
+ * the allowlist alone.
+ */
+function renderedStrings(
+  source: string,
+  fileName: string,
+): { painted: string[]; sourceForms: string[] } {
+  const tree = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    /* setParentNodes */ false,
+    /\.tsx$/.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+  const painted: string[] = [];
+  const sourceForms: string[] = [];
+  const walk = (node: ts.Node): void => {
+    if (ts.isJsxText(node)) {
+      painted.push(readable(node.text).trim());
+    } else if (
+      ts.isStringLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node)
+    ) {
+      painted.push(node.text.trim());
+    } else if (ts.isTemplateExpression(node)) {
+      sourceForms.push(node.getText(tree));
+    } else if (ts.isJsxAttribute(node) && node.initializer) {
+      sourceForms.push(node.getText(tree));
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(tree);
+  return { painted, sourceForms };
+}
+
+function sourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      out.push(...sourceFiles(full));
+    } else if (/\.tsx?$/.test(entry) && !/\.test\.tsx?$/.test(entry)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+/** JSX text as a reader sees it: one space between words, entities decoded. */
+function readable(source: string): string {
+  return source
+    .replace(/\{"\s*"\}/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&rsquo;|&#39;|&apos;/g, "’")
+    .replace(/\s+/g, " ");
+}
+
+describe("every name the guide quotes is a name a screen shows", () => {
+  // Comments stripped first: the page's own docblock talks about `<Ui>`, and
+  // a mention is not a use.
+  const page = readFileSync(PAGE, "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+  const labels = [...page.matchAll(/<Ui>([^<]+)<\/Ui>/g)].map((m) =>
+    readable(m[1]).trim(),
+  );
+
+  it("extracts every <Ui> the page renders", () => {
+    // `<Ui>{someExpression}</Ui>` compiles and renders, and the regex above
+    // walks straight past it, so without this the guard could be sidestepped
+    // by the one form it cannot read.
+    const opened = page.match(/<Ui>/g)?.length ?? 0;
+    expect(labels.length).toBe(opened);
+  });
+
+  it("quotes enough of them for this check to mean something", () => {
+    // A vacuous scan is the failure mode of every source test in this
+    // package. UNIQUE labels, not occurrences: counting repeats let two
+    // thirds of the quotes be deleted while the floor still held, because a
+    // handful of labels are named in several sections.
+    expect(new Set(labels).size).toBeGreaterThanOrEqual(45);
+  });
+
+  // WHAT THE SCREENS ACTUALLY RENDER, not their source text, and the
+  // difference is the whole strength of this guard. Matching raw source made
+  // it pass on identifiers and comments: `Edit` appears 131 times under
+  // `src/`, `Project` 102, `Status` 50, so renaming the Edit button to
+  // "Change" left this green on `onEdit` and `isEditing` alone, and the short
+  // distinctive labels are exactly the ones a rename reaches first.
+  //
+  // So each corpus file is parsed and only rendered strings are kept: JSX
+  // text, and string and template literals, which is where a label lives when
+  // it is a toast field or a lookup table's `label:` rather than markup.
+  // Identifiers and comments are nodes this never collects, so neither can
+  // satisfy a label again.
+  // `src/test/**` is out: its helpers render fixtures, so a label surviving
+  // only there is a label no screen shows.
+  const screens = sourceFiles(SRC)
+    .filter((f) => f !== PAGE && !f.includes(`${path.sep}test${path.sep}`))
+    .map((f) => renderedStrings(readFileSync(f, "utf8"), f));
+  const painted = new Set(screens.flatMap((s) => s.painted));
+
+  for (const label of [...new Set(labels)]) {
+    it(`"${label}" exists on a screen`, () => {
+      const fragments = RENDERED_FROM_TEMPLATE[label];
+      if (fragments) {
+        // ONE FILE MUST CARRY BOTH FRAGMENTS. Spread across the package they
+        // pass while the button they describe no longer exists: the template
+        // lives in one component and the label prop in another, so renaming
+        // the prop left this green on an unrelated file's spelling.
+        // `.toBe(true)` on the boolean rather than `toContain` on the
+        // collection, so a failure names the label instead of printing every
+        // source file in the package.
+        expect(
+          screens.some((screen) =>
+            fragments.every((fragment) =>
+              screen.sourceForms.some((form) => form.includes(fragment)),
+            ),
+          ),
+          `the guide quotes "${label}", and no single file under src/ still renders it from ${fragments.join(" plus ")}`,
+        ).toBe(true);
+        return;
+      }
+      expect(
+        painted.has(label),
+        `the guide quotes "${label}" and no screen under src/ paints exactly that`,
+      ).toBe(true);
+    });
+  }
+});

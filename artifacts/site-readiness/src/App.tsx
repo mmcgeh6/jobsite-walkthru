@@ -13,6 +13,7 @@ import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
+import { HowTo } from "@/pages/how-to";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
@@ -114,6 +115,18 @@ function Router() {
       <Route path="/reports/:id">
         <RequireAuth>
           <ReportDetail />
+        </RequireAuth>
+      </Route>
+      {/* The guide, reached from the header on every signed-in screen.
+          EAGER, unlike its neighbour below, and the reason is the failure mode
+          rather than the size: nothing in this app catches a rejected chunk
+          request, so a lazy route on a jobsite link can blank the page with no
+          way back. The page is static prose importing nothing of its own, and
+          it is a fraction of a main chunk already past 500kB, so loading it up
+          front costs a project manager nothing they can measure. */}
+      <Route path="/how-to">
+        <RequireAuth>
+          <HowTo />
         </RequireAuth>
       </Route>
       {/*
