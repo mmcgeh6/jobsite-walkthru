@@ -213,7 +213,9 @@ export function ReportDetail() {
   const [rescueResult, setRescueResult] = useState<{
     reportId: number;
     findingId: number;
-    outcome: { accepted: true } | { accepted: false; reason: string };
+    outcome:
+      | { seq: number; accepted: true }
+      | { seq: number; accepted: false; reason: string };
   } | null>(null);
   const rescueSeq = useRef(0);
   const rescuedCount = useRef(0);
@@ -841,7 +843,7 @@ export function ReportDetail() {
                 setRescueResult({
                   reportId,
                   findingId,
-                  outcome: { accepted: true },
+                  outcome: { seq: rescueSeq.current, accepted: true },
                 });
                 // The counter is what makes a SECOND rescue audible. A live
                 // region only speaks when its contents change, and this
@@ -856,7 +858,7 @@ export function ReportDetail() {
                 setRescueResult({
                   reportId,
                   findingId,
-                  outcome: { accepted: false, reason },
+                  outcome: { seq: rescueSeq.current, accepted: false, reason },
                 });
               }}
             />

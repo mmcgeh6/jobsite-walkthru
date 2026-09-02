@@ -2825,7 +2825,10 @@ export function FindingEditor({
    * id rather than broadcasting, because two findings can be orphaned at once
    * and a refusal published to the page would otherwise appear on both cards.
    */
-  handoverResult?: { accepted: true } | { accepted: false; reason: string } | null;
+  handoverResult?:
+    | { seq: number; accepted: true }
+    | { seq: number; accepted: false; reason: string }
+    | null;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<FindingDraft>(() =>
@@ -2836,6 +2839,7 @@ export function FindingEditor({
   const tradeId = useId();
   const descriptionId = useId();
   const statusId = useId();
+  const refusalId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
   const queryClient = useQueryClient();
@@ -2999,12 +3003,25 @@ export function FindingEditor({
    * so after any reload no card renders for it and nothing reads that key
    * again, and sessionStorage goes with the tab regardless.
    */
-  const handoverAccepted = handoverResult?.accepted === true;
+  /**
+   * ONCE PER OUTCOME, by sequence, never once per truthy value.
+   *
+   * The accepted result is not cleared when this editor closes, and on the
+   * PATCH-404 route the finding is still in the cached report, so its card
+   * survives and can be reopened. Watching a boolean, that reopen re-runs this
+   * body with the same standing acceptance and shuts the editor again the
+   * instant it opens: a card that cannot be reopened, and a retained stash the
+   * PM can no longer reach by hand if the destination write failed. Found by
+   * the cross-model review of this diff.
+   */
+  const actedOnSeq = useRef<number | null>(null);
   useEffect(() => {
-    if (!handoverAccepted) return;
+    if (!handoverResult || handoverResult.seq === actedOnSeq.current) return;
+    actedOnSeq.current = handoverResult.seq;
+    if (!handoverResult.accepted) return;
     setEditing(false);
     onEditingChange?.(false);
-  }, [handoverAccepted, onEditingChange]);
+  }, [handoverResult, onEditingChange]);
   const handoverRefusal =
     handoverResult && !handoverResult.accepted ? handoverResult.reason : null;
 
@@ -3092,20 +3109,28 @@ export function FindingEditor({
                 Your text can go into a new finding. The screenshot does not
                 come with it.
               </p>
-              {handoverRefusal ? (
-                /* In place of the control, not beside it. A live button next
-                   to the reason it cannot work is the dead-control shape this
-                   file spent a card removing. `aria-describedby` on the
-                   element that replaced it would describe nothing, so the
-                   refusal is simply the thing that is rendered. */
+              {/* BESIDE the control, not in place of it, and the first
+                  version had that backwards. Replacing the button with the
+                  reason reads like the dead-control shape this file spent a
+                  card removing, but it is not one: every refusal here clears
+                  on its own (the create finishes, the check finishes, the PM
+                  saves or discards the draft in the way), and after that the
+                  rescue works. A control that WILL work again must stay
+                  reachable, or the PM clears the blockage and finds no way
+                  back. Tied with `aria-describedby`, the same pairing Save
+                  uses for its own reason line. */}
+              {handoverRefusal && (
                 <p
+                  id={refusalId}
                   role="status"
                   className="text-xs font-mono text-destructive"
                 >
                   {handoverRefusal}
                 </p>
-              ) : (
+              )}
+              {(
                 <Button
+                  aria-describedby={handoverRefusal ? refusalId : undefined}
                   type="button"
                   variant="outline"
                   onClick={() => onRequestHandover?.(finding.id, draft)}
@@ -3773,7 +3798,29 @@ export function AddFindingSection({
    * `editing` in one commit and the draft in the next would run a commit with
    * an open empty form and actively delete the destination key.
    */
-  const open = (seed: FindingDraft | null) => {
+  const open = (seed: FindingDraft | null): string | null => {
+    /**
+     * THE RESTORE COMES FIRST, and the refusal is decided from what it
+     * actually returned rather than from `stash.stashed`.
+     *
+     * Those two disagree in a window that matters. `stashed` is a rendered
+     * value describing the owner as of the last commit, while `restore()`
+     * reads the confirmed session from the module, synchronously, at the
+     * moment of the tap. A session that changes in another tab can therefore
+     * pass a stale "no draft waiting" check and then restore the ARRIVING
+     * person's draft, which a seed would overwrite: their work discarded and
+     * the previous person's finding text written under their key. That is the
+     * same window `useDraftStash` froze the owner for, arriving by a different
+     * door. Found by the cross-model review.
+     *
+     * Nothing has been mutated at this point except the frozen owner, which
+     * `restore()` sets and which is only read while `editing`, so returning
+     * here leaves the form exactly as it was.
+     */
+    const restored = stash.restore(emptyNewFindingDraft(), UNKNOWN_ANCHOR).draft;
+    if (seed !== null && newFindingIsDirty({ ...restored, photo: null })) {
+      return "The New finding form has a saved draft waiting. Open it and finish or discard it first.";
+    }
     reset();
     proof.reset();
     // A NEW form session. The generation bump is what stops a refresh the PM
@@ -3789,7 +3836,6 @@ export function AddFindingSection({
     // it is discarded either way: this form has no frozen token to restore,
     // because a create is additive and carries the CURRENT revision on
     // purpose. See newFindingSaveState.
-    const restored = stash.restore(emptyNewFindingDraft(), UNKNOWN_ANCHOR).draft;
     setDraft((existing) =>
       seed === null
         ? { ...restored, photo: null }
@@ -3806,6 +3852,7 @@ export function AddFindingSection({
       focusInsteadRef.current = () => headingRef.current;
     }
     setEditing(true);
+    return null;
   };
 
   /**
@@ -3828,8 +3875,9 @@ export function AddFindingSection({
     // so there is no conflict to refuse over.
     if (editing && newFindingIsDirty({ ...draft, photo: null }))
       return "The New finding form already has unsaved text in it. Finish or discard it first.";
-    if (!editing && stash.stashed)
-      return "The New finding form has a saved draft waiting. Open it and finish or discard it first.";
+    // A waiting stash is NOT judged here. `stash.stashed` is a rendered value
+    // and the draft it describes is read live inside `open`, so the only
+    // honest place to refuse over it is there, from what the read returned.
     return null;
   };
 
@@ -3851,7 +3899,11 @@ export function AddFindingSection({
       onRescueRefused?.(rescue.findingId, reason);
       return;
     }
-    open(rescue.draft);
+    const lateReason = open(rescue.draft);
+    if (lateReason !== null) {
+      onRescueRefused?.(rescue.findingId, lateReason);
+      return;
+    }
     setRescued(true);
     onRescueAccepted?.(rescue.findingId);
     // `open` and the two callbacks are recreated every render, so they are
@@ -4009,6 +4061,12 @@ export function AddFindingSection({
       // file input leaves focus on that input already.
       if (!patch.photo) returnFocusToPhotoInput.current = true;
     }
+    // A primed Discard does not survive the PM carrying on working. The
+    // `!dirty` reset below cannot see that: after Cancel is tapped once to
+    // abort a spelling check, more typing leaves the draft dirty throughout,
+    // so the latch stays armed and the next tap throws everything away with no
+    // fresh confirmation. Cleared on every edit instead.
+    setConfirmingDiscard(false);
     setDraft((d) => ({ ...d, ...patch }));
   };
 

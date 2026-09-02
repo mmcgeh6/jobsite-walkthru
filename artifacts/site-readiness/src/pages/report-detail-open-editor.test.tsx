@@ -1168,6 +1168,77 @@ describe("a draft on a deleted finding", () => {
     );
   });
 
+  it("carries the STATUS across, which the default would hide", async () => {
+    /**
+     * Finding 14 is COMPLETE; the add form defaults to NOT READY. Every other
+     * assertion in this block uses finding 12, which is NOT READY, so a
+     * handover that dropped the status entirely would land on the default and
+     * look right in all of them. This is the only fixture that can tell.
+     *
+     * It matters beyond tidiness: status is what a general contractor reads to
+     * decide whether to send somebody. A rescue that silently reset a finished
+     * item to NOT READY would put a false problem in a client's report.
+     */
+    const user = userEvent.setup();
+    const deleted: Report = { ...REPORT, revision: 3, findings: [SLAB] };
+    const stub = stubConflictThen(deleted);
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Gutter fall")).toBeInTheDocument();
+    await openAndType(user, 14, "The fall is short of the outlet.");
+    await user.click(
+      within(editorFor(14)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+    await within(editorFor(14)).findByText(
+      /this finding is no longer in the report/i,
+    );
+
+    await user.click(
+      within(editorFor(14)).getByRole("button", {
+        name: /start a new finding with this text/i,
+      }),
+    );
+
+    // The stash is the honest place to read it: the control is a Radix Select
+    // whose value lives in a trigger, and the stored record is what the next
+    // reload would restore anyway.
+    await waitFor(() => expect(stashed()).toContain("COMPLETE"));
+    expect(stashed()).toContain("The fall is short of the outlet.");
+  });
+
+  it("keeps the rescued text in the SOURCE stash too, so nothing rests on one copy", async () => {
+    /**
+     * THE INVARIANT THE WHOLE DESIGN RESTS ON, and it was unasserted until the
+     * cross-model review of this diff pointed that out.
+     *
+     * Acceptance can only ever mean the destination scheduled a state update,
+     * never that its write landed: `writeDraft` reports a quota or
+     * private-mode failure and the hook then clears its own key. So the source
+     * keeps its copy. Clearing it on acceptance passes every other test in
+     * this file, which is exactly why this one exists.
+     */
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    const sourceKey = draftKey(TEST_USER.id, 5, "finding-12");
+    expect(window.sessionStorage.getItem(sourceKey)).toContain(
+      "Rebar exposed.",
+    );
+
+    await user.click(rescueButton(12));
+    await waitFor(() => expect(stashed()).toContain("Rebar exposed."));
+
+    // Both copies, after the card has gone.
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/Editing finding #12\b/),
+      ).not.toBeInTheDocument(),
+    );
+    expect(window.sessionStorage.getItem(sourceKey)).toContain(
+      "Rebar exposed.",
+    );
+  });
+
   it("keeps stashing what the PM types AFTER the rescue", async () => {
     /**
      * The mutant this exists for: write the destination key directly and skip
@@ -1311,12 +1382,24 @@ describe("a rescue the add-finding form cannot take", () => {
 
   /** Everything a refusal must be true of, whatever the reason was. */
   function expectNothingLost() {
-    // The orphan still holds its words and still offers, so the PM can try
-    // again once they have cleared the way.
+    // The orphan still holds its words.
     expect(within(editorFor(12)).getByLabelText("Deficiency")).toHaveValue(
       "Rebar exposed.",
     );
     expect(screen.getByText(/Editing finding #12\b/)).toBeInTheDocument();
+    /**
+     * AND THE CONTROL IS STILL THERE, which the first version of this got
+     * wrong: it rendered the reason INSTEAD of the button, so clearing the
+     * blockage left the PM with a permanent explanation and no way to act on
+     * it. Every refusal here clears on its own, so the control must outlive
+     * it. Asserting the words survive without asserting the way out is how
+     * that shipped past the first review.
+     */
+    expect(
+      within(editorFor(12)).getByRole("button", {
+        name: /start a new finding with this text/i,
+      }),
+    ).toBeInTheDocument();
   }
 
   it("refuses over unsaved text, and says that is the reason", async () => {
@@ -1453,5 +1536,47 @@ describe("a rescue the add-finding form cannot take", () => {
       within(editorFor(12)).getByText(/is saving\. try again when it finishes/i),
     ).toBeInTheDocument();
     expectNothingLost();
+  });
+
+  it("takes the rescue once the way is clear, so a refusal is not a dead end", async () => {
+    /**
+     * The failure this exists for is not a wrong message, it is a one-way
+     * door. A refusal that replaces the control leaves the PM reading why it
+     * could not work, doing the thing it asked for, and finding nothing to
+     * press. Every reason here clears on its own, so the retry has to land.
+     */
+    const user = userEvent.setup();
+    const region = () => screen.getByRole("region", { name: /new finding/i });
+    await orphanAnd(user, async () => {
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await user.type(
+        within(region()).getByLabelText("Deficiency"),
+        "A handrail is missing.",
+      );
+    });
+    expect(
+      within(editorFor(12)).getByText(/already has unsaved text in it/i),
+    ).toBeInTheDocument();
+
+    // Clear the way, exactly as the refusal told the PM to.
+    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+    await user.click(
+      screen.getByRole("button", { name: /^discard changes$/i }),
+    );
+
+    await user.click(
+      within(editorFor(12)).getByRole("button", {
+        name: /start a new finding with this text/i,
+      }),
+    );
+
+    expect(within(region()).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/Editing finding #12\b/),
+      ).not.toBeInTheDocument(),
+    );
   });
 });
