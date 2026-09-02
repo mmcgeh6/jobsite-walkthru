@@ -831,7 +831,21 @@ describe("the report a session ended on", () => {
     // user while the password request is still open.
     await act(async () => {
       appQueryClient.setQueryData(meKey(), { user: USER });
+      // React Query notifies its observers on a microtask, so without letting
+      // the loop turn the write lands in the cache and no component has seen
+      // it yet. A diagnostic proved that: the cache held the user while the
+      // sign in form was still on screen, so the race this test exists for was
+      // never reached and it passed with the guard deleted.
+      await new Promise((settle) => setTimeout(settle, 0));
     });
+
+    // THE ASSERTION THAT PINS THE GUARD, and it has to come here rather than at
+    // the end. Asserting only the final landing passed with the guard deleted,
+    // because the branch fires, goes to the report, and the login answer then
+    // replaces it with the dashboard a tick later: `findByText` had already
+    // seen "report 47" on its first poll. Whether the target is still ARMED at
+    // this instant is the mechanism, and it is not a race.
+    expect(hasReturnTarget()).toBe(true);
 
     await act(async () => {
       answerTheLogin?.(
@@ -843,8 +857,15 @@ describe("the report a session ended on", () => {
       await new Promise((settle) => setTimeout(settle, 20));
     });
 
-    expect(await screen.findByText("report 47")).toBeInTheDocument();
+    await waitFor(() => expect(window.location.pathname).toBe("/reports/47"));
+    expect(screen.getByText("report 47")).toBeInTheDocument();
+    // And it STAYS there. The failure this test exists for is a second
+    // navigation landing a tick later, so a settled check is the honest one.
+    await act(async () => {
+      await new Promise((settle) => setTimeout(settle, 50));
+    });
     expect(window.location.pathname).toBe("/reports/47");
+    expect(screen.queryByText("the dashboard")).toBeNull();
   });
 
   /**
