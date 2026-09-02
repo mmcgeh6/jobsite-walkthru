@@ -12,6 +12,7 @@ import {
   ceilingCrossoverBytesPerSecond,
   formatReport,
   frameCoverage,
+  ceilingRefusalReason,
   refusalReason,
   verdictForRun,
   type EncodeSetting,
@@ -490,7 +491,20 @@ export default function CompressionLab() {
         const coverage = filePass.measurement
           ? frameCoverage(filePass.measurement)
           : null;
-        const refusal = filePass.undecodable
+        // TWO GATES, NOT ONE. The benchmark decides the verdict and needs no
+        // decoding; the file numbers need a decode that may drop frames.
+        // Coupling them threw away a clean benchmark whenever the decode fell
+        // behind, which on production was every run.
+        const ceilingRefusal = ceilingRefusalReason({
+          measured: ceilingRun.ceiling !== null,
+          hadUnproductiveHiddenTime:
+            ceilingRun.hadUnproductiveHiddenTime ||
+            ceilingRunB.hadUnproductiveHiddenTime,
+          encoderErrored: ceilingRun.errored || ceilingRunB.errored,
+          flushRejected: ceilingRun.flushRejected || ceilingRunB.flushRejected,
+        });
+
+        const fileRefusal = filePass.undecodable
           ? "This phone could not decode the video at all, which is itself an answer."
           : refusalReason({
               coverage,
@@ -499,19 +513,9 @@ export default function CompressionLab() {
               // screen locking during it lowered the measured throughput and
               // could print NOT VIABLE with nothing refusing, because the
               // refusal only ever looked at the file pass.
-              hadUnproductiveHiddenTime:
-                filePass.hadUnproductiveHiddenTime ||
-                ceilingRun.hadUnproductiveHiddenTime ||
-                ceilingRunB.hadUnproductiveHiddenTime,
-              // All three passes, same as the hidden-time check above. An
-              // errored second ceiling would otherwise print its number with
-              // nothing saying it was short.
-              encoderErrored:
-                filePass.errored || ceilingRun.errored || ceilingRunB.errored,
-              flushRejected:
-                filePass.flushRejected ||
-                ceilingRun.flushRejected ||
-                ceilingRunB.flushRejected,
+              hadUnproductiveHiddenTime: filePass.hadUnproductiveHiddenTime,
+              encoderErrored: filePass.errored,
+              flushRejected: filePass.flushRejected,
             });
 
         const ceilingBytesPerSecond =
@@ -537,7 +541,7 @@ export default function CompressionLab() {
             : null;
 
         const outcome: Outcome =
-          refusal === null
+          ceilingRefusal === null
             ? {
                 status: "VALID",
                 // Gated on the measured file as well as the ceiling: a fast
@@ -545,13 +549,16 @@ export default function CompressionLab() {
                 // which is reachable on the smallest walkthrough in the set.
                 verdict: verdictForRun(
                   bytesPerSecondToMbit(ceilingBytesPerSecond),
-                  filePass.measurement,
+                  // Only a TRUSTED file measurement may floor the verdict. A
+                  // short pass under-reports the encoded size, which would
+                  // wrongly look like a file that shrank.
+                  fileRefusal === null ? filePass.measurement : null,
                 ),
               }
             : {
-                status: filePass.undecodable ? "PARTIAL" : "INVALID",
+                status: "INVALID",
                 verdict: "REFUSED",
-                reason: refusal,
+                reason: ceilingRefusal,
               };
 
         const reportInput: ReportInput = {
@@ -569,7 +576,8 @@ export default function CompressionLab() {
             size: file.size,
             lastModified: file.lastModified,
           },
-          measurement: filePass.measurement,
+          measurement: fileRefusal === null ? filePass.measurement : null,
+          fileRefusal,
           ceilingBytesPerSecond,
           ceilingBytesPerSecondB,
           ceilingEncodedBytes: ceilingRun.ceiling?.encodedBytes ?? null,
@@ -674,7 +682,7 @@ export default function CompressionLab() {
             measurement still reports, but it may say the result cannot be
             trusted.
           </li>
-          <li>Choose one of the walkthrough videos below.</li>
+          <li>Pick a walkthrough video with the Choose File button.</li>
           <li>
             Press Measure and keep this screen on. A 4 minute video takes about
             4 minutes.
@@ -694,8 +702,8 @@ export default function CompressionLab() {
             <div className="min-w-0">
               <p className="font-medium">A previous run stopped early.</p>
               <p className="mt-1 font-mono text-xs break-words">
-                {recovered.phase}, {recovered.framesEncoded} of{" "}
-                {recovered.framesExpected} frames, {recovered.at}
+                {recovered.framesEncoded} of {recovered.framesExpected} frames,{" "}
+                {new Date(recovered.at).toLocaleString()}
               </p>
               <p className="mt-1">
                 That usually means the screen locked or the tab was closed.
@@ -784,7 +792,9 @@ export default function CompressionLab() {
             : phase.kind === "file"
               ? `Encoding the video, ${phase.framesEncoded} frames done.`
               : phase.kind === "done"
-                ? "Measurement finished. The result is below."
+                ? phase.outcome.status === "VALID"
+                  ? "Measurement finished. The result is below."
+                  : "Measurement finished, but the result cannot be trusted. The reason is the first line of the block below."
                 : phase.kind === "failed"
                   ? "The measurement stopped."
                   : ""}
@@ -876,6 +886,12 @@ export default function CompressionLab() {
             </Button>
             {copyFailed && (
               <p
+                // ANNOUNCED, not just rendered. Without this a screen reader
+                // user presses Copy, hears nothing, and walks away believing
+                // the block is on the clipboard. `alert` rather than a polite
+                // region because the page already has one for progress and a
+                // failed copy needs to interrupt rather than queue behind it.
+                role="alert"
                 className="mt-2 text-sm flex items-start gap-2"
                 data-testid="copy-failed"
               >

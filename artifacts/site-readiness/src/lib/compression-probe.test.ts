@@ -13,6 +13,7 @@ import {
   looksLikeSourceBitrate,
   pickEncoderConfig,
   pipelinedCrossoverBytesPerSecond,
+  ceilingRefusalReason,
   refusalReason,
   sequentialCrossoverBytesPerSecond,
   sourceBitrateBytesPerSecond,
@@ -524,6 +525,64 @@ describe("verdictFromCeiling", () => {
   });
 });
 
+describe("a short file pass must not take the verdict down with it", () => {
+  // Found on production 2026-09-02: four runs in a row, frame coverage 75 to
+  // 91 percent, every one returning NOT A RESULT while the benchmark read a
+  // clean 22.84 Mbit/s each time. The two gates were one gate, so a decode
+  // that could not keep up discarded a measurement that had nothing to do
+  // with decoding.
+
+  const cleanCeiling = {
+    measured: true,
+    hadUnproductiveHiddenTime: false,
+    encoderErrored: false,
+    flushRejected: false,
+  };
+
+  it("does not refuse the verdict for poor FILE coverage", () => {
+    expect(ceilingRefusalReason(cleanCeiling)).toBeNull();
+    // The same conditions that refuse the file numbers.
+    expect(
+      refusalReason({
+        coverage: 0.783,
+        hadUnproductiveHiddenTime: false,
+        encoderErrored: false,
+        flushRejected: false,
+      }),
+    ).not.toBeNull();
+  });
+
+  it("tells the tester what to do about a short pass", () => {
+    // A refusal with no next step burns the one run we get on a real device.
+    const reason = refusalReason({
+      coverage: 0.783,
+      hadUnproductiveHiddenTime: false,
+      encoderErrored: false,
+      flushRejected: false,
+    });
+    expect(reason).toContain("shorter clip");
+    expect(reason).toContain("encoder speed below is still good");
+  });
+
+  it("refuses the verdict when the BENCHMARK itself is unusable", () => {
+    expect(
+      ceilingRefusalReason({ ...cleanCeiling, encoderErrored: true }),
+    ).toContain("error");
+    expect(
+      ceilingRefusalReason({ ...cleanCeiling, flushRejected: true }),
+    ).toContain("did not finish");
+    expect(
+      ceilingRefusalReason({
+        ...cleanCeiling,
+        hadUnproductiveHiddenTime: true,
+      }),
+    ).toContain("switched away");
+    expect(
+      ceilingRefusalReason({ ...cleanCeiling, measured: false }),
+    ).toContain("did not produce a measurement");
+  });
+});
+
 describe("verdictForRun: the ceiling alone is not enough", () => {
   it("refuses a file the encode made BIGGER, however fast the phone is", () => {
     // Reachable, not hypothetical: the 352x200 walkthrough stays 352x200 under
@@ -609,6 +668,7 @@ describe("formatReport", () => {
         lastModified: 1_753_000_000_000,
       },
       measurement,
+      fileRefusal: null,
       ceilingBytesPerSecond: 3_000_000,
       ceilingBytesPerSecondB: 2_000_000,
       ceilingEncodedBytes: 5_000_000,
@@ -642,12 +702,49 @@ describe("formatReport", () => {
     }
   });
 
+  it("prints the file refusal WHY beside the suppressed crossover", () => {
+    const text = formatReport(
+      input({
+        measurement: null,
+        fileRefusal: "Only 78.3 percent of the frames were encoded.",
+      }),
+    );
+    expect(text).toContain("CROSSOVER:     NOT REPORTED");
+    expect(text).toContain("WHY:           Only 78.3 percent");
+  });
+
+  it("still prints the verdict and the ceiling when the file pass was short", () => {
+    // The whole point: a run like this is USABLE. It answers the question the
+    // spike asks, and only loses the per-file numbers.
+    const text = formatReport(
+      input({
+        outcome: { status: "VALID", verdict: "CAVEAT" },
+        measurement: null,
+        fileRefusal: "Only 78.3 percent of the frames were encoded.",
+      }),
+    );
+    expect(text).toContain("RUN STATUS:      VALID");
+    expect(text).toContain("VERDICT:         CAVEAT");
+    expect(text).toContain("ENCODER CEILING");
+    expect(text).not.toContain("NOT A RESULT");
+  });
+
+  it("does not reference a ratio line that a suppressed file pass never prints", () => {
+    // The audio note said "the ratio below", and a refused file pass prints no
+    // RATIO line at all, so the sentence pointed at nothing.
+    const text = formatReport(
+      input({ measurement: null, fileRefusal: "short" }),
+    );
+    expect(text).not.toContain("ratio below");
+  });
+
   it("says it measured video only, because the analysis reads the narration", () => {
     // gemini.ts: "Treat narration as the primary signal". A canvas pipeline
     // carries no audio, so a good ratio here is not achievable as-is.
     const text = formatReport(input());
     expect(text).toContain("VIDEO ONLY");
-    expect(text).toContain("no audio track");
+    expect(text).toContain("encodes picture only");
+    expect(text).toContain("has to carry");
   });
 
   it("carries no cookie, session or identity, since it is pasted onto a board", () => {
