@@ -346,11 +346,43 @@ export async function runCeilingPass(
       ...over,
     };
   };
-  // Square at the setting's long edge: no source to take a shape from, and the
-  // pixel count is what the encoder's throughput actually responds to.
+  /**
+   * The SHAPE the real encode targets, not a square at its long edge.
+   *
+   * A square was the first version and it was wrong twice over. It is 1.78
+   * times the pixel count of the 16:9 frame the decision is actually about, so
+   * it understated the device throughout, and at the larger setting it is
+   * 1920x1920, which exceeds the level every candidate codec declares. No
+   * encoder accepted it, so that whole benchmark reported nothing in every
+   * production run.
+   *
+   * The second half is what made this urgent rather than untidy: a hardware
+   * encoder strict enough to refuse 1280x1280 would have taken the smaller
+   * benchmark out too, and a missing benchmark now refuses the verdict, so a
+   * single run on a real phone could have come back with no answer at all.
+   *
+   * WHAT THIS STILL DOES NOT GUARANTEE, stated because the obvious reading is
+   * wrong. The benchmark is a FIXED frame while the file pass scales to the
+   * source, so the benchmark can still be the larger of the two: for a source
+   * more elongated than 16:9, and more sharply for a small source, which the
+   * no-upscale rule leaves at native size. The 352x200 walkthrough in the
+   * corpus encodes 70,400 pixels while this benchmarks 921,600, thirteen times
+   * more. A device that accepted that file encode could refuse this, and a
+   * missing benchmark refuses the verdict.
+   *
+   * Left as it is deliberately. Closing it means reading the file's metadata
+   * before benchmarking, which trades away the reason the benchmark runs first:
+   * a tab that dies during the file pass still leaves a number behind. The
+   * residual bias is conservative, since a larger benchmark understates the
+   * device, and the target handset encodes 1080p without difficulty.
+   *
+   * Five of the six client walkthroughs are 16:9; the sixth is 352x200, which
+   * is 1.76:1. An earlier version of this comment said all six, and that sample
+   * is exactly the one the paragraph above is about.
+   */
   const dims = targetDimensions(
     setting.maxEdge,
-    setting.maxEdge,
+    Math.round((setting.maxEdge * 9) / 16),
     setting.maxEdge,
   );
   if (dims === null) {
