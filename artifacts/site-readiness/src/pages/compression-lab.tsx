@@ -577,7 +577,7 @@ export default function CompressionLab() {
   return (
     <Layout>
       <main className="container mx-auto px-4 md:px-8 py-6 max-w-xl">
-        <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
+        <h1 className="text-2xl font-semibold tracking-tight uppercase flex items-center gap-2">
           <Gauge className="w-6 h-6 shrink-0" aria-hidden="true" />
           Compression check
         </h1>
@@ -597,8 +597,8 @@ export default function CompressionLab() {
           </li>
           <li>Choose one of the walkthrough videos below.</li>
           <li>
-            Press Measure and keep this screen on. A four minute video takes
-            about four minutes.
+            Press Measure and keep this screen on. A 4 minute video takes about
+            4 minutes.
           </li>
           <li>Copy the block of text at the end and send it back.</li>
         </ol>
@@ -653,7 +653,12 @@ export default function CompressionLab() {
           {file && (
             <p className="mt-2 text-sm font-mono break-words">
               {file.name}, {(file.size / (1024 * 1024)).toFixed(1)}
-              {" "}MB
+              {/* A REAL non-breaking space, written as an escape so it is
+                  visible to whoever reads this next. JSX's {" "} is an
+                  ORDINARY space, so the familiar spelling lets "3.0" and
+                  "MB" land on different lines, which is the one thing it
+                  is written to prevent. */}
+              {"\u00A0"}MB
             </p>
           )}
         </div>
@@ -677,8 +682,11 @@ export default function CompressionLab() {
           >
             {running ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                Measuring
+                <Loader2
+                  className="w-4 h-4 animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                Measuring…
               </>
             ) : (
               "Measure"
@@ -712,7 +720,7 @@ export default function CompressionLab() {
         {phase.kind === "file" && (
           <div className="mt-5 text-sm" data-testid="phase-file">
             <p>Encoding the video itself. Keep this screen on.</p>
-            <p className="mt-1 font-mono">
+            <p className="mt-1 font-mono tabular-nums">
               {phase.framesEncoded}
               {phase.framesExpected > 0
                 ? ` of about ${phase.framesExpected}`
@@ -761,6 +769,11 @@ export default function CompressionLab() {
               readOnly
               value={report}
               rows={14}
+              // Codec strings, byte counts and status codes: spellcheck would
+              // underline nearly every line, and machine translation would
+              // garble the identifiers this block exists to carry.
+              spellCheck={false}
+              translate="no"
               className="w-full rounded-md border-2 border-border bg-card px-3 py-2 font-mono text-base md:text-base"
               data-testid="report-text"
             />

@@ -132,7 +132,7 @@ function Router() {
           <Suspense
             fallback={
               <p className="p-6 text-sm text-muted-foreground">
-                Loading the compression check.
+                Loading the compression check…
               </p>
             }
           >

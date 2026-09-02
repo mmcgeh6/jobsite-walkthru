@@ -74,7 +74,7 @@ describe("the empty state carries the whole brief", () => {
   it("warns that a long video takes a long time", async () => {
     renderSignedIn(<CompressionLab />);
     expect(
-      await screen.findByText(/four minute video takes\s+about four minutes/i),
+      await screen.findByText(/4 minute video takes\s+about 4 minutes/i),
     ).toBeInTheDocument();
   });
 
