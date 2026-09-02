@@ -4,8 +4,11 @@ import userEvent from "@testing-library/user-event";
 import { Layout } from "@/components/layout";
 import {
   LOGOUT_FAILED,
+  hasReturnTarget,
+  noteDeliberateSignOut,
   noteProbeAnswer,
   noteSessionConfirmed,
+  rememberReturnTarget,
   resetSessionSignals,
 } from "@/lib/auth";
 import { QueryClient } from "@tanstack/react-query";
@@ -522,5 +525,136 @@ describe("Sign Out", () => {
       expect(hasDraft(theirs)).toBe(true);
       expect(queryClient.getQueryData(["/api/reports"])).toBeDefined();
     });
+  });
+});
+
+/**
+ * Signing out must not leave somewhere to be sent back to.
+ *
+ * TWO INDEPENDENT GUARANTEES, and both are tested because either one alone
+ * keeps this suite green while the other is deleted. `lib/auth.tsx` spends
+ * thirteen lines on exactly that rule, about a different pair, after a mutation
+ * run found one standing in for the other.
+ *
+ *  1. Nothing is ever recorded, because a deliberate sign out suppresses the
+ *     "a session ended" flag the recorder gates on.
+ *  2. The success handler clears whatever was there anyway.
+ */
+describe("Sign Out and the report to come back to", () => {
+  const USER_ID = 8;
+  const LOGOUT_URL = "/api/auth/logout";
+  const ME_URL = "/api/auth/me";
+
+  beforeEach(() => {
+    resetSessionSignals();
+    window.sessionStorage.clear();
+    window.history.pushState({}, "", "/");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Put a real target in place, the way an expiry does. */
+  function armATarget() {
+    noteSessionConfirmed(USER_ID);
+    noteProbeAnswer(401);
+    rememberReturnTarget("/reports/47");
+    expect(hasReturnTarget()).toBe(true);
+  }
+
+  it("records nothing when the 401 follows a sign out the PM asked for", () => {
+    noteSessionConfirmed(USER_ID);
+    // BEFORE the request, which is where `useLogoutAction` puts it, because a
+    // sign out that times out may still have destroyed the session.
+    noteDeliberateSignOut();
+    noteProbeAnswer(401);
+
+    rememberReturnTarget("/reports/47");
+    expect(hasReturnTarget()).toBe(false);
+  });
+
+  // The control. Without it the test above passes against a recorder that is
+  // simply broken, and the suppression it claims to prove is never exercised.
+  it("records one for the same 401 when nobody asked to sign out", () => {
+    noteSessionConfirmed(USER_ID);
+    noteProbeAnswer(401);
+
+    rememberReturnTarget("/reports/47");
+    expect(hasReturnTarget()).toBe(true);
+  });
+
+  it("clears one that was already there, through the real sign out", async () => {
+    armATarget();
+    // Signed back in, which is the only way a target and a live session coexist.
+    noteSessionConfirmed(USER_ID);
+
+    stubFetch((url) => {
+      if (url === LOGOUT_URL) return new Response(null, { status: 204 });
+      if (url === ME_URL)
+        return jsonResponse({
+          user: { id: USER_ID, name: "Ryan Williamson", email: "r@tmeco.com" },
+        });
+      return jsonResponse({});
+    });
+
+    renderWithClient(
+      <Layout>
+        <p>the dashboard</p>
+      </Layout>,
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, gcTime: Infinity, staleTime: 0 },
+          mutations: { retry: false },
+        },
+      }),
+    );
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Sign out" }),
+    );
+
+    await waitFor(() => expect(window.location.pathname).toBe("/login"));
+    expect(hasReturnTarget()).toBe(false);
+  });
+
+  /**
+   * The mirror of the draft rule beside it. A sign out that never reached the
+   * server may not have ended the session, that person may still be holding the
+   * phone, and taking their way back for a request that never arrived is the
+   * same failure as taking their draft.
+   */
+  it("keeps it when the sign out FAILED", async () => {
+    armATarget();
+    noteSessionConfirmed(USER_ID);
+
+    stubFetch((url) => {
+      if (url === LOGOUT_URL)
+        return Promise.reject(new TypeError("Failed to fetch"));
+      if (url === ME_URL)
+        return jsonResponse({
+          user: { id: USER_ID, name: "Ryan Williamson", email: "r@tmeco.com" },
+        });
+      return jsonResponse({});
+    });
+
+    renderWithClient(
+      <Layout>
+        <p>the dashboard</p>
+      </Layout>,
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, gcTime: Infinity, staleTime: 0 },
+          mutations: { retry: false },
+        },
+      }),
+    );
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Sign out" }),
+    );
+
+    expect(await screen.findByText(LOGOUT_FAILED)).toBeInTheDocument();
+    expect(hasReturnTarget()).toBe(true);
   });
 });

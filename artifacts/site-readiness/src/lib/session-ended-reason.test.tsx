@@ -7,6 +7,7 @@ import { Login } from "@/pages/login";
 import {
   RequireAuth,
   clearSessionEnded,
+  hasReturnTarget,
   noteDeliberateSignOut,
   resetSessionSignals,
   sessionDidEnd,
@@ -478,5 +479,92 @@ describe("the reason survives the redirect", () => {
     expect(
       document.querySelector('[data-signin-reason="session-ended"]'),
     ).toBeTruthy();
+  });
+});
+
+/**
+ * What that sentence says when there is somewhere to go back to.
+ *
+ * A CLAUSE ON THE EXISTING SENTENCE, not a second one. `login.tsx` argues at
+ * length against two explanations 250px apart on a 390px screen with the
+ * keyboard over one of them, and that argument still holds; this is the same
+ * paragraph, already wired to the heading's `aria-describedby`, so the
+ * announcement costs nothing extra.
+ *
+ * PAIRED, like everything else in this file. "It says where they are going"
+ * passes against a build that says it unconditionally, and saying it after a
+ * session that ended on the dashboard would be a promise about a report that
+ * does not exist.
+ */
+describe("where the sign in screen says it is taking them", () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    appQueryClient.clear();
+    vi.unstubAllGlobals();
+  });
+
+  function appWithAReport() {
+    return (
+      <Switch>
+        <Route path="/login" component={Login} />
+        <Route path="/reports/:id">
+          <RequireAuth>
+            <p>the report</p>
+          </RequireAuth>
+        </Route>
+        <Route path="/">
+          <RequireAuth>
+            <p>the dashboard</p>
+          </RequireAuth>
+        </Route>
+      </Switch>
+    );
+  }
+
+  async function sessionEndsOn(url: string, landing: string) {
+    window.history.pushState({}, "", url);
+    stubFetch(() => jsonResponse({ user: USER }));
+    renderWithClient(appWithAReport(), appQueryClient);
+    await screen.findByText(landing);
+    stubFetch(() => errorResponse(401, "unauthorized"));
+    await probeAgain();
+    await waitFor(() => expect(window.location.pathname).toBe("/login"));
+  }
+
+  it("promises the report when a session ended on one", async () => {
+    await sessionEndsOn("/reports/47", "the report");
+
+    expect(hasReturnTarget()).toBe(true);
+    expect(
+      await screen.findByText(
+        /nothing you saved has been lost, and signing in returns you to the report you were on\./i,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("promises nothing when a session ended on the dashboard", async () => {
+    await sessionEndsOn("/", "the dashboard");
+
+    // The dashboard is the default, never a target, so there is nothing to
+    // promise and the sentence is the one that shipped before this.
+    expect(hasReturnTarget()).toBe(false);
+    expect(
+      await screen.findByText(
+        /your session ended\. nothing you saved has been lost\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/returns you to the report/i)).toBeNull();
+  });
+
+  /**
+   * The sentence must not SPEND the target. A consuming read here leaves the
+   * success handler with nothing and lands the person on the dashboard, having
+   * just told them otherwise, and an end-to-end test that renders no sign in
+   * screen would stay green through it.
+   */
+  it("reads the target without spending it", async () => {
+    await sessionEndsOn("/reports/47", "the report");
+    await screen.findByText(/returns you to the report you were on/i);
+    expect(hasReturnTarget()).toBe(true);
   });
 });
