@@ -3114,8 +3114,21 @@ export function FindingEditor({
                      reached by tap or by Tab, so the base `focus-visible` ring
                      is the correct one. The 44px floor comes free from
                      `Button` itself; `w-full` is what makes the target span
-                     the column at 390px, matching Add finding. */
-                  className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation w-full sm:w-auto"
+                     the column at 390px, matching Add finding.
+
+                     `whitespace-normal` OVERRIDES the Button base, and it is
+                     load-bearing rather than defensive. This is the longest
+                     label in the file: 34 characters, and the uppercase and
+                     tracking this file puts on every button widen it to about
+                     347px, against roughly 326px of usable width inside a card
+                     and this notice on a 390px screen. Left nowrap it spills
+                     out of its own box. The label is not the thing to shorten,
+                     because "Recover" and "Restore" do not say what comes out
+                     and "Add" and "Save" promise an outcome this tap does not
+                     deliver: it fills a form the PM still has to submit.
+                     `min-h-11` is a floor rather than a height, so two lines
+                     grow the control instead of clipping it. */
+                  className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation w-full sm:w-auto whitespace-normal"
                 >
                   Start a new finding with this text
                 </Button>
