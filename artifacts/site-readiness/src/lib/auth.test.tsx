@@ -14,6 +14,7 @@ import {
   noteSessionConfirmed,
   rememberReturnTarget,
   resetSessionSignals,
+  sessionDidEnd,
   takeReturnTarget,
 } from "@/lib/auth";
 import { draftKey, hasDraft } from "@/lib/draft-stash";
@@ -866,6 +867,35 @@ describe("the report a session ended on", () => {
     });
     expect(window.location.pathname).toBe("/reports/47");
     expect(screen.queryByText("the dashboard")).toBeNull();
+  });
+
+  /**
+   * Reaching a signed-in state SPENDS "a session ended", even with no submit.
+   *
+   * The already-authenticated branch is a way from the sign in screen to a
+   * signed-in state that never touches the form, which is what a second tab
+   * signing in does to the first. If the latch survived that, every later
+   * redirect would arm a target owned by the session that ended an hour ago,
+   * and a 403 on a report would send them back to it after every sign in.
+   */
+  it("stops claiming a session ended once one is confirmed without a submit", async () => {
+    noteSessionConfirmed(USER.id);
+    noteProbeAnswer(401);
+    rememberReturnTarget("/reports/47");
+
+    window.history.pushState({}, "", "/login");
+    // NOT `setQueryData`. That writes the cache without firing the query
+    // cache's `onSuccess`, which is the only thing that calls
+    // `noteSessionConfirmed`, so a seeded test would confirm nothing and
+    // measure a path production never takes. Let the probe answer for real.
+    stubFetch(() => jsonResponse({ user: USER }));
+
+    renderWithClient(theApp(), appQueryClient);
+    expect(await screen.findByText("report 47")).toBeInTheDocument();
+
+    expect(sessionDidEnd()).toBe(false);
+    rememberReturnTarget("/reports/99");
+    expect(hasReturnTarget()).toBe(false);
   });
 
   /**
