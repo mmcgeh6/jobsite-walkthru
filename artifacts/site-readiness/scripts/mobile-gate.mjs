@@ -5914,14 +5914,23 @@ console.log("\n-- the how to guide --");
   //    fold even at the top of the page.
   // 3. ITS TOP-LEFT CORNER MUST BE GROUND. The ground sample is two pixels in,
   //    so a node whose glyphs start in that corner compares text with text.
+  // 4. THE SELECTOR MUST MATCH EXACTLY ONE NODE. `a:first-of-type` reads as
+  //    "the first link" and matches all nine, because each one is the only
+  //    link inside its own list item, so `boundingBox()` raised a strict-mode
+  //    violation. That is worth its own constraint because of how it presents:
+  //    the throw happens before any sampling, so with FONT_DEBUG on there is
+  //    no NO BOX line and no UNIFORM line, just "not measured". An absent
+  //    debug line is the signature of a throw, and it is the one shape that
+  //    says nothing at all about the page.
   //
-  // The first section-index link satisfies all three: it is an anchor holding
-  // its own text, it is above the fold once the page is back at the top, and
-  // its glyphs are centred in a 44px row, so the corner is page fill.
+  // The first section-index link satisfies all four: an anchor holding its own
+  // text, above the fold once the page is back at the top, glyphs centred in a
+  // 44px row so the corner is page fill, and addressed through its list item
+  // so the selector is singular.
   await page.evaluate(() => window.scrollTo(0, 0));
   const guideContrast = await paintedTextContrast(
     page,
-    'nav[aria-label="Sections"] a:first-of-type',
+    'nav[aria-label="Sections"] li:first-child a',
   ).catch(() => null);
   check(
     "the guide's body text is legible",
