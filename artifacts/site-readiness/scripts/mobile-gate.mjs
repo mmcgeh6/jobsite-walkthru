@@ -5896,11 +5896,17 @@ console.log("\n-- the how to guide --");
     `(${landedUnderHeader} landed under it)`,
   );
 
-  // The container, not a section: its horizontal padding is what puts the
-  // ground sample on the page fill rather than on the first glyph of an h2.
-  const guideContrast = await paintedTextContrast(page, "main > div").catch(
-    () => null,
-  );
+  // Back to the top first: the jumps above left the page scrolled to the last
+  // section, and the sampler clips 1px screenshots at viewport coordinates, so
+  // a box that is mostly above the viewport reads as "not measured". The
+  // section index is measured rather than the container because it sits
+  // wholly inside the viewport at 390px and its rows centre their text, so
+  // the ground sample two pixels into its corner is page fill, not a glyph.
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const guideContrast = await paintedTextContrast(
+    page,
+    'nav[aria-label="Sections"]',
+  ).catch(() => null);
   check(
     "the guide's body text is legible",
     guideContrast !== null && guideContrast >= LABEL_FLOOR,
