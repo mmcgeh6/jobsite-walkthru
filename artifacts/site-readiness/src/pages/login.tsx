@@ -1,5 +1,12 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Redirect, useLocation } from "wouter";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import { useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, AlertTriangle, LogIn } from "lucide-react";
 import { BrandPlate } from "@/components/brand-mark";
@@ -15,8 +22,10 @@ import {
   AUTH_QUERY_OPTIONS,
   LOGIN_TIMEOUT_MS,
   clearSessionEnded,
+  hasReturnTarget,
   noteSessionConfirmed,
   sessionDidEnd,
+  takeReturnTarget,
 } from "@/lib/auth";
 import {
   isServerError,
@@ -88,6 +97,34 @@ export const LOGIN_MUTATION_OPTIONS = {
   mutation: { networkMode: "always" },
 } as const;
 
+/**
+ * Already signed in, so leave, and spend the return target on the way out.
+ *
+ * REACHED WITHOUT THE SUCCESS HANDLER EVER RUNNING, which is the whole reason
+ * it consumes. A sign in whose answer never arrived can still have succeeded on
+ * the server, and the session probe refetches on window focus and on reconnect,
+ * so the next answer confirms a user and this branch fires. That person passed
+ * through no `onSuccess` at all. Sending them to the dashboard and leaving the
+ * target armed is worse than a missed return: it is a STALE one, which their
+ * next sign in would spend on a report they left an hour ago. Found by cross
+ * model review, after an earlier pass judged this branch harmless.
+ *
+ * In an effect rather than during render, for the reason this file and
+ * `lib/auth.tsx` both give at length: React can finish a render and reject it
+ * before commit when a `useSyncExternalStore` snapshot moved underneath, which
+ * is how React Query subscribes. Spending the target in render would spend it
+ * on a render that never happened.
+ */
+function LeaveTheSignInScreen({ userId }: { userId: number }) {
+  const [, navigate] = useLocation();
+  useLayoutEffect(() => {
+    navigate(takeReturnTarget(userId) ?? "/", { replace: true });
+    // Mount only. This screen is leaving.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return null;
+}
+
 export function Login() {
   const [, navigate] = useLocation();
   const queryClient = useQueryClient();
@@ -126,6 +163,22 @@ export function Login() {
    * return and breaks the rules of hooks on the already-signed-in path.
    */
   const [showReason, setShowReason] = useState(sessionDidEnd);
+  /**
+   * Whether that sentence gets its second clause.
+   *
+   * READ AT MOUNT AND NOT CONSUMED. `takeReturnTarget` spends the target, so
+   * reading it here would leave the success handler below with nothing and
+   * land the person on the dashboard: the exact bug, with the sentence
+   * promising otherwise on the way in.
+   *
+   * State rather than a live call for the same reason as `showReason`: the
+   * module value has no subscription, and both are spent together on the first
+   * submit. THEIR LIFETIMES DIFFER AFTER THAT, deliberately. `sessionEnded` is
+   * cleared on submit; the target survives until the sign in SUCCEEDS, because
+   * a failed attempt has not taken anybody anywhere yet. Nothing may gate the
+   * target's consumption on `sessionDidEnd()`.
+   */
+  const [showReturn, setShowReturn] = useState(hasReturnTarget);
 
   /**
    * ON THE HOOK, NOT ON THE `mutate()` CALL, and this side is the one that
@@ -180,7 +233,14 @@ export function Login() {
         // It is ALSO what sweeps the previous person's drafts now, so this call
         // is load-bearing twice over. See `noteSessionConfirmed`.
         noteSessionConfirmed(signedIn.user.id);
-        navigate("/");
+        // The report they were on, if this is the person who was taken off
+        // it. `takeReturnTarget` refuses and clears for anybody else, which is
+        // the shared-phone case: PM A's session lapses, PM B picks the handset
+        // up and signs in, and B gets the dashboard rather than A's jobsite.
+        //
+        // `replace`, like every other sign in detour here: the sign in screen
+        // should not be a place Back can land.
+        navigate(takeReturnTarget(signedIn.user.id) ?? "/", { replace: true });
       },
     },
   });
@@ -205,7 +265,18 @@ export function Login() {
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
   // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
   const { data: me } = useGetCurrentUser(AUTH_QUERY_OPTIONS);
-  if (me?.user) return <Redirect to="/" />;
+  // `!login.isPending` IS THE FIX FOR A REAL RACE, not defensiveness. The probe
+  // refetches on window focus, which on a jobsite phone means unlocking the
+  // handset while typing a password, and on reconnect. Land in that window and
+  // this branch mounts while the sign in is still in flight, spends the target,
+  // and navigates to the report. The login answer then arrives at a handler
+  // that deliberately survives this component unmounting, finds the target
+  // already spent, and REPLACES that report with the dashboard. One shot, so
+  // there is nothing to recover. The mutation carries `LOGIN_TIMEOUT_MS`, so
+  // this branch is only ever deferred: on success the handler navigates, and on
+  // the deadline `isPending` drops and this fires with the target still armed.
+  if (me?.user && !login.isPending)
+    return <LeaveTheSignInScreen userId={me.user.id} />;
 
   const showProblem = (next: SignInProblem) => {
     setProblem(next);
@@ -233,6 +304,7 @@ export function Login() {
     // Not on keystroke, the way the failure box clears. The reason is not a
     // claim about what is typed, so typing does not falsify it, and clearing on
     // keystroke would snatch it away mid sentence from a slow reader.
+    if (showReturn) setShowReturn(false);
     if (showReason) {
       setShowReason(false);
       clearSessionEnded();
@@ -383,7 +455,10 @@ export function Login() {
               data-signin-reason="session-ended"
               className="mb-6 border-l-4 border-foreground/30 bg-muted/50 py-2 pl-4 font-mono text-sm"
             >
-              Your session ended. Nothing you saved has been lost.
+              Your session ended. Nothing you saved has been lost
+              {showReturn
+                ? ", and signing in returns you to the report you were on."
+                : "."}
             </p>
           )}
 
