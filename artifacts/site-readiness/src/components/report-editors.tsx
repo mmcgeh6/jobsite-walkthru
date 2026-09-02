@@ -390,7 +390,10 @@ function useDraftStash(
      * with the current revision, and so the owner cannot change between opening
      * and the first write. Every editor calls this in the handler that opens it.
      */
-    restore<T>(fallback: T, live: OpenedAt): StashedDraft<T> {
+    restore<T>(
+      fallback: T,
+      live: OpenedAt,
+    ): StashedDraft<T> & { owned: boolean } {
       /**
        * FROM THE MODULE, NOT FROM THE RENDER, and that is what makes the freeze
        * actually atomic rather than merely earlier.
@@ -413,8 +416,18 @@ function useDraftStash(
         openingOwner === null
           ? null
           : draftKey(openingOwner, reportId, section);
-      if (openingKey === null) return { draft: fallback, openedAt: live };
-      return readStash<T>(openingKey) ?? { draft: fallback, openedAt: live };
+      // `owned` says whether anything opened here can be PERSISTED at all.
+      // With nobody signed in there is no key, so the effect below writes
+      // nothing, and a caller that reports success on that path is promising
+      // durability it did not get. Only the rescue reads it; every other
+      // caller opens regardless, which is the behaviour that has always been
+      // right for an editor the person is already looking at.
+      if (openingKey === null)
+        return { draft: fallback, openedAt: live, owned: false };
+      return {
+        ...(readStash<T>(openingKey) ?? { draft: fallback, openedAt: live }),
+        owned: true,
+      };
     },
     /**
      * Called on a successful save and on an explicit discard.
@@ -2999,9 +3012,17 @@ export function FindingEditor({
    * signal could leave ZERO durable copies. On a card about not losing a
    * dictated paragraph, that is the defect wearing the fix's clothes.
    *
-   * What the surviving entry costs: nothing readable. The finding is deleted,
-   * so after any reload no card renders for it and nothing reads that key
-   * again, and sessionStorage goes with the tab regardless.
+   * BE HONEST ABOUT WHAT THE RETAINED ENTRY BUYS. Closing also un-pins the
+   * finding, and a deleted row renders only while it is pinned, so the card
+   * goes and no screen reads that key again. The retention is therefore a
+   * promise not to DESTROY the words, not a route back to them: if the
+   * destination write fails, what the PM still has is the draft on screen in
+   * the form they can submit, and the entry behind it is unreachable. Raised
+   * by the red team, which is right that an earlier version of this comment
+   * implied more. Making it reachable would need the durable acknowledgement
+   * this design removed on purpose; refusing when nothing can be persisted at
+   * all, which `open` now does, closes the one case that was reporting
+   * success over nothing.
    */
   /**
    * ONCE PER OUTCOME, by sequence, never once per truthy value.
@@ -3817,12 +3838,40 @@ export function AddFindingSection({
      * `restore()` sets and which is only read while `editing`, so returning
      * here leaves the form exactly as it was.
      */
-    const restored = stash.restore(emptyNewFindingDraft(), UNKNOWN_ANCHOR).draft;
+    const opened = stash.restore(emptyNewFindingDraft(), UNKNOWN_ANCHOR);
+    const restored = opened.draft;
     if (seed !== null && newFindingIsDirty({ ...restored, photo: null })) {
       return "The New finding form has a saved draft waiting. Open it and finish or discard it first.";
     }
+    /**
+     * NOBODY SIGNED IN IS A REFUSAL, not an acceptance with nothing behind it.
+     *
+     * With no owner there is no stash key, so the effect writes nothing, and
+     * the source would be told the handover landed while the only copy of the
+     * words is React state on a page that is one commit from redirecting to
+     * the sign in screen. Refusing keeps the source card, its editor and its
+     * own stash exactly where they are, which is the state this whole design
+     * exists to preserve. Found by the red team.
+     */
+    if (seed !== null && !opened.owned) {
+      return "You are signed out, so this cannot be saved yet. Sign in again and try.";
+    }
     reset();
     proof.reset();
+    /**
+     * A PRIMED DISCARD NEVER SURVIVES INTO A NEW DRAFT. This one line is the
+     * difference between two taps and one.
+     *
+     * The seed is written with a bare `setDraft`, so it does not go through
+     * the edit path that clears the latch, and the `!dirty` reset needs a
+     * TRANSITION that never happens when the form was already dirty. A photo
+     * alone makes it dirty. So: attach a photo, tap Cancel once to prime,
+     * change your mind, then rescue a paragraph into this form, and the first
+     * control under it already reads "Discard changes". One tap destroys the
+     * text this whole card exists to save, with the source card already gone.
+     * Found by the red team.
+     */
+    setConfirmingDiscard(false);
     // A NEW form session. The generation bump is what stops a refresh the PM
     // abandoned from landing here, and clearing the in-flight guard is the
     // other half: that guard is only released by a settle belonging to the
@@ -4698,6 +4747,15 @@ export function AddFindingSection({
             {confirmingDiscard ? "Discard changes" : "Cancel"}
           </Button>
         </div>
+        {/* The same announcement `EditorActions` makes, because the label and
+          the colour changing are both invisible to a screen reader: without
+          this the control silently becomes destructive and the next press
+          throws the draft away with nothing having been said. */}
+        {confirmingDiscard && (
+          <p role="alert" className="text-xs font-mono text-destructive">
+            Tap Discard again to throw away your changes.
+          </p>
+        )}
         {/* A disabled Save always states why, in text, next to it. Without this
           a PM retypes the same field twice trying to work out what is wrong. */}
         {save.kind === "blocked" && !isPending && (

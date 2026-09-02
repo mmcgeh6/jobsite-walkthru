@@ -1318,10 +1318,15 @@ describe("a draft on a deleted finding", () => {
 
     await user.click(rescueButton(12));
 
-    // Accepted, not refused.
-    expect(
-      within(editorFor(12)).queryByText(/already has unsaved text/i),
-    ).not.toBeInTheDocument();
+    // ACCEPTED, and the card going away is what says so: a refusal keeps the
+    // orphan exactly where it was. Querying the editor for a refusal message
+    // cannot work here, because on the accepted path there is no editor left
+    // to query.
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/Editing finding #12\b/),
+      ).not.toBeInTheDocument(),
+    );
     expect(within(addForm()).getByLabelText("Deficiency")).toHaveValue(
       "Rebar exposed.",
     );
@@ -1329,6 +1334,48 @@ describe("a draft on a deleted finding", () => {
     expect(
       within(addForm()).getByRole("button", { name: /remove photo/i }),
     ).toBeInTheDocument();
+  });
+
+  it("does not arrive on a form whose Discard is already primed", async () => {
+    /**
+     * ONE TAP FROM LOSING THE RESCUED PARAGRAPH, and every part of the setup
+     * is an ordinary thing to do.
+     *
+     * A photo alone makes the add form dirty, so tapping Cancel once primes
+     * the Discard. The PM changes their mind and leaves it primed. The seed
+     * then arrives through a bare `setDraft`, which does not go through the
+     * edit path that clears the latch, and `dirty` never transitions because
+     * the photo already made it true. So the rescued text lands under a
+     * control that already reads "Discard changes", with the source card
+     * already gone. Found by the red team.
+     */
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    await user.upload(
+      within(addForm()).getByLabelText(/photo/i),
+      new File([new Uint8Array(1024)], "bay.jpg", { type: "image/jpeg" }),
+    );
+    await user.click(
+      within(addForm()).getByRole("button", { name: /^cancel$/i }),
+    );
+    // Primed, and deliberately not followed through.
+    expect(
+      within(addForm()).getByRole("button", { name: /^discard changes$/i }),
+    ).toBeInTheDocument();
+
+    await user.click(rescueButton(12));
+
+    expect(within(addForm()).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    // Back to two taps. The next press must not be the destroying one.
+    expect(
+      within(addForm()).getByRole("button", { name: /^cancel$/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(addForm()).queryByRole("button", { name: /^discard changes$/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("takes the CARD away, not just the editor", async () => {
@@ -1344,13 +1391,24 @@ describe("a draft on a deleted finding", () => {
      */
     const user = userEvent.setup();
     await orphanWithText(user, "Rebar exposed.");
-    expect(screen.getByText("Slab undercut")).toBeInTheDocument();
 
     await user.click(rescueButton(12));
 
     await waitFor(() =>
-      expect(screen.queryByText("Slab undercut")).not.toBeInTheDocument(),
+      expect(
+        screen.queryByText(/Editing finding #12\b/),
+      ).not.toBeInTheDocument(),
     );
+    /**
+     * "Slab undercut" as a TEXT NODE is the ghost, and it can only be asserted
+     * here. While the editor is open the card renders the editor rather than
+     * the read-only view, so the title exists as an input VALUE and not as
+     * text; asserting it before the rescue fails against correct code. Drop
+     * the un-pin and the card falls back to that read-only view, and the title
+     * appears as text for the first time. So the absence below is what makes
+     * the two outcomes distinguishable at all.
+     */
+    expect(screen.queryByText("Slab undercut")).not.toBeInTheDocument();
     // The control: a finding the report still HAS is untouched by any of this.
     expect(screen.getByText("Roof flashing")).toBeInTheDocument();
   });
