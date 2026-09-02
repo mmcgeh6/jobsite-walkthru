@@ -1558,10 +1558,14 @@ describe("a rescue the add-finding form cannot take", () => {
       within(editorFor(12)).getByText(/already has unsaved text in it/i),
     ).toBeInTheDocument();
 
-    // Clear the way, exactly as the refusal told the PM to.
-    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+    // Clear the way, exactly as the refusal told the PM to. Scoped to the add
+    // form: the orphaned editor is open too and has its own Cancel, so a
+    // page-wide query matches two buttons and throws.
     await user.click(
-      screen.getByRole("button", { name: /^discard changes$/i }),
+      within(region()).getByRole("button", { name: /^cancel$/i }),
+    );
+    await user.click(
+      within(region()).getByRole("button", { name: /^discard changes$/i }),
     );
 
     await user.click(
