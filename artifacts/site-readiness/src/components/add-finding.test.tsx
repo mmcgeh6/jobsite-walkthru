@@ -1940,3 +1940,99 @@ describe("AddFindingSection, a save that simply failed", () => {
     ).toBeInTheDocument();
   });
 });
+
+/**
+ * Card 86bbjteuk. Two taps to throw away a draft, the protocol every other
+ * editor on this page has had since a mistap on the adjacent button discarded
+ * one silently. This form was the only one without it.
+ *
+ * It matters on its own, before the rescue that prompted it: a PM who has
+ * typed a paragraph and attached a photo can lose both to one press of a
+ * control 8px from the one they wanted, with no finding deleted by anybody. It
+ * matters more now, because text rescued from a deleted finding lands here.
+ */
+describe("AddFindingSection, discarding", () => {
+  const cancel = () => screen.getByRole("button", { name: /^cancel$/i });
+  const discard = () =>
+    screen.getByRole("button", { name: /^discard changes$/i });
+
+  it("keeps the text on the first tap and throws it away on the second", async () => {
+    arrange();
+    const user = await openForm();
+    await fillRequired(user);
+
+    await user.click(cancel());
+
+    // Still open, still holding every word. The button changed its promise.
+    expect(screen.getByLabelText(/deficiency/i)).toHaveValue(
+      "No handrail on the east stair.",
+    );
+    expect(discard()).toBeInTheDocument();
+
+    await user.click(discard());
+
+    expect(
+      await screen.findByRole("button", { name: "Add finding" }),
+    ).toBeInTheDocument();
+  });
+
+  it("still discards on ONE tap when there is nothing to lose", async () => {
+    // The guard is `dirty`, not the button. A PM who opened the form and typed
+    // nothing should not be asked to confirm throwing away nothing, and this
+    // is the control that stops the test above passing on an unconditional
+    // two-tap that would annoy everybody.
+    arrange();
+    const user = await openForm();
+
+    await user.click(cancel());
+
+    expect(
+      await screen.findByRole("button", { name: "Add finding" }),
+    ).toBeInTheDocument();
+  });
+
+  it("stops priming once the draft goes clean again", async () => {
+    // A primed Discard left standing after the PM undid their own typing fires
+    // on the NEXT single tap, which is the one-tap destroy this exists to
+    // remove, arriving one step later.
+    arrange();
+    const user = await openForm();
+    const box = screen.getByLabelText(/deficiency/i);
+    await user.type(box, "Something");
+    await user.click(cancel());
+    expect(discard()).toBeInTheDocument();
+
+    await user.clear(box);
+
+    expect(
+      await screen.findByRole("button", { name: /^cancel$/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("aborts a spelling check on the FIRST tap, not the second", async () => {
+    /**
+     * The half of the old behaviour that was easy to lose. Cancel is live
+     * during the check on purpose: disabling it for up to eight seconds would
+     * leave a PM who changed their mind unable to back out of a form they are
+     * standing in a warehouse holding. Under two taps the priming press must
+     * still stop the check, or that PM waits.
+     */
+    arrange(undefined, () => new Promise<Response>(() => {}));
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(screen.getAllByRole("button", { name: /add finding/i })[0]);
+    expect(await screen.findByText(/checking/i)).toBeInTheDocument();
+
+    await user.click(cancel());
+
+    // The check is off and the words are still here: one tap did the abort and
+    // did NOT do the discard.
+    await waitFor(() =>
+      expect(screen.queryByText(/checking/i)).not.toBeInTheDocument(),
+    );
+    expect(screen.getByLabelText(/deficiency/i)).toHaveValue(
+      "No handrail on the east stair.",
+    );
+    expect(discard()).toBeInTheDocument();
+  });
+});

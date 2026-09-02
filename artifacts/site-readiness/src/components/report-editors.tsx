@@ -129,19 +129,27 @@ function useSectionFocus(editing: boolean) {
    * cosmetic, because focusing a text input opens the software keyboard and
    * halves the viewport.
    *
+   * A GETTER, not the element, and that is the whole subtlety. The caller runs
+   * inside the click that opens the form, when the form is still collapsed and
+   * the element it wants to focus has not been rendered yet: storing
+   * `headingRef.current` there stores null, the effect falls back to the first
+   * field, and the redirect silently does nothing. Measured exactly that way.
+   * The getter is evaluated in the effect, after the commit that created it.
+   *
    * One open only. A form opened normally after a redirected one must go back
-   * to its first field, or the redirect silently becomes the new default.
+   * to its first field, or the redirect quietly becomes the new default.
    */
-  const focusInsteadRef = useRef<HTMLElement | null>(null);
+  const focusInsteadRef = useRef<(() => HTMLElement | null) | null>(null);
 
   useEffect(() => {
     if (editing !== wasEditing.current) {
       // Only on the transition. Focusing on every render would steal the caret
       // back to the first field on every keystroke in any other one.
-      const target = editing
-        ? (focusInsteadRef.current ?? firstFieldRef.current)
-        : editButtonRef.current;
+      const redirect = focusInsteadRef.current;
       focusInsteadRef.current = null;
+      const target = editing
+        ? (redirect?.() ?? firstFieldRef.current)
+        : editButtonRef.current;
       target?.focus();
       wasEditing.current = editing;
     }
@@ -3779,7 +3787,10 @@ export function AddFindingSection({
       // software keyboard on a phone and halves the viewport, on a form whose
       // fields are already filled and whose only remaining decision is the
       // photo control, which the keyboard would push off screen.
-      focusInsteadRef.current = headingRef.current;
+      //
+      // Deferred, because the heading does not exist yet: this runs inside the
+      // click, while the form is still collapsed.
+      focusInsteadRef.current = () => headingRef.current;
     }
     setEditing(true);
   };

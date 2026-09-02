@@ -1149,7 +1149,11 @@ describe("a draft on a deleted finding", () => {
     );
     expect(within(region).getByLabelText("Title")).toHaveValue("Slab undercut");
     expect(within(region).getByLabelText("Location")).toHaveValue("East bay");
-    expect(within(region).getByLabelText("Trade")).toHaveValue("Concrete");
+    // The add form labels this one "Trade (optional)", the finding editor
+    // labels it "Trade". Matching loosely on purpose: the assertion is about
+    // the VALUE arriving, and pinning the add form's label wording here would
+    // make a copy change fail a test about seeding.
+    expect(within(region).getByLabelText(/^trade\b/i)).toHaveValue("Concrete");
 
     /**
      * THE DURABILITY HALF, and it is the point of the whole design.
@@ -1262,5 +1266,192 @@ describe("a draft on a deleted finding", () => {
     expect(
       within(editorFor(12)).getByText(/nothing here was changed/i),
     ).toBeInTheDocument();
+  });
+});
+
+/**
+ * The rescue REFUSED, once per reason.
+ *
+ * One test per reason, each asserting its OWN sentence, and that is a
+ * testability requirement rather than copy-writing. Two of these states imply
+ * a dirty draft: nothing can be saving, and no suggestions can be on screen,
+ * over empty fields. So a single shared refusal string would let the whole
+ * predicate collapse to `if (dirty)` with every one of these still green.
+ *
+ * A refusal must also leave BOTH drafts intact. It cannot be a path that loses
+ * anything, which is the whole reason the source never gives its copy up.
+ */
+describe("a rescue the add-finding form cannot take", () => {
+  async function orphanAnd(
+    user: ReturnType<typeof userEvent.setup>,
+    prepare: () => Promise<void>,
+  ) {
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await prepare();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+    await user.click(
+      within(editorFor(12)).getByRole("button", {
+        name: /start a new finding with this text/i,
+      }),
+    );
+    return stub;
+  }
+
+  /** Everything a refusal must be true of, whatever the reason was. */
+  function expectNothingLost() {
+    // The orphan still holds its words and still offers, so the PM can try
+    // again once they have cleared the way.
+    expect(within(editorFor(12)).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    expect(screen.getByText(/Editing finding #12\b/)).toBeInTheDocument();
+  }
+
+  it("refuses over unsaved text, and says that is the reason", async () => {
+    const user = userEvent.setup();
+    await orphanAnd(user, async () => {
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await user.type(
+        within(screen.getByRole("region", { name: /new finding/i })).getByLabelText(
+          "Deficiency",
+        ),
+        "A handrail is missing.",
+      );
+    });
+
+    expect(
+      within(editorFor(12)).getByText(/already has unsaved text in it/i),
+    ).toBeInTheDocument();
+    expectNothingLost();
+    // And the thing it refused over is untouched, which is the point.
+    expect(
+      within(screen.getByRole("region", { name: /new finding/i })).getByLabelText(
+        "Deficiency",
+      ),
+    ).toHaveValue("A handrail is missing.");
+  });
+
+  it("refuses over a saved draft waiting, and says THAT is the reason", async () => {
+    /**
+     * THE ONE REASON A COLLAPSED `if (dirty)` PREDICATE CANNOT FAKE.
+     *
+     * The form is CLOSED here, so its own draft is empty and `dirty` is false;
+     * what stands in the way is a stash from an earlier session, which the
+     * open handler would restore straight over the seed. The other three
+     * reasons all imply a dirty draft, so this is the test that forces the
+     * predicate to be four things rather than one.
+     *
+     * The stash is seeded directly because no control reaches this state:
+     * Cancel discards, and the only other route is a remount this harness has
+     * no way to drive. Writing the key is what the previous session's own
+     * effect would have written.
+     */
+    window.sessionStorage.setItem(
+      draftKey(TEST_USER.id, 5, "new-finding"),
+      JSON.stringify({
+        title: "Missing handrail",
+        location: "Mezzanine stair",
+        description: "No handrail on the east stair.",
+        status: "NOT READY",
+        trade: "",
+      }),
+    );
+    const user = userEvent.setup();
+    // Nothing is done to the add form: it stays collapsed, holding the badge.
+    await orphanAnd(user, async () => {});
+
+    expect(
+      within(editorFor(12)).getByText(/has a saved draft waiting/i),
+    ).toBeInTheDocument();
+    expectNothingLost();
+    // And the waiting draft is still waiting.
+    expect(
+      screen.getByText(/you have an unsaved finding here/i),
+    ).toBeInTheDocument();
+  });
+
+  it("refuses while a create is in flight, and says THAT is the reason", async () => {
+    // Distinct from the dirty sentence, and it has to be: this state implies a
+    // dirty draft, so a shared string would let `dirty` alone answer for it.
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    let conflicted = false;
+    stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") {
+        conflicted = true;
+        return errorResponse(409, "revision moved");
+      }
+      if (method === "POST") {
+        // The spelling check answers; the CREATE never does, which is what
+        // holds the form in its pending state for the rescue to meet.
+        if (url.includes("/proofread"))
+          return jsonResponse({ edits: [], truncated: false });
+        return new Promise<Response>(() => {});
+      }
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(conflicted ? deleted : REPORT);
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await within(editorFor(12)).findByText(
+      /this finding is no longer in the report/i,
+    );
+
+    // Start a create that will never answer.
+    const region = () => screen.getByRole("region", { name: /new finding/i });
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    await user.type(within(region()).getByLabelText(/^title$/i), "Handrail");
+    await user.type(
+      within(region()).getByLabelText(/^location$/i),
+      "Mezzanine",
+    );
+    await user.type(
+      within(region()).getByLabelText("Deficiency"),
+      "No handrail.",
+    );
+    await user.click(
+      within(region()).getByRole("button", { name: /add finding/i }),
+    );
+    await within(region()).findByText(/adding/i);
+
+    await user.click(
+      within(editorFor(12)).getByRole("button", {
+        name: /start a new finding with this text/i,
+      }),
+    );
+
+    expect(
+      within(editorFor(12)).getByText(/is saving\. try again when it finishes/i),
+    ).toBeInTheDocument();
+    expectNothingLost();
   });
 });
