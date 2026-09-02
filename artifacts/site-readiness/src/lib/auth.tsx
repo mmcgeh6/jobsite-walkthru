@@ -481,6 +481,26 @@ export function noteSessionConfirmed(userId: number): void {
   if (tabUserId !== userId) identityEpoch += 1;
   tabUserId = userId;
   signOutRequestedFor = null;
+  /**
+   * A CONFIRMED SESSION SPENDS "a session ended", because reaching a signed-in
+   * state IS acting on it.
+   *
+   * `clearSessionEnded` alone is not enough, and the gap needs nobody to do
+   * anything unusual: the sign in screen's already-authenticated branch takes
+   * somebody from that screen to a signed-in state with no submit at all, which
+   * is what a second tab signing in does to the first. The latch then stayed
+   * true for the rest of the tab's life, so a LATER redirect armed a target
+   * owned by the session that ended an hour ago, and a 403 on a report would
+   * return them to it after every sign in. That is the exact loop
+   * `rememberReturnTarget`'s own docblock claims cannot happen. Found by the
+   * review bot, after four other passes over this code.
+   *
+   * It does NOT clear the return target. The sign in handler calls this
+   * immediately before spending it, so clearing it here would take the report
+   * away one line before it is used.
+   */
+  sessionEnded = false;
+  sessionEndedFor = null;
 }
 
 /**
