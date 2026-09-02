@@ -117,7 +117,12 @@ describe("the how to page", () => {
     // does not have; `#%` is a malformed escape, which throws inside
     // `decodeURIComponent` rather than returning anything. A crafted hash must
     // not reach a selector and must not take the page down.
-    for (const hash of ["#nope", "#%", "#dropbox%E0"]) {
+    // `#film-heading` is the case that pins the allowlist rather than the
+    // `?.`: it names an element that really is in this page, so without the
+    // nine-id check the effect scrolls to a heading nobody asked for, and with
+    // an id that matches nothing the optional call would have swallowed it and
+    // the check could have been deleted unnoticed.
+    for (const hash of ["#nope", "#%", "#dropbox%E0", "#film-heading"]) {
       window.history.pushState({}, "", `/how-to${hash}`);
       const scrollIntoView = vi.fn();
       vi.spyOn(
