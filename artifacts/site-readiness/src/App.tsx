@@ -13,6 +13,7 @@ import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
+import { HowTo } from "@/pages/how-to";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
@@ -127,6 +128,11 @@ function Router() {
         without one, the first thing the tester sees on a slow link is a blank
         screen, and a blank screen is indistinguishable from a broken address.
       */}
+      <Route path="/how-to">
+        <RequireAuth>
+          <HowTo />
+        </RequireAuth>
+      </Route>
       <Route path="/lab/compression">
         <RequireAuth>
           <Suspense
