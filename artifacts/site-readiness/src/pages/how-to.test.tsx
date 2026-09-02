@@ -87,7 +87,7 @@ describe("the how to page", () => {
     });
     expect(film).toHaveTextContent(/talk while you film/i);
     expect(film).toHaveTextContent(/built from what you say/i);
-    expect(film).toHaveTextContent(/MP4 or\s+MOV, up to 500MB/i);
+    expect(film).toHaveTextContent(/MP4 or\s+MOV, up to 500\s?MB/i);
   });
 
   it("addresses the PM, not a developer", async () => {

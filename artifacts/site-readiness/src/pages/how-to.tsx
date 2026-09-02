@@ -28,7 +28,7 @@ export function HowTo() {
     <Layout>
       <div className="container mx-auto px-4 md:px-8 py-8 max-w-3xl space-y-10">
         <div className="border-l-4 border-primary pl-4">
-          <h1 className="text-3xl font-bold tracking-tight uppercase">
+          <h1 className="text-3xl font-bold tracking-tight uppercase text-balance">
             How To
           </h1>
           <p className="text-muted-foreground font-mono mt-2 uppercase text-sm">
@@ -37,7 +37,10 @@ export function HowTo() {
         </div>
 
         <nav aria-label="Sections">
-          <ol className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 text-sm font-mono">
+          <ol
+            role="list"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 text-sm font-mono"
+          >
             {SECTIONS.map((section, index) => (
               <li key={section.id}>
                 <a
@@ -84,13 +87,22 @@ function Section({
   children: ReactNode;
 }) {
   return (
-    // `scroll-mt-20`: the header is sticky and 64px tall, so an anchor jump
-    // without it lands the heading under the header.
-    <section id={id} aria-labelledby={`${id}-heading`} className="scroll-mt-20">
+    // `scroll-mt-24`: the header is sticky, 64px tall and 88px while a failed
+    // sign out is reported, so an anchor jump without it lands the heading
+    // under the header. `tabIndex={-1}` makes the jump land focus on the
+    // section in every browser rather than leaving it browser-dependent; the
+    // outline is off because a programmatic focus after a tap is not
+    // focus-visible and the ring would read as a stray border.
+    <section
+      id={id}
+      aria-labelledby={`${id}-heading`}
+      tabIndex={-1}
+      className="scroll-mt-24 focus:outline-none"
+    >
       <div className="mb-4 border-b-2 border-primary pb-2">
         <h2
           id={`${id}-heading`}
-          className="text-xl font-bold tracking-tight uppercase"
+          className="text-xl font-bold tracking-tight uppercase text-balance"
         >
           {title}
         </h2>
@@ -149,7 +161,7 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         </li>
         <li>
           One video per site visit, from the phone&rsquo;s normal camera. MP4 or
-          MOV, up to 500MB.
+          MOV, up to 500{"\u00A0"}MB.
         </li>
       </>
     ),
