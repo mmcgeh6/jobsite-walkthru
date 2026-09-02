@@ -58,9 +58,25 @@ describe("targetDimensions", () => {
     expect(dims!.height % 2).toBe(0);
   });
 
-  it("rounds DOWN, so a scaled edge can never exceed the requested maximum", () => {
-    // Rounding to nearest would let 1281.4 become 1282 and reintroduce the
-    // upscale the rule exists to prevent.
+  it("rounds DOWN, so a short edge never exceeds its exact scaled size", () => {
+    // A battery showed the previous fixtures here were blind: 1919x1081 and
+    // 1000x1000 give identical answers under floor and under nearest, so the
+    // "down" half of this claim was unproven.
+    //
+    // It also corrected WHICH half is reachable. The long edge maps onto
+    // maxEdge exactly, so rounding cannot push THAT over; what rounding
+    // distorts is the SHORT edge, which then misstates the aspect ratio and
+    // the pixel count the compression ratio is computed over.
+    //
+    // 1000x357 at maxEdge 100 scales the short edge to exactly 35.7. Rounding
+    // down to even gives 34; rounding to nearest gives 36.
+    expect(targetDimensions(1000, 357, 100)).toEqual({
+      width: 100,
+      height: 34,
+    });
+  });
+
+  it("keeps a scaled edge within the requested maximum", () => {
     const dims = targetDimensions(1000, 1000, 999);
     expect(dims!.width).toBeLessThanOrEqual(999);
     expect(dims!.height).toBeLessThanOrEqual(999);

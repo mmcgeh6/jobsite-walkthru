@@ -1,3 +1,4 @@
+import { Suspense, lazy } from "react";
 import { Switch, Route, Router as WouterRouter } from "wouter";
 import {
   QueryClient,
@@ -15,6 +16,9 @@ import { Login } from "@/pages/login";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
+
+// Lazy so the encoder plumbing stays out of the main bundle. See the route.
+const CompressionLab = lazy(() => import("@/pages/compression-lab"));
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
 // expired session), so a global handler must ignore them.
@@ -110,6 +114,30 @@ function Router() {
       <Route path="/reports/:id">
         <RequireAuth>
           <ReportDetail />
+        </RequireAuth>
+      </Route>
+      {/*
+        A diagnostic, not a product screen: unlinked, and it says so on the
+        page. It measures whether a phone can usefully compress a walkthrough
+        before upload, and it exists in production because there is no staging
+        and no machine here can decode this client's HEVC footage.
+
+        Lazy, so its encoder plumbing is not in the bundle every project
+        manager downloads on a jobsite. The Suspense fallback is not decoration:
+        without one, the first thing the tester sees on a slow link is a blank
+        screen, and a blank screen is indistinguishable from a broken address.
+      */}
+      <Route path="/lab/compression">
+        <RequireAuth>
+          <Suspense
+            fallback={
+              <p className="p-6 text-sm text-muted-foreground">
+                Loading the compression check.
+              </p>
+            }
+          >
+            <CompressionLab />
+          </Suspense>
         </RequireAuth>
       </Route>
       <Route component={NotFound} />

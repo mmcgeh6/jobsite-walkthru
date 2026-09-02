@@ -25,6 +25,18 @@ function fakeClock(start = 0) {
   };
 }
 
+/**
+ * A painter that records it was called. The ceiling pass requires one, because
+ * an unpainted surface encodes to almost nothing and reports a fake ceiling.
+ */
+function paintSpy() {
+  const calls: number[] = [];
+  const fn = (_surface: SurfaceLike, index: number) => {
+    calls.push(index);
+  };
+  return Object.assign(fn, { calls });
+}
+
 describe("VisibilityLedger", () => {
   it("counts visible time as productive", () => {
     const clock = fakeClock();
@@ -135,10 +147,15 @@ describe("VisibilityLedger", () => {
     const ledger = new VisibilityLedger(clock.now);
     clock.advance(1_000);
     ledger.finish();
-    ledger.setHidden(true);
+    // ORDER IS THE INSTRUMENT. An earlier version advanced the clock AFTER
+    // setHidden, so setHidden closed a zero-length segment and the assertion
+    // depended only on finish()'s own guard: deleting the guard inside
+    // setHidden left every assertion green. Advancing first makes the late
+    // event carry 50 seconds, which is what it would wrongly absorb.
     clock.advance(50_000);
-    ledger.finish();
+    ledger.setHidden(true);
     expect(ledger.productiveMs).toBe(1_000);
+    expect(ledger.hiddenMs).toBe(0);
     expect(ledger.hadUnproductiveHiddenTime).toBe(false);
   });
 
@@ -237,6 +254,13 @@ function fakeEncoder(opts: FakeEncoderOptions = {}) {
     async flush() {
       state.flushed += 1;
       if (opts.rejectFlush) throw new Error("flush failed");
+      // GENUINELY ASYNCHRONOUS, and this line is the whole instrument.
+      // Without it the held-back chunks arrive synchronously on the call, so
+      // dropping the `await` in the product changes nothing observable and
+      // both "awaits flush before reading the total" tests pass against code
+      // that does not. A mutation battery caught exactly that: the flush
+      // mutant died only to an unrelated test about a rejected flush.
+      await Promise.resolve();
       if (state.pending > 0) {
         onChunk(state.pending);
         state.pending = 0;
@@ -277,7 +301,7 @@ function fakeSeams(
     },
     isConfigSupported: vi.fn(async () => ({ supported: true })),
     createEncoder: (handlers) => enc.bind(handlers),
-    createSurface: (dims): SurfaceLike => ({ ...dims }),
+    createSurface: vi.fn((dims): SurfaceLike => ({ ...dims })),
     createFrame: () => {
       const frame: FrameLike = { close: vi.fn(), format: "I420" };
       frames.push(frame);
@@ -312,7 +336,12 @@ function fakeSource(
   const source: VideoSourceLike = {
     load: async () => facts,
     eachFrame: async (onFrame) => {
-      for (const t of frameTimes) await onFrame(t);
+      // presentedFrames is the browser's own 1-based running counter.
+      let presented = 0;
+      for (const t of frameTimes) {
+        presented += 1;
+        await onFrame(t, presented);
+      }
     },
     drawTo: () => {
       state.drawn += 1;
@@ -332,7 +361,12 @@ describe("runCeilingPass", () => {
     // the first five chunks back specifically to catch that ordering.
     const enc = fakeEncoder({ bytesPerFrame: 100, holdBackForFlush: 5 });
     const { seams } = fakeSeams({ encoder: enc });
-    const result = await runCeilingPass(seams, ENCODE_SETTINGS.a, 10);
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      10,
+      paintSpy(),
+    );
     expect(enc.state.flushed).toBe(1);
     // 10 frames at 100 bytes: nothing may be missing.
     expect(result.ceiling?.encodedBytes).toBe(1_000);
@@ -340,7 +374,12 @@ describe("runCeilingPass", () => {
 
   it("closes every frame it opens, and never holds more than one", async () => {
     const { seams, frames } = fakeSeams();
-    const result = await runCeilingPass(seams, ENCODE_SETTINGS.a, 20);
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      20,
+      paintSpy(),
+    );
     expect(frames).toHaveLength(20);
     for (const frame of frames) expect(frame.close).toHaveBeenCalledTimes(1);
     expect(result.frames.balanced).toBe(true);
@@ -350,9 +389,9 @@ describe("runCeilingPass", () => {
   it("closes the encoder even when configure throws", async () => {
     const enc = fakeEncoder({ throwOnConfigure: true });
     const { seams } = fakeSeams({ encoder: enc });
-    await expect(runCeilingPass(seams, ENCODE_SETTINGS.a, 5)).rejects.toThrow(
-      "bad config",
-    );
+    await expect(
+      runCeilingPass(seams, ENCODE_SETTINGS.a, 5, paintSpy()),
+    ).rejects.toThrow("bad config");
     expect(enc.state.closed).toBe(1);
   });
 
@@ -362,7 +401,12 @@ describe("runCeilingPass", () => {
     // with nothing reporting a fault. Highest-value assertion in the file.
     const enc = fakeEncoder({ errorAfter: 3 });
     const { seams } = fakeSeams({ encoder: enc });
-    const result = await runCeilingPass(seams, ENCODE_SETTINGS.a, 100);
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      100,
+      paintSpy(),
+    );
     expect(result.errored).toBe(true);
     expect(enc.state.encoded).toBe(3);
   });
@@ -370,7 +414,12 @@ describe("runCeilingPass", () => {
   it("reports a rejected flush rather than swallowing it", async () => {
     const enc = fakeEncoder({ rejectFlush: true });
     const { seams } = fakeSeams({ encoder: enc });
-    const result = await runCeilingPass(seams, ENCODE_SETTINGS.a, 5);
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      5,
+      paintSpy(),
+    );
     expect(result.flushRejected).toBe(true);
     expect(enc.state.closed).toBe(1);
   });
@@ -381,7 +430,12 @@ describe("runCeilingPass", () => {
     const { seams } = fakeSeams({
       isConfigSupported: vi.fn(async () => ({ supported: false })),
     });
-    const result = await runCeilingPass(seams, ENCODE_SETTINGS.a, 5);
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      5,
+      paintSpy(),
+    );
     expect(result.ceiling).toBeNull();
     expect(result.encoder).toBeNull();
     expect(result.errored).toBe(false);
@@ -392,7 +446,7 @@ describe("runCeilingPass", () => {
     // decision needs.
     const probe = vi.fn(async () => ({ supported: true }));
     const { seams } = fakeSeams({ isConfigSupported: probe });
-    await runCeilingPass(seams, ENCODE_SETTINGS.a, 2);
+    await runCeilingPass(seams, ENCODE_SETTINGS.a, 2, paintSpy());
     expect(probe).toHaveBeenCalledWith(
       expect.objectContaining({
         width: ENCODE_SETTINGS.a.maxEdge,
@@ -414,14 +468,34 @@ describe("runCeilingPass", () => {
         return polls < 4 ? MAX_ENCODE_QUEUE : 0;
       },
     });
-    const result = await runCeilingPass(seams, ENCODE_SETTINGS.a, 3);
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      3,
+      paintSpy(),
+    );
     expect(polls).toBeGreaterThan(3);
     expect(result.ceiling?.framesEncoded).toBe(3);
   });
 
+  it("paints every frame, because a blank surface is a fake ceiling", async () => {
+    // An unpainted surface compresses to almost nothing and reports a
+    // throughput no real footage could reach. The ceiling is the number the
+    // verdict reads, so a flattering fake one is worse than none.
+    const { seams } = fakeSeams();
+    const paint = paintSpy();
+    await runCeilingPass(seams, ENCODE_SETTINGS.a, 7, paint);
+    expect(paint.calls).toEqual([0, 1, 2, 3, 4, 5, 6]);
+  });
+
   it("records the frame format it actually saw", async () => {
     const { seams } = fakeSeams();
-    const result = await runCeilingPass(seams, ENCODE_SETTINGS.a, 2);
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      2,
+      paintSpy(),
+    );
     expect(result.frameFormat).toBe("I420");
   });
 });
@@ -431,7 +505,6 @@ describe("runFilePass", () => {
     width: 1920,
     height: 1080,
     durationSeconds: 10,
-    fps: 30,
   };
   const times = Array.from({ length: 300 }, (_, i) => i / 30);
 
@@ -447,6 +520,8 @@ describe("runFilePass", () => {
     );
     expect(result.measurement).not.toBeNull();
     expect(result.measurement!.framesEncoded).toBe(30);
+    // 30 frames presented by media time 29/30s is 30fps observed, over a 10s
+    // duration: 300. Derived, not assumed.
     expect(result.measurement!.framesExpected).toBe(300);
     expect(result.measurement!.rawBytes).toBe(100_000_000);
     expect(result.frames.balanced).toBe(true);
@@ -496,12 +571,12 @@ describe("runFilePass", () => {
     const ctx = fakeSeams({ encoder: enc });
     const { source } = fakeSource(facts, times.slice(0, 4), {
       eachFrame: async (onFrame) => {
-        await onFrame(0);
+        await onFrame(0, 1);
         // The phone locks with nothing being encoded.
         ctx.fireVisibility(true);
         ctx.clock.advance(30_000);
         ctx.fireVisibility(false);
-        await onFrame(1 / 30);
+        await onFrame(1 / 30, 2);
       },
     });
     const result = await runFilePass(
@@ -526,7 +601,7 @@ describe("runFilePass", () => {
         ctx.fireVisibility(true);
         ctx.clock.advance(5_000);
         // Encoding one frame emits a chunk while still hidden.
-        await onFrame(0);
+        await onFrame(1 / 30, 1);
         ctx.fireVisibility(false);
       },
     });
@@ -596,7 +671,7 @@ describe("runFilePass", () => {
     const probe = vi.fn(async () => ({ supported: true }));
     const { seams } = fakeSeams({ isConfigSupported: probe });
     const { source } = fakeSource(
-      { width: 352, height: 200, durationSeconds: 212, fps: 15 },
+      { width: 352, height: 200, durationSeconds: 212 },
       times.slice(0, 2),
     );
     await runFilePass(seams, source, ENCODE_SETTINGS.a, 14_333_283, () => {});
@@ -605,11 +680,55 @@ describe("runFilePass", () => {
     );
   });
 
-  it("derives expected frames from the source's own duration and rate", async () => {
+  it("derives the frame rate from what the browser presented, not from a guess", async () => {
+    // The 15fps outlier. An assumed 30 computed twice the true frame count,
+    // put coverage near 0.5, and refused the file with a plausible reason.
+    // 15fps means frame N lands at media time N/15.
     const { seams } = fakeSeams();
+    const fifteen = Array.from({ length: 30 }, (_, i) => i / 15);
     const { source } = fakeSource(
-      { width: 352, height: 200, durationSeconds: 212, fps: 15 },
-      times.slice(0, 2),
+      { width: 352, height: 200, durationSeconds: 212 },
+      fifteen,
+    );
+    const result = await runFilePass(
+      seams,
+      source,
+      ENCODE_SETTINGS.a,
+      14_333_283,
+      () => {},
+    );
+    // 29 intervals over 29/15 seconds is exactly 15fps, over a 212s duration.
+    expect(result.measurement!.framesExpected).toBe(212 * 15);
+  });
+
+  it("reads coverage as HOW MUCH of the video was got through", async () => {
+    // The property the observed rate buys: a run that stops halfway leaves the
+    // media time short of the duration, and coverage falls out of it.
+    const { seams } = fakeSeams();
+    // 30fps source, 10s long, but playback stops at 5s.
+    const halfway = Array.from({ length: 150 }, (_, i) => i / 30);
+    const { source } = fakeSource(facts, halfway);
+    const result = await runFilePass(
+      seams,
+      source,
+      ENCODE_SETTINGS.a,
+      1,
+      () => {},
+    );
+    const coverage =
+      result.measurement!.framesEncoded / result.measurement!.framesExpected;
+    expect(coverage).toBeLessThan(0.55);
+    expect(coverage).toBeGreaterThan(0.45);
+  });
+
+  it("reads coverage near 1.0 for a COMPLETE 15fps file, not near 0.5", async () => {
+    // The positive control for the bug above: without the observed rate this
+    // assertion is what failed, and it failed for a file that was perfect.
+    const { seams } = fakeSeams();
+    const complete = Array.from({ length: 150 }, (_, i) => i / 15);
+    const { source } = fakeSource(
+      { width: 352, height: 200, durationSeconds: 10 },
+      complete,
     );
     const result = await runFilePass(
       seams,
@@ -618,6 +737,8 @@ describe("runFilePass", () => {
       1,
       () => {},
     );
-    expect(result.measurement!.framesExpected).toBe(212 * 15);
+    const coverage =
+      result.measurement!.framesEncoded / result.measurement!.framesExpected;
+    expect(coverage).toBeGreaterThan(0.95);
   });
 });

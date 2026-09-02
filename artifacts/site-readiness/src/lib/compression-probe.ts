@@ -169,10 +169,16 @@ export function targetDimensions(
 /**
  * Round down to an even number, with a floor of 2.
  *
- * Rounding DOWN rather than to nearest, so the result can never exceed
- * `maxEdge` and reintroduce the upscale this is meant to prevent. The floor of
- * 2 stops a very small source scaling to zero, which would be a 0x0 encode
- * wearing a valid-looking result.
+ * DOWN rather than to nearest, and a mutation battery corrected which half of
+ * that matters. The long edge maps onto `maxEdge` exactly, so rounding can
+ * never push THAT over and the upscale rule is not what is at stake. What
+ * nearest-rounding distorts is the SHORT edge, which comes out above its exact
+ * scaled size, misstates the aspect ratio, and inflates the pixel count the
+ * compression ratio is computed over. An earlier version of this comment named
+ * the wrong risk and had no fixture that could tell the two apart.
+ *
+ * The floor of 2 stops a very small source scaling to zero, which would be a
+ * 0x0 encode wearing a valid-looking result.
  */
 function toEvenAtLeastTwo(value: number): number {
   const floored = Math.floor(value);

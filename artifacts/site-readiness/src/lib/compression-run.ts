@@ -216,6 +216,16 @@ export type PassSeams = {
 export const MAX_ENCODE_QUEUE = 8;
 
 /**
+ * A frame rate to work with until a real one is observed.
+ *
+ * Only ever used for the keyframe spacing of the first frames and for the
+ * progress denominator before any frame has landed. It never reaches the
+ * coverage gate, which is what makes assuming it harmless here after it was
+ * harmful as a fact.
+ */
+export const PROVISIONAL_FPS = 30;
+
+/**
  * Wait until the encoder has drained below the queue bound.
  *
  * WITHOUT THIS THE INSTRUMENT MEASURES ITSELF. Submitting frames as fast as a
@@ -265,6 +275,17 @@ export async function runCeilingPass(
   seams: PassSeams,
   setting: EncodeSetting,
   frameCount: number,
+  /**
+   * Draw something the encoder cannot throw away, once per frame.
+   *
+   * REQUIRED, not optional, and it has no default on purpose. A blank surface
+   * compresses to almost nothing, so an unpainted ceiling pass reports a
+   * throughput no real footage could ever reach. That is a fake ceiling, and
+   * since the ceiling is the number the verdict reads, a fake one is worse than
+   * having none at all. Making the caller pass it means forgetting is a type
+   * error rather than a quietly flattering result.
+   */
+  paint: (surface: SurfaceLike, index: number) => void,
   yieldControl: () => Promise<void> = microTask,
 ): Promise<CeilingResult> {
   const frames = new FrameLedger();
@@ -329,19 +350,20 @@ export async function runCeilingPass(
       width: dims.width,
       height: dims.height,
       bitrate: setting.bitrate,
-      framerate: 30,
+      framerate: PROVISIONAL_FPS,
     });
 
     const keyframeEvery = Math.max(
       1,
-      Math.round((setting.keyframeIntervalMs / 1000) * 30),
+      Math.round((setting.keyframeIntervalMs / 1000) * PROVISIONAL_FPS),
     );
 
     for (let i = 0; i < frameCount && !errored; i += 1) {
       await awaitQueueSpace(encoder, yieldControl);
+      paint(surface, i);
       const frame = seams.createFrame(
         surface,
-        Math.round((i * 1_000_000) / 30),
+        Math.round((i * 1_000_000) / PROVISIONAL_FPS),
       );
       frames.opened();
       if (frameFormat === null && frame.format) frameFormat = frame.format;
@@ -381,12 +403,21 @@ export async function runCeilingPass(
   };
 }
 
-/** What a video element told us about the file, once it managed to read it. */
+/**
+ * What a video element told us about the file, once it managed to read it.
+ *
+ * NO FRAME RATE HERE, deliberately, and this was a real bug before it was
+ * removed. No browser API reports a file's frame rate at metadata time, so an
+ * earlier version assumed 30. Five of the six client walkthroughs are 30fps and
+ * the sixth is 15, so that assumption computed twice the true frame count for
+ * that file, put its coverage near 0.5, and REFUSED the one outlier in the
+ * corpus while reporting a plausible reason. The rate is observed during the
+ * pass instead, from the frame callback's own counter.
+ */
 export type SourceFacts = {
   width: number;
   height: number;
   durationSeconds: number;
-  fps: number;
 };
 
 /**
@@ -400,9 +431,18 @@ export type SourceFacts = {
  */
 export type VideoSourceLike = {
   load(): Promise<SourceFacts>;
-  /** Drive one callback per presented frame. Resolves at end of playback. */
+  /**
+   * Drive one callback per presented frame. Resolves at end of playback.
+   *
+   * `presentedFrames` is the browser's own running count and `mediaTimeSeconds`
+   * is the position it corresponds to. Together they give the observed frame
+   * rate, which is the only honest source for one.
+   */
   eachFrame(
-    onFrame: (mediaTimeSeconds: number) => Promise<void>,
+    onFrame: (
+      mediaTimeSeconds: number,
+      presentedFrames: number,
+    ) => Promise<void>,
   ): Promise<void>;
   drawTo(surface: SurfaceLike): void;
   dispose(): void;
@@ -503,14 +543,30 @@ export async function runFilePass(
   });
 
   const surface = seams.createSurface(dims);
-  const framesExpected = Math.max(
-    1,
-    Math.round(facts.durationSeconds * facts.fps),
-  );
-  const keyframeEvery = Math.max(
-    1,
-    Math.round((setting.keyframeIntervalMs / 1000) * facts.fps),
-  );
+
+  /**
+   * A working frame rate, replaced by the observed one as soon as a frame
+   * arrives.
+   *
+   * Used only for the keyframe interval and the progress denominator while the
+   * first frames land, never for the coverage gate, which is computed at the
+   * end from what was actually seen.
+   */
+  let observedFps = PROVISIONAL_FPS;
+  let lastMediaTime = 0;
+  let lastPresentedFrames = 0;
+  /**
+   * The first frame's position and counter, because the rate lives in the
+   * INTERVALS between frames and not in the counts themselves.
+   *
+   * Frame N of a 30fps file arrives at media time (N-1)/30 with the counter at
+   * N, so dividing the count by the time gives 30N/(N-1): 37.5 over five
+   * frames, 31.03 over thirty, and only approaching 30 for very long runs. The
+   * subtraction removes that bias and makes the estimate exact from the second
+   * frame onward.
+   */
+  let firstMediaTime: number | null = null;
+  let firstPresentedFrames = 0;
 
   try {
     encoder.configure({
@@ -518,13 +574,28 @@ export async function runFilePass(
       width: dims.width,
       height: dims.height,
       bitrate: setting.bitrate,
-      framerate: facts.fps,
+      framerate: observedFps,
     });
 
     let index = 0;
-    await source.eachFrame(async (mediaTimeSeconds) => {
+    await source.eachFrame(async (mediaTimeSeconds, presentedFrames) => {
       if (errored) return;
       await awaitQueueSpace(encoder, yieldControl);
+
+      if (firstMediaTime === null) {
+        firstMediaTime = mediaTimeSeconds;
+        firstPresentedFrames = presentedFrames;
+      }
+      lastMediaTime = mediaTimeSeconds;
+      lastPresentedFrames = presentedFrames;
+      // Frames elapsed over time elapsed: the browser's own counter, measured
+      // across intervals so the first frame does not bias it upward.
+      const spanSeconds = mediaTimeSeconds - firstMediaTime;
+      const spanFrames = presentedFrames - firstPresentedFrames;
+      if (spanSeconds > 0 && spanFrames > 0) {
+        observedFps = spanFrames / spanSeconds;
+      }
+
       source.drawTo(surface);
       const frame = seams.createFrame(
         surface,
@@ -532,6 +603,10 @@ export async function runFilePass(
       );
       frames.opened();
       if (frameFormat === null && frame.format) frameFormat = frame.format;
+      const keyframeEvery = Math.max(
+        1,
+        Math.round((setting.keyframeIntervalMs / 1000) * observedFps),
+      );
       try {
         encoder.encode(frame, { keyFrame: index % keyframeEvery === 0 });
       } finally {
@@ -539,7 +614,10 @@ export async function runFilePass(
         frames.closed();
       }
       index += 1;
-      onProgress(index, framesExpected);
+      onProgress(
+        index,
+        Math.max(1, Math.round(facts.durationSeconds * observedFps)),
+      );
     });
 
     try {
@@ -557,6 +635,33 @@ export async function runFilePass(
     unsubscribe();
     source.dispose();
   }
+
+  /**
+   * How many frames the whole file held, from the rate the browser actually
+   * presented rather than from a guess.
+   *
+   * Computed HERE, after the pass, on purpose. The coverage gate divides the
+   * frames encoded by this, so it ends up measuring how much of the video was
+   * got through: a stall or a dying tab leaves the media time short of the
+   * duration and coverage falls, while a 15fps file and a 30fps file both read
+   * near 1.0 when they complete. Assuming a rate up front got that wrong in the
+   * one direction that matters, refusing the 15fps outlier with a plausible
+   * sounding reason.
+   */
+  const spanSeconds =
+    firstMediaTime === null ? 0 : lastMediaTime - firstMediaTime;
+  const spanFrames = lastPresentedFrames - firstPresentedFrames;
+  const framesExpected =
+    spanSeconds > 0 && spanFrames > 0
+      ? Math.max(
+          1,
+          Math.round(facts.durationSeconds * (spanFrames / spanSeconds)),
+        )
+      : // Fewer than two frames arrived, so there is no interval to measure a
+        // rate over. Leave it at the frames we have so coverage reads 1.0
+        // rather than inventing a denominator, and let the frame count itself
+        // be the thing that looks wrong.
+        Math.max(1, frames.createdCount);
 
   return {
     measurement: {
