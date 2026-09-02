@@ -3847,9 +3847,18 @@ export function AddFindingSection({
       // fields are already filled and whose only remaining decision is the
       // photo control, which the keyboard would push off screen.
       //
-      // Deferred, because the heading does not exist yet: this runs inside the
-      // click, while the form is still collapsed.
-      focusInsteadRef.current = () => headingRef.current;
+      // Deferred, because the heading does not exist yet when the form is
+      // COLLAPSED: this runs before the commit that mounts it.
+      //
+      // An ALREADY-OPEN form is the other half, and it fails in two directions
+      // at once. `setEditing(true)` on an open form is not a transition, so
+      // `useSectionFocus` never runs, so focus never arrives AND the armed
+      // getter is never consumed: it survives to redirect the next ORDINARY
+      // open, sending a PM who tapped Add finding to a heading instead of the
+      // field they are about to type in. The form being open and empty is an
+      // accepted rescue, not a rare one. Found by the review bot.
+      if (editing) headingRef.current?.focus();
+      else focusInsteadRef.current = () => headingRef.current;
     }
     setEditing(true);
     return null;

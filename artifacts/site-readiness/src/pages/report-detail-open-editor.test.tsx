@@ -1239,6 +1239,48 @@ describe("a draft on a deleted finding", () => {
     );
   });
 
+  it("lands focus on the heading when the form was ALREADY open, and does not hijack the next open", async () => {
+    /**
+     * An open but empty add form is an accepted rescue, not a rare one: the PM
+     * taps Add finding, types nothing, then decides to rescue instead.
+     *
+     * `setEditing(true)` on an open form is not a transition, so the focus
+     * hook never runs. That fails twice over. Focus never reaches the heading
+     * for this rescue, and the deferred getter is never consumed, so it
+     * survives to redirect the NEXT ordinary open: a PM taps Add finding to
+     * type and is put on a heading instead of the field. The second half is
+     * the one no single-rescue assertion can see.
+     */
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    const region = () => screen.getByRole("region", { name: /new finding/i });
+    expect(within(region()).getByLabelText("Deficiency")).toHaveValue("");
+
+    await user.click(rescueButton(12));
+
+    expect(within(region()).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: /^new finding$/i }),
+    );
+
+    // THE SECOND HALF. Close and reopen normally: the PM is about to type, so
+    // they must land in the first field, not back on the heading.
+    await user.click(
+      within(region()).getByRole("button", { name: /^cancel$/i }),
+    );
+    await user.click(
+      within(region()).getByRole("button", { name: /^discard changes$/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+
+    expect(document.activeElement).toBe(
+      within(region()).getByLabelText(/^title$/i),
+    );
+  });
+
   it("keeps stashing what the PM types AFTER the rescue", async () => {
     /**
      * The mutant this exists for: write the destination key directly and skip
