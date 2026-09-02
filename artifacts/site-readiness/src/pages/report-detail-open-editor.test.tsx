@@ -8,8 +8,10 @@ import {
   stubFetch,
   jsonResponse,
   errorResponse,
+  TEST_USER,
   type FetchStub,
 } from "@/test/utils";
+import { draftKey } from "@/lib/draft-stash";
 import { OwnWriteProvider } from "@/lib/own-write";
 import { ReportDetail } from "./report-detail";
 
@@ -1082,5 +1084,183 @@ describe("the registration an editor leaves behind", () => {
 
     unmount();
     expect(onEditingChange).toHaveBeenLastCalledWith(false);
+  });
+});
+
+/**
+ * Card 86bbjteuk. What this block protects: the text on an orphaned card can
+ * become a new finding without being retyped, and no path through that rescue
+ * destroys the last copy of it.
+ *
+ * Everything here drives the PAGE, and that is forced rather than chosen. The
+ * source and the destination are siblings that cannot see each other, the
+ * destination is rendered earlier in the tree, and the draft travels through
+ * the page between them. A test that renders either component alone cannot
+ * reach any of this.
+ */
+describe("a draft on a deleted finding", () => {
+  /** Orphan finding 12 with `text` typed into it, and hand the stub back. */
+  async function orphanWithText(
+    user: ReturnType<typeof userEvent.setup>,
+    text: string,
+  ) {
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, text);
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+    await within(editorFor(12)).findByText(
+      /this finding is no longer in the report/i,
+    );
+    return stub;
+  }
+
+  const rescueButton = (order: number) =>
+    within(editorFor(order)).getByRole("button", {
+      name: /start a new finding with this text/i,
+    });
+
+  const addForm = () => screen.getByRole("region", { name: /new finding/i });
+
+  const stashed = () =>
+    window.sessionStorage.getItem(draftKey(TEST_USER.id, 5, "new-finding"));
+
+  it("moves every field into the add-finding form, and into its stash", async () => {
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed along the whole edge.");
+
+    await user.click(rescueButton(12));
+
+    // EVERY field, not just the one that was typed into. Seeding only the
+    // description while resetting title, location and trade is a one-line
+    // mutation that a "the text arrived" assertion survives untouched.
+    const region = addForm();
+    expect(within(region).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed along the whole edge.",
+    );
+    expect(within(region).getByLabelText("Title")).toHaveValue("Slab undercut");
+    expect(within(region).getByLabelText("Location")).toHaveValue("East bay");
+    expect(within(region).getByLabelText("Trade")).toHaveValue("Concrete");
+
+    /**
+     * THE DURABILITY HALF, and it is the point of the whole design.
+     *
+     * Leaving the rescued draft in React state alone passes every assertion
+     * above and loses the text on the next reload, which is the failure the
+     * stash exists to prevent. The raw key is read rather than `hasDraft`, so
+     * the test is not asking the module under test whether it worked.
+     */
+    await waitFor(() =>
+      expect(stashed()).toContain("Rebar exposed along the whole edge."),
+    );
+  });
+
+  it("keeps stashing what the PM types AFTER the rescue", async () => {
+    /**
+     * The mutant this exists for: write the destination key directly and skip
+     * `stash.restore()`. The assertion above still passes, because the seed
+     * lands either way. What breaks is everything after it. `restore()` is the
+     * only writer of the frozen owner, and the stash effect writes nothing
+     * while that is null, so the rescued draft would be the LAST thing ever
+     * persisted for this form and every keystroke after it would be lost.
+     */
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    await user.click(rescueButton(12));
+    await waitFor(() => expect(stashed()).toContain("Rebar exposed."));
+
+    await user.type(within(addForm()).getByLabelText("Deficiency"), " Survey.");
+
+    await waitFor(() => expect(stashed()).toContain("Survey."));
+  });
+
+  it("closes the orphaned card and lands focus in the form the text went to", async () => {
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    // The control, in the same render: a card that is not orphaned stays put,
+    // so "the card went away" cannot pass on a page that rendered nothing.
+    expect(screen.getByText("Roof flashing")).toBeInTheDocument();
+
+    await user.click(rescueButton(12));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/Editing finding #12\b/),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("Roof flashing")).toBeInTheDocument();
+    /**
+     * The HEADING, not the Title input and not the findings heading.
+     *
+     * Naming the element rules out three separate failures. Focusing the first
+     * field opens the software keyboard on a phone and halves the viewport, on
+     * a form whose fields are already filled. And closing the orphan arms the
+     * page's own focus recovery, which sends focus to the findings heading
+     * whenever it finds `<body>`; it stands down here only because focus has
+     * already arrived. Asserting the absence of a jump would prove nothing,
+     * since an absence resolves at t=0; this is the positive form of it.
+     */
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: /^new finding$/i }),
+    );
+  });
+
+  it("tells the PM the screenshot did not come, and keeps telling them", async () => {
+    // The standing notice is not the same thing as the warning before the tap.
+    // The photo control is the next decision the PM makes, several fields
+    // below where they read that warning.
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    await user.click(rescueButton(12));
+    expect(
+      within(addForm()).getByText(
+        /came from a finding that is no longer in the report/i,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("offers nothing when the PM never typed, so nothing is resurrected", async () => {
+    /**
+     * `missing` says nothing about whether anybody typed, and an editor opens
+     * seeded from the row's OWN stored text. Ungated, this card would offer to
+     * start a new finding "with this text" over words the PM never wrote, and
+     * two taps would re-create a row somebody deliberately deleted.
+     */
+    const user = userEvent.setup();
+    const deleted: Report = { ...REPORT, revision: 3, findings: [GUTTER] };
+    const stub = stubConflictThen(deleted);
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    // 13 is typed into and saved, which is what makes the report change.
+    // 12 is opened and left ALONE: that is the finding under test.
+    await openAndType(user, 13, "Parapet flashing lifted.");
+    await user.click(screen.getByRole("button", { name: /edit finding 12/i }));
+    await user.click(
+      within(editorFor(13)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // THE CONTROL: 13 was typed into and is orphaned too, so it DOES offer.
+    // Without this the test passes on a page that renders no control at all,
+    // which is the most likely way for this gate to be wrong.
+    expect(rescueButton(13)).toBeInTheDocument();
+    expect(
+      within(editorFor(12)).queryByRole("button", {
+        name: /start a new finding with this text/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(editorFor(12)).getByText(/nothing here was changed/i),
+    ).toBeInTheDocument();
   });
 });
