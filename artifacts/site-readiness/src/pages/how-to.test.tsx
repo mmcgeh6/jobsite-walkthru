@@ -51,8 +51,8 @@ describe("the how to page", () => {
       .getAllByRole("heading", { level: 2 })
       .map((h) => h.textContent?.trim());
     expect(titles).toEqual([
-      "Sign in",
       "Film and narrate",
+      "Sign in",
       "Upload",
       "Wait",
       "Read the report",
@@ -87,7 +87,7 @@ describe("the how to page", () => {
     });
     expect(film).toHaveTextContent(/talk while you film/i);
     expect(film).toHaveTextContent(/built from what you say/i);
-    expect(film).toHaveTextContent(/MP4 or\s+MOV, up to 500\s?MB/i);
+    expect(film).toHaveTextContent(/MP4, MOV up to 500MB/);
   });
 
   it("addresses the PM, not a developer", async () => {
@@ -135,10 +135,22 @@ function readable(source: string): string {
 }
 
 describe("every name the guide quotes is a name a screen shows", () => {
-  const page = readFileSync(PAGE, "utf8");
+  // Comments stripped first: the page's own docblock talks about `<Ui>`, and
+  // a mention is not a use.
+  const page = readFileSync(PAGE, "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
   const labels = [...page.matchAll(/<Ui>([^<]+)<\/Ui>/g)].map((m) =>
     readable(m[1]).trim(),
   );
+
+  it("extracts every <Ui> the page renders", () => {
+    // `<Ui>{someExpression}</Ui>` compiles and renders, and the regex above
+    // walks straight past it, so without this the guard could be sidestepped
+    // by the one form it cannot read.
+    const opened = page.match(/<Ui>/g)?.length ?? 0;
+    expect(labels.length).toBe(opened);
+  });
 
   it("quotes enough of them for this check to mean something", () => {
     // A vacuous scan is the failure mode of every source test in this

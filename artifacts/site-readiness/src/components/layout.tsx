@@ -88,10 +88,11 @@ export function Layout({ children }: { children: ReactNode }) {
                   <span className="truncate">{user.name}</span>
                 </span>
                 {/* The guide, one tap from every screen. Same treatment as
-                    Sign Out beside it, text hidden below md, so the phone
-                    header gains one 44px target and nothing else moves. The
-                    label is explicit because the visible text is two words
-                    that do not say what the page is. */}
+                    Sign Out beside it, except the text stays VISIBLE at every
+                    width: a first-time PM has to find this without knowing
+                    what a question-mark icon opens, while Sign Out is a
+                    control they already know. The label is explicit because
+                    the visible text does not say what the page is. */}
                 <Button
                   asChild
                   variant="outline"
@@ -99,11 +100,8 @@ export function Layout({ children }: { children: ReactNode }) {
                   className="font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
                 >
                   <Link href="/how-to" aria-label="How to use this app">
-                    <CircleHelp
-                      className="w-3 h-3 md:mr-2"
-                      aria-hidden="true"
-                    />
-                    <span className="hidden md:inline">How To</span>
+                    <CircleHelp className="w-3 h-3 mr-2" aria-hidden="true" />
+                    How To
                   </Link>
                 </Button>
                 <Button

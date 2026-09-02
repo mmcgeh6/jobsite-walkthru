@@ -1,5 +1,8 @@
 import { ReactNode } from "react";
+import { Link } from "wouter";
+import { ArrowLeft } from "lucide-react";
 import { Layout } from "@/components/layout";
+import { Button } from "@/components/ui/button";
 
 /**
  * The one page a project manager reads before their first walkthrough, and the
@@ -32,7 +35,7 @@ export function HowTo() {
             How To
           </h1>
           <p className="text-muted-foreground font-mono mt-2 uppercase text-sm">
-            From filming to the contractor&rsquo;s Dropbox, in order
+            Talk while you film. The report is built from what you say.
           </p>
         </div>
 
@@ -63,10 +66,22 @@ export function HowTo() {
           </Section>
         ))}
 
-        <p className="text-sm text-muted-foreground border-t border-border pt-6">
-          Anything this page does not answer goes to your administrator, with
-          the report ID from the top of the report.
-        </p>
+        <div className="border-t border-border pt-6 space-y-6">
+          <p className="text-sm text-muted-foreground">
+            Anything this page does not answer goes to your administrator, with
+            the report ID from the top of the report.
+          </p>
+          <Button
+            asChild
+            variant="outline"
+            className="w-full font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
+          >
+            <Link href="/">
+              <ArrowLeft className="w-3 h-3 mr-1" aria-hidden="true" /> Back to
+              Dashboard
+            </Link>
+          </Button>
+        </div>
       </div>
     </Layout>
   );
@@ -116,26 +131,6 @@ function Section({
 
 const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
   {
-    id: "sign-in",
-    title: "Sign in",
-    body: (
-      <>
-        <li>
-          Open the app on the phone you film with. Enter your <Ui>Email</Ui> and{" "}
-          <Ui>Password</Ui> and tap <Ui>Sign In</Ui>. Passwords come from your
-          administrator.
-        </li>
-        <li>
-          If your session ends, sign in again. Nothing you saved is lost, and
-          you are returned to the report you were on.
-        </li>
-        <li>
-          <Ui>Sign Out</Ui> is in the top bar. Use it on a shared phone.
-        </li>
-      </>
-    ),
-  },
-  {
     id: "film",
     title: "Film and narrate",
     body: (
@@ -160,8 +155,29 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           make does not become a finding.
         </li>
         <li>
-          One video per site visit, from the phone&rsquo;s normal camera. MP4 or
-          MOV, up to 500{"\u00A0"}MB.
+          One video per site visit, as the phone saved it. The dashboard says
+          what it takes: <Ui>MP4, MOV up to 500MB</Ui>. If it cannot take a
+          file, it says so.
+        </li>
+      </>
+    ),
+  },
+  {
+    id: "sign-in",
+    title: "Sign in",
+    body: (
+      <>
+        <li>
+          Open the app on the phone you film with. Enter your <Ui>Email</Ui> and{" "}
+          <Ui>Password</Ui> and tap <Ui>Sign In</Ui>. Passwords come from your
+          administrator.
+        </li>
+        <li>
+          If your session ends, sign in again. Nothing you saved is lost, and
+          you are returned to the report you were on.
+        </li>
+        <li>
+          <Ui>Sign Out</Ui> is in the top bar. Use it on a shared phone.
         </li>
       </>
     ),
@@ -184,6 +200,10 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         <li>
           Tap <Ui>Generate Report</Ui>. Keep the page open while the app says it
           is uploading the video. A lost signal here means uploading again.
+        </li>
+        <li>
+          <Ui>Upload Failed</Ui> means the video never reached the server. Find
+          signal and tap <Ui>Generate Report</Ui> again.
         </li>
         <li>
           When you see <Ui>Upload received</Ui>, you can put the phone away.
@@ -297,7 +317,8 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           The <Ui>Delivery to Dropbox</Ui> panel at the bottom of the report
           says where it stands: <Ui>Queued</Ui>, <Ui>Delivered</Ui>,{" "}
           <Ui>Trying again</Ui>, <Ui>Keeps failing</Ui> or{" "}
-          <Ui>Not delivered</Ui>. The last two are for your administrator.
+          <Ui>Not delivered</Ui>. The last two are for your administrator.{" "}
+          <Ui>Not sending</Ui> means delivery is switched off for this site.
         </li>
         <li>
           <Ui>Open the jobsite folder</Ui> opens the Dropbox folder.{" "}

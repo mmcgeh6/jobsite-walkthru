@@ -1813,7 +1813,8 @@ check(
 // The count is state-dependent by design: the stops before the dropzone are the
 // header link and Sign Out, and Sign Out only renders when someone is signed in,
 // so 2 and 3 are both legitimate. The cap allows one more than the measurement.
-const MAX_TAB_STOPS_TO_DROPZONE = 4;
+// 5 since the guide link joined the header ahead of Sign Out.
+const MAX_TAB_STOPS_TO_DROPZONE = 5;
 check(
   "the dropzone is where the reset says it should be in the tab order",
   dropzoneReached && tabsUsed <= MAX_TAB_STOPS_TO_DROPZONE,
