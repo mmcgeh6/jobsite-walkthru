@@ -754,7 +754,11 @@ export function useLogoutAction() {
          */
         if (currentIdentityEpoch() !== startedAt.current) return;
         queryClient.clear();
-        navigate("/login");
+        // `replace`, like every other route to this screen. A sign out is the
+        // one case where going Back to the page behind it is guaranteed to be
+        // wrong: that person can no longer see it, so the gate would bounce
+        // them straight here again.
+        navigate("/login", { replace: true });
         // LAST, deliberately. It cannot throw (every part of it is guarded),
         // but if it ever did, running it first would abort this handler and
         // report LOGOUT_FAILED with the previous person's reports still on

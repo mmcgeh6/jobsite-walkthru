@@ -564,6 +564,37 @@ describe("Sign Out and the report to come back to", () => {
     expect(hasReturnTarget()).toBe(true);
   }
 
+  it("replaces the page it leaves rather than pushing the sign in screen", async () => {
+    const before = window.history.length;
+    stubFetch((url) => {
+      if (url === LOGOUT_URL) return new Response(null, { status: 204 });
+      if (url === ME_URL)
+        return jsonResponse({
+          user: { id: USER_ID, name: "Ryan Williamson", email: "r@tmeco.com" },
+        });
+      return jsonResponse({});
+    });
+    noteSessionConfirmed(USER_ID);
+
+    renderWithClient(
+      <Layout>
+        <p>the dashboard</p>
+      </Layout>,
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, gcTime: Infinity, staleTime: 0 },
+          mutations: { retry: false },
+        },
+      }),
+    );
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Sign out" }),
+    );
+
+    await waitFor(() => expect(window.location.pathname).toBe("/login"));
+    expect(window.history.length).toBe(before);
+  });
+
   it("records nothing when the 401 follows a sign out the PM asked for", () => {
     noteSessionConfirmed(USER_ID);
     // BEFORE the request, which is where `useLogoutAction` puts it, because a

@@ -822,6 +822,34 @@ describe("the report a session ended on", () => {
     expect(window.location.pathname).toBe("/");
   });
 
+  /**
+   * The sign in screen is a detour, and history must not record detours.
+   *
+   * A PUSH survives every other test in this suite, which is how it got here
+   * with nine lines of docblock arguing for it and nothing measuring it. With a
+   * push the entries read report, sign in, report, and Back lands on a sign in
+   * screen that immediately sends them onwards again: a two-screen loop with no
+   * way past either, on a device where Back is the primary gesture.
+   */
+  it("replaces the entry it leaves rather than pushing one", async () => {
+    window.history.pushState({}, "", "/reports/47");
+    const before = window.history.length;
+    appQueryClient.setQueryData(meKey(), { user: USER });
+    noteSessionConfirmed(USER.id);
+    serverThatEndsTheSession();
+
+    renderWithClient(
+      <RequireAuth>
+        <p>the report</p>
+      </RequireAuth>,
+      appQueryClient,
+    );
+    await theSessionEnds();
+
+    expect(window.location.pathname).toBe("/login");
+    expect(window.history.length).toBe(before);
+  });
+
   it("refuses a cross origin path that survived being decoded", async () => {
     await theSessionEndsAt("/%5Cevil.com");
     expect(hasReturnTarget()).toBe(false);
