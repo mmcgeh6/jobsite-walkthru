@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { screen, waitFor, fireEvent, act } from "@testing-library/react";
+import {
+  screen,
+  waitFor,
+  fireEvent,
+  act,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { onlineManager } from "@tanstack/react-query";
 import {
@@ -1968,6 +1974,19 @@ describe("AddFindingSection, discarding", () => {
       "No handrail on the east stair.",
     );
     expect(discard()).toBeInTheDocument();
+    /**
+     * SAID OUT LOUD, not only shown. A label and a colour changing are both
+     * invisible to a screen reader, so without this the control silently
+     * becomes destructive and the next press throws the draft away with
+     * nothing having been announced. Scoped inside this form: `EditorActions`
+     * renders the identical sentence, so a page-wide query would pass on a
+     * form that says nothing at all.
+     */
+    expect(
+      within(screen.getByRole("region", { name: /new finding/i })).getByRole(
+        "alert",
+      ),
+    ).toHaveTextContent(/tap discard again to throw away your changes/i);
 
     await user.click(discard());
 
@@ -2048,7 +2067,9 @@ describe("AddFindingSection, discarding", () => {
     arrange(undefined, () => new Promise<Response>(() => {}));
     const user = await openForm();
     await fillRequired(user);
-    await user.click(screen.getAllByRole("button", { name: /add finding/i })[0]);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
     expect(await screen.findByText(/checking/i)).toBeInTheDocument();
 
     await user.click(cancel());

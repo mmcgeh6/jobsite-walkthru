@@ -5,6 +5,7 @@ import { onlineManager } from "@tanstack/react-query";
 import type { Finding, Report } from "@workspace/api-client-react";
 import {
   renderSignedIn,
+  createTestQueryClient,
   stubFetch,
   jsonResponse,
   errorResponse,
@@ -12,6 +13,7 @@ import {
   type FetchStub,
 } from "@/test/utils";
 import { draftKey } from "@/lib/draft-stash";
+import { AUTH_QUERY_OPTIONS, noteProbeAnswer } from "@/lib/auth";
 import { OwnWriteProvider } from "@/lib/own-write";
 import { ReportDetail } from "./report-detail";
 
@@ -1378,6 +1380,56 @@ describe("a draft on a deleted finding", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("refuses when nobody is signed in, rather than promising it was saved", async () => {
+    /**
+     * With no owner there is no stash key, so the effect writes nothing. The
+     * source was being closed and the PM told their text was in the New
+     * finding form, while the only copy was React state on a page one commit
+     * from redirecting to the sign in screen. Found by the red team.
+     *
+     * Both halves of the owner have to go, and that is the point of driving it
+     * rather than reasoning about it: the freeze reads
+     * `confirmedTabUser() ?? liveOwner`, so clearing either one alone leaves a
+     * perfectly good owner behind and the test would pass on broken code.
+     */
+    const user = userEvent.setup();
+    const client = createTestQueryClient();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+    renderSignedIn(<ReportDetail />, client);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+    await within(editorFor(12)).findByText(
+      /this finding is no longer in the report/i,
+    );
+
+    // The session lapses: the probe answers 401 and the cache stops naming
+    // anybody. This is the state the page reaches one commit before it
+    // redirects.
+    noteProbeAnswer(401);
+    client.setQueryData(AUTH_QUERY_OPTIONS.query.queryKey, { user: null });
+
+    await user.click(rescueButton(12));
+
+    expect(
+      within(editorFor(12)).getByText(/you are signed out/i),
+    ).toBeInTheDocument();
+    // Refused means nothing moved: the words, the editor and the card all stay.
+    expect(within(editorFor(12)).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    expectStillOffering(12);
+  });
+
   it("takes the CARD away, not just the editor", async () => {
     /**
      * `setEditing(false)` alone closes the editor and leaves the card. The
@@ -1843,9 +1895,9 @@ describe("a rescue the add-finding form cannot take", () => {
     await orphanAnd(user, async () => {
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await user.type(
-        within(screen.getByRole("region", { name: /new finding/i })).getByLabelText(
-          "Deficiency",
-        ),
+        within(
+          screen.getByRole("region", { name: /new finding/i }),
+        ).getByLabelText("Deficiency"),
         "A handrail is missing.",
       );
     });
@@ -1856,9 +1908,9 @@ describe("a rescue the add-finding form cannot take", () => {
     expectNothingLost();
     // And the thing it refused over is untouched, which is the point.
     expect(
-      within(screen.getByRole("region", { name: /new finding/i })).getByLabelText(
-        "Deficiency",
-      ),
+      within(
+        screen.getByRole("region", { name: /new finding/i }),
+      ).getByLabelText("Deficiency"),
     ).toHaveValue("A handrail is missing.");
   });
 
@@ -1969,7 +2021,9 @@ describe("a rescue the add-finding form cannot take", () => {
     );
 
     expect(
-      within(editorFor(12)).getByText(/is saving\. try again when it finishes/i),
+      within(editorFor(12)).getByText(
+        /is saving\. try again when it finishes/i,
+      ),
     ).toBeInTheDocument();
     expectNothingLost();
   });

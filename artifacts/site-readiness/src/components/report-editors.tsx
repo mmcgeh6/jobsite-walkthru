@@ -3149,7 +3149,7 @@ export function FindingEditor({
                   {handoverRefusal}
                 </p>
               )}
-              {(
+              {
                 <Button
                   aria-describedby={handoverRefusal ? refusalId : undefined}
                   type="button"
@@ -3178,7 +3178,7 @@ export function FindingEditor({
                 >
                   Start a new finding with this text
                 </Button>
-              )}
+              }
             </>
           ) : (
             <p className="text-xs">
