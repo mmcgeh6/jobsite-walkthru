@@ -265,7 +265,18 @@ export function Login() {
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
   // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
   const { data: me } = useGetCurrentUser(AUTH_QUERY_OPTIONS);
-  if (me?.user) return <LeaveTheSignInScreen userId={me.user.id} />;
+  // `!login.isPending` IS THE FIX FOR A REAL RACE, not defensiveness. The probe
+  // refetches on window focus, which on a jobsite phone means unlocking the
+  // handset while typing a password, and on reconnect. Land in that window and
+  // this branch mounts while the sign in is still in flight, spends the target,
+  // and navigates to the report. The login answer then arrives at a handler
+  // that deliberately survives this component unmounting, finds the target
+  // already spent, and REPLACES that report with the dashboard. One shot, so
+  // there is nothing to recover. The mutation carries `LOGIN_TIMEOUT_MS`, so
+  // this branch is only ever deferred: on success the handler navigates, and on
+  // the deadline `isPending` drops and this fires with the target still armed.
+  if (me?.user && !login.isPending)
+    return <LeaveTheSignInScreen userId={me.user.id} />;
 
   const showProblem = (next: SignInProblem) => {
     setProblem(next);

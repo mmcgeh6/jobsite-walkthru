@@ -623,6 +623,11 @@ describe("the report a session ended on", () => {
   beforeEach(() => {
     resetSessionSignals();
     appQueryClient.clear();
+    // Both of these are what the sibling describes carry and this one did not.
+    // jsdom keeps session storage for the whole FILE, and `signIn()` here runs
+    // `noteSessionConfirmed`, which sweeps it.
+    window.sessionStorage.clear();
+    window.history.pushState({}, "", "/");
   });
 
   afterEach(() => {
@@ -722,15 +727,22 @@ describe("the report a session ended on", () => {
   });
 
   it("still lands a cold start on the dashboard, however deep the link", async () => {
-    // Same URL, same 401, same sign in. The ONLY difference is that this tab
-    // never held a user, so `noteProbeAnswer` returns at its `lost === null`
-    // guard and no session ended.
+    // Same URL, same REAL 401 through the app's own cache handlers, same sign
+    // in. The ONLY difference from its partner above is the missing
+    // `noteSessionConfirmed`, so this tab never held a user and
+    // `noteProbeAnswer` returns at its `lost === null` guard.
+    //
+    // Seeding `{ user: null }` instead is what an earlier version did, and it
+    // measured nothing: that lands the query in a fresh success state with a
+    // 60s staleTime, so no fetch happens, the 401 stub is never served, and
+    // the redirect comes from the no-user branch rather than from the answered
+    // 4xx one. Deleting the `lost === null` guard left it green.
     window.history.pushState({}, "", "/reports/47");
-    appQueryClient.setQueryData(meKey(), { user: null });
+    appQueryClient.setQueryData(meKey(), { user: USER });
     serverThatEndsTheSession();
 
     renderWithClient(theApp(), appQueryClient);
-    await waitFor(() => expect(window.location.pathname).toBe("/login"));
+    await theSessionEnds();
     await signIn();
 
     expect(await screen.findByText("the dashboard")).toBeInTheDocument();
@@ -763,10 +775,128 @@ describe("the report a session ended on", () => {
 
     renderWithClient(theApp(), appQueryClient);
     await theSessionEnds();
+
+    // The sentence and the landing are pinned TOGETHER, deliberately. The
+    // sentence cannot consult an owner, because nobody has signed in when it is
+    // rendered, so it promises a return to whoever is holding the phone while
+    // the mechanism behind it refuses. Asserting only the landing invites the
+    // next reader to resolve that disagreement by deleting the owner check.
+    expect(
+      await screen.findByText(/returns you to the report you were on/i),
+    ).toBeInTheDocument();
+
     await signIn();
 
     expect(await screen.findByText("the dashboard")).toBeInTheDocument();
     expect(window.location.pathname).toBe("/");
+  });
+
+  /**
+   * The probe answering WHILE a sign in is still in flight.
+   *
+   * `login.tsx` says in its own comment that this window is ordinary: the probe
+   * refetches on window focus, which on a jobsite phone is unlocking the handset
+   * while typing a password. Without the `isPending` guard the
+   * already-authenticated branch mounts mid-flight, SPENDS the target and goes
+   * to the report; the login answer then reaches a handler built to survive that
+   * unmount, finds nothing left to take, and replaces the report with the
+   * dashboard. The target is one shot, so it is gone.
+   */
+  it("does not lose the report when the probe answers mid sign in", async () => {
+    noteSessionConfirmed(USER.id);
+    noteProbeAnswer(401);
+    rememberReturnTarget("/reports/47");
+
+    window.history.pushState({}, "", "/login");
+    appQueryClient.setQueryData(meKey(), { user: null });
+    let answerTheLogin: ((response: Response) => void) | undefined;
+    stubFetch((url) => {
+      if (url === "/api/auth/login")
+        return new Promise<Response>((resolve) => {
+          answerTheLogin = resolve;
+        });
+      return jsonResponse({ user: USER });
+    });
+
+    renderWithClient(theApp(), appQueryClient);
+    await userEvent.type(
+      await screen.findByLabelText(/email/i),
+      "pm@tmeco.com",
+    );
+    await userEvent.type(screen.getByLabelText(/password/i), "hunter2");
+    await userEvent.click(screen.getByRole("button", { name: /sign in/i }));
+    await waitFor(() => expect(answerTheLogin).toBeDefined());
+
+    // The phone is unlocked, the probe refetches, and it comes back with a
+    // user while the password request is still open.
+    await act(async () => {
+      appQueryClient.setQueryData(meKey(), { user: USER });
+    });
+
+    await act(async () => {
+      answerTheLogin?.(
+        new Response(JSON.stringify({ user: USER }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await new Promise((settle) => setTimeout(settle, 20));
+    });
+
+    expect(await screen.findByText("report 47")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/reports/47");
+  });
+
+  /**
+   * The sentence is spent on the first submit; the TARGET is not.
+   *
+   * A failed attempt has not taken anybody anywhere, so the way back has to
+   * outlive it. Nothing may gate the target's consumption on `sessionDidEnd()`,
+   * which the submit handler clears, and this is what would go red if it did.
+   */
+  it("still returns them after an attempt that failed", async () => {
+    noteSessionConfirmed(USER.id);
+    noteProbeAnswer(401);
+    rememberReturnTarget("/reports/47");
+
+    window.history.pushState({}, "", "/login");
+    appQueryClient.setQueryData(meKey(), { user: null });
+    let accept = false;
+    stubFetch((url) => {
+      if (url === "/api/auth/login") {
+        if (!accept) {
+          // The API's real 401 shape: the sign in screen reads `data.error`,
+          // not `detail`, so the harness's `errorResponse` helper would render
+          // the generic fallback instead of the server's own sentence.
+          return jsonResponse(
+            { error: "Invalid email or password" },
+            { status: 401 },
+          );
+        }
+        return jsonResponse({ user: USER });
+      }
+      return accept ? jsonResponse({ user: USER }) : errorResponse(401, "no");
+    });
+
+    renderWithClient(theApp(), appQueryClient);
+    await userEvent.type(
+      await screen.findByLabelText(/email/i),
+      "pm@tmeco.com",
+    );
+    await userEvent.type(screen.getByLabelText(/password/i), "wrong");
+    await userEvent.click(screen.getByRole("button", { name: /sign in/i }));
+    // Two nodes carry it: the visible box and the screen reader live region.
+    expect(
+      (await screen.findAllByText(/invalid email or password/i)).length,
+    ).toBeGreaterThan(0);
+
+    accept = true;
+    await userEvent.clear(screen.getByLabelText(/password/i));
+    await userEvent.type(screen.getByLabelText(/password/i), "hunter2");
+    await userEvent.click(screen.getByRole("button", { name: /sign in/i }));
+
+    expect(await screen.findByText("report 47")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/reports/47");
   });
 
   /**
@@ -895,10 +1025,13 @@ describe("what may be stored as a return target", () => {
     ["nothing at all", ""],
   ] as const;
 
+  // One assertion, not two. A `takeReturnTarget(OWNER)` on the next line cannot
+  // fail once this one has passed, because there is nothing left to take, so it
+  // read as coverage of the owner check while pinning nothing. That check is
+  // pinned properly two tests down.
   it.each(refused)("refuses %s", (_what, path) => {
     rememberReturnTarget(path);
     expect(hasReturnTarget()).toBe(false);
-    expect(takeReturnTarget(OWNER)).toBeNull();
   });
 
   // The positive control. Without it every row above passes against a version
@@ -921,6 +1054,23 @@ describe("what may be stored as a return target", () => {
     // Not merely refused THIS time: the next person to sign in must not get it
     // either.
     expect(takeReturnTarget(OWNER)).toBeNull();
+  });
+
+  /**
+   * An expiry REPLACES, it does not merely set on a match.
+   *
+   * Without the clear, a refused path leaves the previous one armed: lapse on a
+   * report, reach the dashboard again by another route, lapse there, and the
+   * second expiry records nothing because the dashboard is not a target. The
+   * next sign in then returns them to the report they left rather than the
+   * dashboard they were actually on.
+   */
+  it("drops an older target when the next expiry is somewhere unrecordable", () => {
+    rememberReturnTarget("/reports/47");
+    expect(hasReturnTarget()).toBe(true);
+
+    rememberReturnTarget("/");
+    expect(hasReturnTarget()).toBe(false);
   });
 
   it("records nothing at all when no session ended", () => {

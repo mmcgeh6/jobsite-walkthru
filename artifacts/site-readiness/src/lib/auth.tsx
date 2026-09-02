@@ -280,6 +280,13 @@ let sessionEnded = false;
  * did, so recording it buys nothing and costs the guarantee that a held target
  * is always a report. The sign in screen's sentence depends on that.
  *
+ * THE OWNER IS WHOEVER THIS TAB LAST CONFIRMED, which is not always whoever
+ * navigated to the report. A second tab signing in as somebody else changes
+ * this tab's person with no sign in and no sign out here, so a tab parked on a
+ * report can end up owned by the newcomer before it lapses. That is a narrower
+ * guarantee than "the person who opened it", and it is stated rather than
+ * papered over; what it still buys is below.
+ *
  * THE OWNER IS NOT OPTIONAL, and the case is ordinary rather than contrived.
  * `draft-stash.ts` and `noteSessionConfirmed` both spell out that a session
  * expiring followed by somebody ELSE signing in passes through no sign out and
@@ -319,7 +326,7 @@ let sessionEndedFor: number | null = null;
  * out project manager does it. Matching the routes this app actually has costs
  * the same line and cannot express any of that.
  */
-const RETURN_TARGET = /^\/reports\/\d+$/;
+const RETURN_TARGET = /^\/reports\/\d{1,10}$/;
 
 /**
  * Remember where to come back to. Called only from `RedirectToLogin`.
@@ -345,14 +352,25 @@ const RETURN_TARGET = /^\/reports\/\d+$/;
  * `window.location.pathname` would have the base applied twice and land on a
  * 404.
  *
- * ONE GATE, not two. `sessionEndedFor` is non-null exactly when `sessionEnded`
- * is true, because `noteProbeAnswer` is the only writer of either and it sets
- * them together, so a second check on it would be unreachable. This file
- * already refuses to keep an unreachable comparison for the same reason: see
- * the note on `signOutRequestedFor` above.
+ * THE TWO HALVES OF THE GATE ARE NOT THE SAME CHECK, and an earlier version of
+ * this comment claimed they were, on the grounds that `noteProbeAnswer` is the
+ * only writer of either. It is not: `clearSessionEnded` writes ONE of them, on
+ * every submit of the sign in form, which leaves `sessionEndedFor` set for the
+ * rest of the tab's life with `sessionEnded` false. `sessionEnded` is therefore
+ * the live gate and the second half is a type narrowing. Both reviewers found
+ * that sentence independently, and it was the dangerous kind of wrong: it
+ * argued for deleting a line the code needs.
+ *
+ * IT CLEARS BEFORE IT TESTS, so an expiry always REPLACES rather than only
+ * setting on a match. Without that, a refused path leaves an older target
+ * armed: lapse on a report, come back to the dashboard by another route, lapse
+ * again there, and the second expiry records nothing because `/` is not a
+ * target, so signing in returns you to the report you left an hour ago instead
+ * of the dashboard you were actually on.
  */
 export function rememberReturnTarget(path: string): void {
   if (!sessionEnded || sessionEndedFor === null) return;
+  clearReturnTarget();
   if (!RETURN_TARGET.test(path)) return;
   returnTarget = { path, owner: sessionEndedFor };
 }
