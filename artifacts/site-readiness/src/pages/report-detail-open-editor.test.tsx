@@ -1131,6 +1131,15 @@ describe("a draft on a deleted finding", () => {
 
   const addForm = () => screen.getByRole("region", { name: /new finding/i });
 
+  /** A refusal must always leave a way back in. */
+  function expectStillOffering(order: number) {
+    expect(
+      within(editorFor(order)).getByRole("button", {
+        name: /start a new finding with this text/i,
+      }),
+    ).toBeInTheDocument();
+  }
+
   const stashed = () =>
     window.sessionStorage.getItem(draftKey(TEST_USER.id, 5, "new-finding"));
 
@@ -1281,6 +1290,223 @@ describe("a draft on a deleted finding", () => {
     );
   });
 
+  it("keeps a photo the PM already attached, and does not refuse over it", async () => {
+    /**
+     * Two mutations live here and both destroy work silently.
+     *
+     * Seeding `photo: null` throws away a picture the PM took on the jobsite,
+     * which is the one thing in this form they cannot retype. And counting a
+     * photo as "unsaved text in the way" refuses the rescue over a conflict
+     * that does not exist, because the seed carries no photo of its own: the
+     * rescued finding's SCREENSHOT is what cannot travel, not a picture
+     * attached here.
+     *
+     * `newFindingIsDirty` returns true for a photo alone, so the refusal has
+     * to test the draft with the photo stripped, and nothing without a File
+     * fixture can tell whether it does.
+     */
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    await user.upload(
+      within(addForm()).getByLabelText(/photo/i),
+      new File([new Uint8Array(2048)], "east-bay.jpg", { type: "image/jpeg" }),
+    );
+    expect(
+      within(addForm()).getByRole("button", { name: /remove photo/i }),
+    ).toBeInTheDocument();
+
+    await user.click(rescueButton(12));
+
+    // Accepted, not refused.
+    expect(
+      within(editorFor(12)).queryByText(/already has unsaved text/i),
+    ).not.toBeInTheDocument();
+    expect(within(addForm()).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    // And the picture is still attached.
+    expect(
+      within(addForm()).getByRole("button", { name: /remove photo/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("takes the CARD away, not just the editor", async () => {
+    /**
+     * `setEditing(false)` alone closes the editor and leaves the card. The
+     * card only leaves because `onEditingChange(false)` un-pins the finding,
+     * and `pinned` is the whole reason a deleted row is rendered at all.
+     *
+     * Dropping that call leaves a collapsed ghost on the page for ever: a card
+     * for a finding the server no longer has, carrying an Edit button and a
+     * Delete button that can only 404. Asserting the editor heading is gone
+     * does not see it, because closing delivers that either way.
+     */
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    expect(screen.getByText("Slab undercut")).toBeInTheDocument();
+
+    await user.click(rescueButton(12));
+
+    await waitFor(() =>
+      expect(screen.queryByText("Slab undercut")).not.toBeInTheDocument(),
+    );
+    // The control: a finding the report still HAS is untouched by any of this.
+    expect(screen.getByText("Roof flashing")).toBeInTheDocument();
+  });
+
+  it("refuses while the spelling check is running, with its OWN sentence", async () => {
+    /**
+     * The branch that a collapsed predicate hides best. A form mid-check is
+     * necessarily a filled form, so `dirty` answers for it and the PM is told
+     * their own unsaved text is in the way when what is actually in the way is
+     * a check that will finish in seconds. Deleting this branch leaves every
+     * other refusal test green.
+     */
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    let conflicted = false;
+    stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") {
+        conflicted = true;
+        return errorResponse(409, "revision moved");
+      }
+      // The spelling check never answers, which is what holds the form in it.
+      if (method === "POST") return new Promise<Response>(() => {});
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(conflicted ? deleted : REPORT);
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await within(editorFor(12)).findByText(
+      /this finding is no longer in the report/i,
+    );
+
+    const region = () => screen.getByRole("region", { name: /new finding/i });
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    await user.type(within(region()).getByLabelText(/^title$/i), "Handrail");
+    await user.type(
+      within(region()).getByLabelText(/^location$/i),
+      "Mezzanine",
+    );
+    await user.type(
+      within(region()).getByLabelText("Deficiency"),
+      "No handrail.",
+    );
+    await user.click(
+      within(region()).getByRole("button", { name: /add finding/i }),
+    );
+    await within(region()).findByText(/checking/i);
+
+    await user.click(rescueButton(12));
+
+    // ITS OWN SENTENCE. The dirty sentence would also be true here, which is
+    // exactly why matching on it would prove nothing.
+    expect(
+      within(editorFor(12)).getByText(/still checking its spelling/i),
+    ).toBeInTheDocument();
+    expect(
+      within(editorFor(12)).queryByText(/already has unsaved text/i),
+    ).not.toBeInTheDocument();
+    expectStillOffering(12);
+  });
+
+  it("names the refused card, and only that one", async () => {
+    /**
+     * The refusal travels through page state shared by every card. Without the
+     * finding-id comparison it renders on BOTH orphans: two dead cards, one of
+     * them lying about why. Two DIRTY orphans is the only fixture that sees
+     * it, and the nearest existing one has a clean second orphan, so no
+     * refusal is ever published there.
+     */
+    const user = userEvent.setup();
+    const deleted: Report = { ...REPORT, revision: 3, findings: [GUTTER] };
+    const stub = stubConflictThen(deleted);
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 13, "Parapet flashing lifted.");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // Put something in the way, then ask from ONE of the two cards.
+    const region = () => screen.getByRole("region", { name: /new finding/i });
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    await user.type(
+      within(region()).getByLabelText("Deficiency"),
+      "A handrail is missing.",
+    );
+    await user.click(rescueButton(12));
+
+    expect(
+      within(editorFor(12)).getByText(/already has unsaved text/i),
+    ).toBeInTheDocument();
+    expect(
+      within(editorFor(13)).queryByText(/already has unsaved text/i),
+    ).not.toBeInTheDocument();
+    // The reason is TIED to the control, so tabbing back to the button says
+    // why rather than leaving a button that did nothing last time.
+    const button = within(editorFor(12)).getByRole("button", {
+      name: /start a new finding with this text/i,
+    });
+    const describedBy = button.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy as string)?.textContent).toMatch(
+      /already has unsaved text/i,
+    );
+  });
+
+  it("does not redirect the NEXT ordinary open after a rescue from a closed form", async () => {
+    /**
+     * The armed getter is consumed by the open transition. Left uncleared it
+     * survives to redirect the next ordinary open, and a PM who tapped Add
+     * finding to start typing lands on a heading instead of the field.
+     *
+     * The already-open rescue test cannot see this: that path focuses the
+     * heading directly and never arms the getter. Only a rescue into a CLOSED
+     * form arms it, so only this fixture proves it is cleared.
+     */
+    const user = userEvent.setup();
+    await orphanWithText(user, "Rebar exposed.");
+    // The add form is closed here, which is the arming path.
+    await user.click(rescueButton(12));
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: /^new finding$/i }),
+    );
+
+    await user.click(
+      within(addForm()).getByRole("button", { name: /^cancel$/i }),
+    );
+    await user.click(
+      within(addForm()).getByRole("button", { name: /^discard changes$/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+
+    expect(document.activeElement).toBe(
+      within(addForm()).getByLabelText(/^title$/i),
+    );
+  });
+
   it("keeps stashing what the PM types AFTER the rescue", async () => {
     /**
      * The mutant this exists for: write the destination key directly and skip
@@ -1329,6 +1555,116 @@ describe("a draft on a deleted finding", () => {
     expect(document.activeElement).toBe(
       screen.getByRole("heading", { name: /^new finding$/i }),
     );
+  });
+
+  it("announces the rescue, and announces it AGAIN on a second one", async () => {
+    /**
+     * A live region only speaks when its contents CHANGE, and this sentence is
+     * identical every time, so without the counter the second rescue is silent
+     * to a screen reader. Nothing but a second rescue can see that, which is
+     * why the counter its two sibling regions carry keeps getting left off new
+     * ones.
+     */
+    const user = userEvent.setup();
+    const deleted: Report = { ...REPORT, revision: 3, findings: [GUTTER] };
+    const stub = stubConflictThen(deleted);
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 13, "Parapet flashing lifted.");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    const region = () =>
+      document.querySelector('[data-live="finding-rescued"]') as HTMLElement;
+    // Mounted before it has anything to say, or the first announcement is the
+    // insertion of the region and is frequently not read at all.
+    expect(region()).toBeInTheDocument();
+    expect(region().textContent).toBe("");
+
+    await user.click(rescueButton(12));
+    await waitFor(() =>
+      expect(region().textContent).toMatch(/screenshot did not come with it/i),
+    );
+    const first = region().textContent;
+
+    // Clear the form so the second rescue is accepted, then rescue the other.
+    await user.click(
+      within(addForm()).getByRole("button", { name: /^cancel$/i }),
+    );
+    await user.click(
+      within(addForm()).getByRole("button", { name: /^discard changes$/i }),
+    );
+    await user.click(rescueButton(13));
+
+    await waitFor(() => expect(region().textContent).not.toBe(first));
+    expect(region().textContent).toMatch(/screenshot did not come with it/i);
+  });
+
+  it("stops saying the text came from a deleted finding once it is saved", async () => {
+    // A standing notice that never leaves goes on lying over the NEXT finding
+    // the PM types by hand.
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    let conflicted = false;
+    stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") {
+        conflicted = true;
+        return errorResponse(409, "revision moved");
+      }
+      if (method === "POST") {
+        if (url.includes("/proofread"))
+          return jsonResponse({ edits: [], truncated: false });
+        return jsonResponse({ ...REPORT, revision: 4 });
+      }
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(conflicted ? deleted : REPORT);
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await within(editorFor(12)).findByText(
+      /this finding is no longer in the report/i,
+    );
+    await user.click(rescueButton(12));
+    expect(
+      within(addForm()).getByText(/came from a finding that is no longer/i),
+    ).toBeInTheDocument();
+
+    // Save it. The form collapses and the notice must go with it.
+    await user.click(
+      within(addForm()).getByRole("button", { name: /add finding/i }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/came from a finding that is no longer/i),
+      ).not.toBeInTheDocument(),
+    );
+
+    // And it stays gone on the next hand-typed finding.
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    expect(
+      screen.queryByText(/came from a finding that is no longer/i),
+    ).not.toBeInTheDocument();
   });
 
   it("tells the PM the screenshot did not come, and keeps telling them", async () => {

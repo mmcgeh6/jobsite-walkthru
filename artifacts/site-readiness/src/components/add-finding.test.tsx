@@ -2009,6 +2009,34 @@ describe("AddFindingSection, discarding", () => {
     ).toBeInTheDocument();
   });
 
+  it("un-primes when the PM keeps working after the first tap", async () => {
+    /**
+     * THE DEFECT THE `set` RESET EXISTS FOR, and the "goes clean again" test
+     * above cannot see it: that one clears the box, which flips `dirty` false
+     * AND runs the edit path, so either reset alone satisfies it.
+     *
+     * Here the draft stays dirty throughout. Tap Cancel once (which is how a
+     * PM aborts a spelling check), carry on typing, and the latch must be
+     * gone. Left armed, the next single tap throws away everything they have
+     * written since, with no confirmation at all.
+     */
+    arrange();
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(cancel());
+    expect(discard()).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/deficiency/i), " And no kickplate.");
+
+    expect(
+      await screen.findByRole("button", { name: /^cancel$/i }),
+    ).toBeInTheDocument();
+    // Still dirty, so this is not the `!dirty` reset answering for it.
+    expect(screen.getByLabelText(/deficiency/i)).toHaveValue(
+      "No handrail on the east stair. And no kickplate.",
+    );
+  });
+
   it("aborts a spelling check on the FIRST tap, not the second", async () => {
     /**
      * The half of the old behaviour that was easy to lose. Cancel is live
