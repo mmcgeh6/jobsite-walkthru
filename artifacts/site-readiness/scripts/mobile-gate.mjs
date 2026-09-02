@@ -5896,26 +5896,32 @@ console.log("\n-- the how to guide --");
     `(${landedUnderHeader} landed under it)`,
   );
 
-  // A NODE THAT PAINTS ITS OWN TEXT, which took two wrong answers to learn and
-  // is the whole reason this comment is long. The container reported "not
-  // measured", because the jumps above leave the page scrolled to the last
-  // section and the sampler clips 1px screenshots at viewport coordinates, so
-  // a tall box is mostly off-screen. Scrolling back fixed that and produced a
-  // second wrong answer, 1.015 from the section index: a nav holds its text in
-  // descendant links, so the grid sampled the gaps between rows and the face
-  // probe reported no font for the node at all. That pair, a ratio near 1
-  // beside a face probe that resolved nothing, is what a container looks like
-  // here, and neither number is a claim about the page.
+  // THREE CONSTRAINTS ON WHAT MAY BE MEASURED HERE, each learned from a
+  // failing run on this page, and all three are about the instrument rather
+  // than the design. Any target that breaks one produces a number nobody
+  // should act on, so they are written down.
   //
-  // The first bullet of the narration section instead: it holds text nodes
-  // directly, it is three lines tall so the 5-row grid lands inside the
-  // glyphs, and its left padding carries the marker, so the ground sample two
-  // pixels into the corner is page fill. Scrolled to the top because the box
-  // still has to be in the viewport to be sampled at all.
+  // 1. IT MUST PAINT ITS OWN TEXT. The section index nav reported 1.015 with
+  //    the face probe resolving no font at all: a nav keeps its text in
+  //    descendant links, so the grid sampled the gaps between rows. A ratio
+  //    near 1 beside a face probe that resolved nothing is what a container
+  //    looks like, and it is not a claim about legibility.
+  // 2. ITS BOX MUST BE INSIDE THE VIEWPORT. The sampler clips 1px screenshots
+  //    at viewport coordinates, so an off-screen box throws and the caller
+  //    reports "not measured". That killed both the full-height container,
+  //    measured while the jumps above had left the page at the last section,
+  //    and the first bullet of the narration section, which sits below the
+  //    fold even at the top of the page.
+  // 3. ITS TOP-LEFT CORNER MUST BE GROUND. The ground sample is two pixels in,
+  //    so a node whose glyphs start in that corner compares text with text.
+  //
+  // The first section-index link satisfies all three: it is an anchor holding
+  // its own text, it is above the fold once the page is back at the top, and
+  // its glyphs are centred in a 44px row, so the corner is page fill.
   await page.evaluate(() => window.scrollTo(0, 0));
   const guideContrast = await paintedTextContrast(
     page,
-    "#film li:first-of-type",
+    'nav[aria-label="Sections"] a:first-of-type',
   ).catch(() => null);
   check(
     "the guide's body text is legible",
