@@ -1,5 +1,12 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Redirect, useLocation } from "wouter";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import { useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, AlertTriangle, LogIn } from "lucide-react";
 import { BrandPlate } from "@/components/brand-mark";
@@ -89,6 +96,34 @@ export const LOGIN_MUTATION_OPTIONS = {
   request: { timeoutMs: LOGIN_TIMEOUT_MS },
   mutation: { networkMode: "always" },
 } as const;
+
+/**
+ * Already signed in, so leave, and spend the return target on the way out.
+ *
+ * REACHED WITHOUT THE SUCCESS HANDLER EVER RUNNING, which is the whole reason
+ * it consumes. A sign in whose answer never arrived can still have succeeded on
+ * the server, and the session probe refetches on window focus and on reconnect,
+ * so the next answer confirms a user and this branch fires. That person passed
+ * through no `onSuccess` at all. Sending them to the dashboard and leaving the
+ * target armed is worse than a missed return: it is a STALE one, which their
+ * next sign in would spend on a report they left an hour ago. Found by cross
+ * model review, after an earlier pass judged this branch harmless.
+ *
+ * In an effect rather than during render, for the reason this file and
+ * `lib/auth.tsx` both give at length: React can finish a render and reject it
+ * before commit when a `useSyncExternalStore` snapshot moved underneath, which
+ * is how React Query subscribes. Spending the target in render would spend it
+ * on a render that never happened.
+ */
+function LeaveTheSignInScreen({ userId }: { userId: number }) {
+  const [, navigate] = useLocation();
+  useLayoutEffect(() => {
+    navigate(takeReturnTarget(userId) ?? "/", { replace: true });
+    // Mount only. This screen is leaving.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return null;
+}
 
 export function Login() {
   const [, navigate] = useLocation();
@@ -230,7 +265,7 @@ export function Login() {
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
   // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
   const { data: me } = useGetCurrentUser(AUTH_QUERY_OPTIONS);
-  if (me?.user) return <Redirect to="/" replace />;
+  if (me?.user) return <LeaveTheSignInScreen userId={me.user.id} />;
 
   const showProblem = (next: SignInProblem) => {
     setProblem(next);

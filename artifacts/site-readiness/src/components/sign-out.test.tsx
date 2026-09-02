@@ -10,6 +10,7 @@ import {
   noteSessionConfirmed,
   rememberReturnTarget,
   resetSessionSignals,
+  takeReturnTarget,
 } from "@/lib/auth";
 import { QueryClient } from "@tanstack/react-query";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
@@ -616,6 +617,65 @@ describe("Sign Out and the report to come back to", () => {
 
     await waitFor(() => expect(window.location.pathname).toBe("/login"));
     expect(hasReturnTarget()).toBe(false);
+  });
+
+  /**
+   * The clear sits BELOW the identity guard, beside the draft sweep, and this
+   * is the test that holds it there.
+   *
+   * A sign out whose answer comes back late, after somebody else has arrived in
+   * this tab, must not clean up on their behalf. The existing late-answer tests
+   * assert only the cache and the drafts, so moving the target clear above the
+   * guard leaves every one of them green while it destroys the newcomer's way
+   * back. Found by cross-model review of this diff.
+   */
+  it("leaves the newcomer's target alone when a late answer arrives", async () => {
+    const NEWCOMER = 99;
+    let answer: ((response: Response) => void) | undefined;
+    stubFetch((url) => {
+      if (url === LOGOUT_URL)
+        return new Promise<Response>((resolve) => {
+          answer = resolve;
+        });
+      if (url === ME_URL)
+        return jsonResponse({
+          user: { id: USER_ID, name: "Ryan Williamson", email: "r@tmeco.com" },
+        });
+      return jsonResponse({});
+    });
+
+    noteSessionConfirmed(USER_ID);
+    renderWithClient(
+      <Layout>
+        <p>the dashboard</p>
+      </Layout>,
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, gcTime: Infinity, staleTime: 0 },
+          mutations: { retry: false },
+        },
+      }),
+    );
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Sign out" }),
+    );
+    // The request has to have STARTED, or this measures a mutation that never
+    // ran, which is the trap the test above this one records.
+    await waitFor(() => expect(answer).toBeDefined());
+
+    // Somebody else arrives in this tab, works, and their session lapses too.
+    // No sign out and no reload on their part: the cookie is shared.
+    noteSessionConfirmed(NEWCOMER);
+    noteProbeAnswer(401);
+    rememberReturnTarget("/reports/99");
+
+    await act(async () => {
+      answer?.(new Response(null, { status: 204 }));
+      await new Promise((settle) => setTimeout(settle, 20));
+    });
+
+    expect(takeReturnTarget(NEWCOMER)).toBe("/reports/99");
   });
 
   /**

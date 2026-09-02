@@ -7,6 +7,7 @@ import { Login } from "@/pages/login";
 import {
   AUTH_QUERY_OPTIONS,
   RequireAuth,
+  clearSessionEnded,
   currentIdentityEpoch,
   hasReturnTarget,
   noteProbeAnswer,
@@ -781,6 +782,46 @@ describe("the report a session ended on", () => {
    * because `pushState` refuses to put them in the bar in the first place.
    * They are covered by the table below.
    */
+  /**
+   * The sign in that succeeded on the server and never said so.
+   *
+   * A login answer lost on jobsite cellular still created the session, and the
+   * probe refetches on window focus and on reconnect, so the next answer
+   * confirms a user and the sign in screen's already-authenticated branch fires
+   * with the success handler never having run. Leaving the target armed there
+   * is worse than a missed return: their NEXT sign in spends it on a report
+   * they left an hour ago.
+   */
+  it("returns them even when the sign in answer never arrived", async () => {
+    noteSessionConfirmed(USER.id);
+    noteProbeAnswer(401);
+    rememberReturnTarget("/reports/47");
+
+    window.history.pushState({}, "", "/login");
+    appQueryClient.setQueryData(meKey(), { user: USER });
+    stubFetch(() => jsonResponse({ user: USER }));
+
+    renderWithClient(theApp(), appQueryClient);
+
+    expect(await screen.findByText("report 47")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/reports/47");
+    expect(hasReturnTarget()).toBe(false);
+  });
+
+  // Its control. Without it the test above passes against a branch that sends
+  // everybody to a hardcoded report, and neither one alone proves the branch
+  // consults the target at all.
+  it("sends them to the dashboard from that branch when nothing is held", async () => {
+    window.history.pushState({}, "", "/login");
+    appQueryClient.setQueryData(meKey(), { user: USER });
+    stubFetch(() => jsonResponse({ user: USER }));
+
+    renderWithClient(theApp(), appQueryClient);
+
+    expect(await screen.findByText("the dashboard")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
+  });
+
   it("refuses a cross origin path that survived being decoded", async () => {
     await theSessionEndsAt("/%5Cevil.com");
     expect(hasReturnTarget()).toBe(false);
@@ -861,19 +902,35 @@ describe("what may be stored as a return target", () => {
   });
 
   /**
-   * Three module values were added, and `resetSessionSignals`'s own docblock
-   * explains what forgetting one costs: every test in this suite becomes order
-   * dependent and goes red for whoever adds an unrelated test above it.
+   * The gate is `sessionEnded`, and this is the test that proves it rather than
+   * proving something next to it.
+   *
+   * The reset above clears every signal at once, so it passes against a version
+   * with the flag check deleted. `clearSessionEnded` is what the first submit
+   * calls, and it deliberately leaves the person who was lost behind, so this
+   * is the one state where the two halves of that condition disagree.
+   */
+  it("records nothing once the reason has already been spent", () => {
+    clearSessionEnded();
+    rememberReturnTarget("/reports/47");
+    expect(hasReturnTarget()).toBe(false);
+  });
+
+  /**
+   * `resetSessionSignals`'s own docblock explains what forgetting a value costs:
+   * every test in this suite becomes order dependent and goes red for whoever
+   * adds an unrelated test above it.
+   *
+   * The path and its owner are one object precisely so that this cannot be half
+   * done. An earlier version held them as two variables and carried a second
+   * assertion here claiming to pin the owner separately; it pinned nothing,
+   * because a lone owner can never be reached and a lone path can never be
+   * taken, so neither is observable. Folding them removed the untestable state
+   * rather than writing a test that only looked like it covered it.
    */
   it("is forgotten by resetSessionSignals", () => {
     rememberReturnTarget("/reports/47");
     resetSessionSignals();
     expect(hasReturnTarget()).toBe(false);
-    // The owner separately, because clearing the path alone would pass the
-    // line above while leaving a stale owner to pair with the next path.
-    noteSessionConfirmed(OWNER);
-    noteProbeAnswer(401);
-    rememberReturnTarget("/reports/9");
-    expect(takeReturnTarget(OWNER)).toBe("/reports/9");
   });
 });

@@ -296,8 +296,7 @@ let sessionEnded = false;
  * null, so the only place the lost person is still known is inside that
  * function. It is captured there.
  */
-let returnTargetPath: string | null = null;
-let returnTargetOwner: number | null = null;
+let returnTarget: { path: string; owner: number } | null = null;
 /** Who the session that just ended belonged to. Set beside `sessionEnded`. */
 let sessionEndedFor: number | null = null;
 
@@ -335,19 +334,27 @@ const RETURN_TARGET = /^\/reports\/\d+$/;
  * rather than looping somebody through a report they cannot open.
  *
  * THE PATH MUST BE A RENDER-PHASE READING of `useLocation()`, and passing
- * `window.location.pathname` here is the mistake this comment exists to stop.
- * By the time any effect in the redirecting tree runs, the URL has already
- * moved to `/login`, so that reads back the sign in screen: the person is sent
- * to the screen they just left, which bounces them to the dashboard, and the
- * feature is a silent no-op that every direct-call test passes. `useLocation`
- * is also base-relative both ways, so its value survives a `BASE_PATH` that is
- * not `/` while `window.location.pathname` would have the base applied twice.
+ * `window.location.pathname` is the mistake this comment exists to stop. The
+ * caller records BEFORE it navigates, so as written that read would still see
+ * the right URL; what makes it a trap is that it stops being true the moment
+ * anybody reorders those two statements or splits them into two effects, and
+ * the failure is silent. The value would read back `/login`, the allowlist
+ * would refuse it, and the feature would become a no-op that every direct-call
+ * test still passes. `useLocation` is also base-relative in both directions,
+ * so it survives a `BASE_PATH` that is not `/`, where
+ * `window.location.pathname` would have the base applied twice and land on a
+ * 404.
+ *
+ * ONE GATE, not two. `sessionEndedFor` is non-null exactly when `sessionEnded`
+ * is true, because `noteProbeAnswer` is the only writer of either and it sets
+ * them together, so a second check on it would be unreachable. This file
+ * already refuses to keep an unreachable comparison for the same reason: see
+ * the note on `signOutRequestedFor` above.
  */
 export function rememberReturnTarget(path: string): void {
   if (!sessionEnded || sessionEndedFor === null) return;
   if (!RETURN_TARGET.test(path)) return;
-  returnTargetPath = path;
-  returnTargetOwner = sessionEndedFor;
+  returnTarget = { path, owner: sessionEndedFor };
 }
 
 /**
@@ -360,7 +367,7 @@ export function rememberReturnTarget(path: string): void {
  * without the sentence in it.
  */
 export function hasReturnTarget(): boolean {
-  return returnTargetPath !== null;
+  return returnTarget !== null;
 }
 
 /**
@@ -373,17 +380,30 @@ export function hasReturnTarget(): boolean {
  *
  * A mismatch CLEARS rather than keeping: somebody else is signing in, so the
  * target is stale, and leaving it armed hands it to the next sign in.
+ *
+ * EVERY path that reaches a signed-in state has to call this, not just the sign
+ * in form's success handler, and the one that is easy to miss is the sign in
+ * screen's own already-authenticated branch. A sign in whose answer never
+ * arrived can still have succeeded on the server, and the next probe then
+ * confirms it: that person never passes through the success handler at all.
+ * Leaving the target armed there is not merely a missed return, it is a stale
+ * one, which their NEXT sign in would spend on a report they left long ago.
  */
 export function takeReturnTarget(userId: number): string | null {
-  const path = returnTargetOwner === userId ? returnTargetPath : null;
+  const path = returnTarget?.owner === userId ? returnTarget.path : null;
   clearReturnTarget();
   return path;
 }
 
-/** Forget it. A sign out that worked, and the tests. */
+/**
+ * Forget it. A sign out that worked, and the tests.
+ *
+ * The path and its owner are ONE value so that this cannot half-happen. Held as
+ * two variables, clearing only one is invisible to every possible test, because
+ * a lone owner is unreachable and a lone path can never be taken.
+ */
 export function clearReturnTarget(): void {
-  returnTargetPath = null;
-  returnTargetOwner = null;
+  returnTarget = null;
 }
 
 /**
