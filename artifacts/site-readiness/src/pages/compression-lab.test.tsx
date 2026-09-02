@@ -287,19 +287,50 @@ describe("the result never gets stranded", () => {
     expect(screen.queryByTestId("report-text")).not.toBeInTheDocument();
   });
 
-  it("NOT COVERED HERE: a measurement that fails part way still carries a block", () => {
-    // Stated rather than faked. Reaching that path needs measure() to run,
-    // which needs a real VideoEncoder, and then to fail inside the video
-    // source, which needs real media loading. jsdom implements neither: it
-    // dispatches no media events at all, so load() would sit until its 20
-    // second timeout and outlive the test budget.
+  it.todo(
+    "a measurement that fails part way still carries a copyable block",
+    () => {
+      // Stated rather than faked. Reaching that path needs measure() to run,
+      // which needs a real VideoEncoder, and then to fail inside the video
+      // source, which needs real media loading. jsdom implements neither: it
+      // dispatches no media events at all, so load() would sit until its 20
+      // second timeout and outlive the test budget.
+      //
+      // The invariant it would check is that the `failed` phase builds its own
+      // report string ending in CROSSOVER: NOT REPORTED, so a terminal state
+      // never strands its own answer. That is verified by reading the branch and
+      // by the tester's real run, and asserting it against a fake video element
+      // would only prove the fake failed on cue.
+      //
+      // it.todo rather than a passing assertion: a green tick for an invariant
+      // nothing exercises is the reporter telling a small lie every run.
+    },
+  );
+});
+
+describe("a failed copy says so", () => {
+  it("renders no copy-failure notice before a run", async () => {
+    renderSignedIn(<CompressionLab />);
+    await screen.findByRole("heading", { name: /compression check/i });
+    expect(screen.queryByTestId("copy-failed")).not.toBeInTheDocument();
+  });
+
+  it.todo("shows the notice when the clipboard write rejects", () => {
+    // The defect this WOULD cover: the failure state was written in three
+    // places and rendered nowhere, so the button kept its Copy label and the
+    // tester got no signal. Adding unread state and calling the finding fixed
+    // is worse than not fixing it.
     //
-    // The invariant it would check is that the `failed` phase builds its own
-    // report string ending in CROSSOVER: NOT REPORTED, so a terminal state
-    // never strands its own answer. That is verified by reading the branch and
-    // by the tester's real run, and asserting it against a fake video element
-    // would only prove the fake failed on cue.
-    expect(true).toBe(true);
+    // Not reachable here, and the first draft of this test pretended
+    // otherwise by asserting the notice was absent twice, which is exactly the
+    // hollow shape the rest of this suite exists to avoid. The notice renders
+    // only inside the report block, the report block needs a completed or
+    // failed run, and a run needs a real VideoEncoder plus real media loading.
+    // jsdom has neither: its media load is unimplemented, so the pass would
+    // sit until its 20 second timeout and outlive the test budget.
+    //
+    // Covered instead by the live run in production, where the clipboard can
+    // actually refuse.
   });
 });
 

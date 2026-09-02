@@ -68,7 +68,7 @@ type Phase =
   | { kind: "failed"; message: string; report: string };
 
 /** What is written away as the pass proceeds, so a killed tab still reports. */
-type Partial = {
+type SavedProgress = {
   at: string;
   phase: string;
   framesEncoded: number;
@@ -86,7 +86,7 @@ type Partial = {
  * Wrapped because a private window, or a browser set to block site data, throws
  * on the accessor rather than returning nothing.
  */
-function savePartial(partial: Partial): void {
+function savePartial(partial: SavedProgress): void {
   try {
     window.localStorage.setItem(PARTIAL_KEY, JSON.stringify(partial));
   } catch {
@@ -94,7 +94,7 @@ function savePartial(partial: Partial): void {
   }
 }
 
-function readPartial(): Partial | null {
+function readPartial(): SavedProgress | null {
   try {
     const raw = window.localStorage.getItem(PARTIAL_KEY);
     if (!raw) return null;
@@ -105,7 +105,7 @@ function readPartial(): Partial | null {
       "phase" in parsed &&
       "framesEncoded" in parsed
     ) {
-      return parsed as Partial;
+      return parsed as SavedProgress;
     }
     return null;
   } catch {
@@ -367,7 +367,7 @@ export default function CompressionLab() {
   const [file, setFile] = useState<File | null>(null);
   const [copied, setCopied] = useState(false);
   const [support] = useState(probeSupport);
-  const [recovered, setRecovered] = useState<Partial | null>(null);
+  const [recovered, setRecovered] = useState<SavedProgress | null>(null);
   const progressRef = useRef({ framesEncoded: 0, framesExpected: 0, at: 0 });
   /**
    * Set SYNCHRONOUSLY, before the first await, and that is the whole point.
@@ -432,8 +432,15 @@ export default function CompressionLab() {
       if (!file || running || inFlight.current) return;
       inFlight.current = true;
       clearPartial();
+      // Reset, or the pagehide handler writes the PREVIOUS run's frame counts
+      // under this run's phase, and the recovery panel then reports a number
+      // no ceiling pass ever reached. This screen exists to produce
+      // trustworthy crash evidence, so stale evidence is the one thing it
+      // must not manufacture.
+      progressRef.current = { framesEncoded: 0, framesExpected: 0, at: 0 };
       setRecovered(null);
       setCopied(false);
+      setCopyFailed(false);
       const seams = browserSeams();
       const wakeLock = await requestWakeLock();
 
@@ -572,6 +579,11 @@ export default function CompressionLab() {
         clearPartial();
         setPhase({ kind: "done", report: formatReport(reportInput), outcome });
       } catch (error: unknown) {
+        // The failure is about to be reported on screen with its own reason,
+        // so leaving a stored partial behind would make the NEXT load open
+        // with "a previous run stopped early ... the screen locked or the tab
+        // was closed", which is a different and wrong explanation.
+        clearPartial();
         const message =
           error instanceof Error
             ? error.message
@@ -862,6 +874,21 @@ export default function CompressionLab() {
                 </>
               )}
             </Button>
+            {copyFailed && (
+              <p
+                className="mt-2 text-sm flex items-start gap-2"
+                data-testid="copy-failed"
+              >
+                <AlertTriangle
+                  className="w-4 h-4 mt-0.5 shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="min-w-0">
+                  The copy did not go through. Select the text above and copy it
+                  by hand.
+                </span>
+              </p>
+            )}
           </div>
         )}
 
