@@ -109,9 +109,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
     body: (
       <>
         <li>
-          Open the app on the phone you film with. Enter your <Ui>Email</Ui>{" "}
-          and <Ui>Password</Ui> and tap <Ui>Sign In</Ui>. Passwords come from
-          your administrator.
+          Open the app on the phone you film with. Enter your <Ui>Email</Ui> and{" "}
+          <Ui>Password</Ui> and tap <Ui>Sign In</Ui>. Passwords come from your
+          administrator.
         </li>
         <li>
           If your session ends, sign in again. Nothing you saved is lost, and
@@ -237,8 +237,8 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
     body: (
       <>
         <li>
-          Anything with an <Ui>Edit</Ui> button can be changed: the summary,
-          the action items, the overall status and date, and each finding. Tap{" "}
+          Anything with an <Ui>Edit</Ui> button can be changed: the summary, the
+          action items, the overall status and date, and each finding. Tap{" "}
           <Ui>Save summary</Ui>, <Ui>Save action items</Ui>,{" "}
           <Ui>Save details</Ui> or <Ui>Save finding</Ui> when you are done, or{" "}
           <Ui>Cancel</Ui>.
@@ -256,9 +256,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         </li>
         <li>
           Something the report missed? Tap <Ui>Add finding</Ui>, fill in{" "}
-          <Ui>Title</Ui>, <Ui>Location</Ui>, <Ui>Trade</Ui>, <Ui>Status</Ui>{" "}
-          and <Ui>Deficiency</Ui>, add a <Ui>Photo (optional)</Ui> from the
-          camera roll, and tap <Ui>Add finding</Ui> again to save it.
+          <Ui>Title</Ui>, <Ui>Location</Ui>, <Ui>Trade</Ui>, <Ui>Status</Ui> and{" "}
+          <Ui>Deficiency</Ui>, add a <Ui>Photo (optional)</Ui> from the camera
+          roll, and tap <Ui>Add finding</Ui> again to save it.
         </li>
         <li>
           Not a finding? Tap <Ui>Delete</Ui> on it and confirm.
@@ -315,8 +315,8 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           from the app. It does not reach into Dropbox.
         </li>
         <li>
-          <Ui>Manage Projects</Ui>, on the dashboard, removes a jobsite that
-          has nothing filed under it.
+          <Ui>Manage Projects</Ui>, on the dashboard, removes a jobsite that has
+          nothing filed under it.
         </li>
       </>
     ),

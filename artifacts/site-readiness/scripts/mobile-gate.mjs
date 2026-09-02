@@ -5815,6 +5815,101 @@ check(
 );
 
 // ---------------------------------------------------------------------------
+// The How To guide, reached the way a project manager reaches it: from the
+// header, on a phone, signed in. The unit test proves the labels it quotes
+// exist; this proves the page is reachable and readable at 390px, which no
+// unit test can, because nothing in the package mounts the router or lays
+// anything out.
+console.log("\n-- the how to guide --");
+{
+  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  const guideLink = page.getByRole("link", { name: /how to use this app/i });
+  const guideBox = await guideLink.boundingBox().catch(() => null);
+  check(
+    "the header offers the guide at the touch floor, inside the viewport",
+    Boolean(
+      guideBox &&
+      guideBox.height >= MIN_TOUCH_TARGET_PX &&
+      guideBox.width >= MIN_TOUCH_TARGET_PX &&
+      guideBox.x >= 0 &&
+      guideBox.x + guideBox.width <= VIEWPORT.width,
+    ),
+    guideBox
+      ? `(${guideBox.width.toFixed(0)}x${guideBox.height.toFixed(0)} at x=${guideBox.x.toFixed(0)})`
+      : "(no link in the header)",
+  );
+
+  // A real tap, not a goto: the assertion is that the header control takes a
+  // thumb to the page, and a goto would pass with the link pointing anywhere.
+  let arrived = false;
+  if (guideBox) {
+    await guideLink.tap();
+    arrived = await page
+      .getByRole("heading", { level: 1, name: /how to/i })
+      .waitFor({ state: "visible", timeout: 15000 })
+      .then(() => true)
+      .catch(() => false);
+  }
+  check(
+    "tapping it opens the guide",
+    arrived && new URL(page.url()).pathname === "/how-to",
+    `(landed on ${new URL(page.url()).pathname})`,
+  );
+  await page.screenshot({ path: `${OUT}/19-how-to.png`, fullPage: true });
+
+  check(
+    "no horizontal overflow on the guide",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // Every section link is a target and lands on a section, measured in the
+  // real layout rather than by id lookup alone: a `scroll-mt` that stops
+  // covering the sticky header would leave the heading hidden under it.
+  const jumps = await page.locator('nav[aria-label="Sections"] a').all();
+  const jumpBoxes = await Promise.all(jumps.map((j) => j.boundingBox()));
+  check(
+    `every section link is at the touch floor (${jumps.length} links)`,
+    jumps.length === 9 &&
+      jumpBoxes.every((b) => b && b.height >= MIN_TOUCH_TARGET_PX),
+    `(${jumpBoxes.map((b) => (b ? b.height.toFixed(0) : "none")).join(", ")})`,
+  );
+  let landedUnderHeader = 0;
+  for (const jump of jumps) {
+    await jump.tap();
+    const headerBottom = await page
+      .locator("header")
+      .boundingBox()
+      .then((b) => (b ? b.y + b.height : 0));
+    const id = (await jump.getAttribute("href"))?.slice(1) ?? "";
+    const headingTop = await page
+      .locator(`#${id}-heading`)
+      .boundingBox()
+      .then((b) => (b ? b.y : -1));
+    if (headingTop < headerBottom) landedUnderHeader += 1;
+  }
+  check(
+    "every jump lands its heading below the sticky header",
+    jumps.length > 0 && landedUnderHeader === 0,
+    `(${landedUnderHeader} landed under it)`,
+  );
+
+  // The container, not a section: its horizontal padding is what puts the
+  // ground sample on the page fill rather than on the first glyph of an h2.
+  const guideContrast = await paintedTextContrast(page, "main > div").catch(
+    () => null,
+  );
+  check(
+    "the guide's body text is legible",
+    guideContrast !== null && guideContrast >= LABEL_FLOOR,
+    guideContrast === null
+      ? "(not measured)"
+      : `contrast ${guideContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // The typeface snapshot, asserted. Each check below exists because the others
 // cannot carry it.
 console.log("\n-- the typeface the floors were measured against --");

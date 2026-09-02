@@ -82,7 +82,9 @@ describe("the how to page", () => {
     // walkthrough produces an empty report and the PM blames the app, so
     // this is the one sentence the guide cannot lose.
     renderSignedIn(<HowTo />);
-    const film = await screen.findByRole("region", { name: /film and narrate/i });
+    const film = await screen.findByRole("region", {
+      name: /film and narrate/i,
+    });
     expect(film).toHaveTextContent(/talk while you film/i);
     expect(film).toHaveTextContent(/built from what you say/i);
     expect(film).toHaveTextContent(/MP4 or\s+MOV, up to 500MB/i);
@@ -155,11 +157,20 @@ describe("every name the guide quotes is a name a screen shows", () => {
       const fragments = RENDERED_FROM_TEMPLATE[label];
       if (fragments) {
         for (const fragment of fragments) {
-          expect(corpus, `template fragment ${fragment}`).toContain(fragment);
+          // `.toBe(true)` on the boolean rather than `toContain` on the
+          // corpus, so a failure names the label instead of printing every
+          // source file in the package.
+          expect(
+            corpus.includes(fragment),
+            `the guide quotes "${label}", rendered from a template whose fragment ${fragment} is gone from src/`,
+          ).toBe(true);
         }
         return;
       }
-      expect(corpus).toContain(label);
+      expect(
+        corpus.includes(label),
+        `the guide quotes "${label}" and no screen under src/ shows it`,
+      ).toBe(true);
     });
   }
 });
