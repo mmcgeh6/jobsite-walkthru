@@ -18,6 +18,7 @@ import {
   sourceBitrateBytesPerSecond,
   targetDimensions,
   verdictFromCeiling,
+  verdictForRun,
   type Measurement,
   type Outcome,
   type ReportInput,
@@ -523,6 +524,52 @@ describe("verdictFromCeiling", () => {
   });
 });
 
+describe("verdictForRun: the ceiling alone is not enough", () => {
+  it("refuses a file the encode made BIGGER, however fast the phone is", () => {
+    // Reachable, not hypothetical: the 352x200 walkthrough stays 352x200 under
+    // the no-upscale rule and is then re-encoded at 4 Mbit/s, far above what it
+    // carries, so the output grows. A grown output cannot beat the original at
+    // ANY bandwidth, so no encoder speed can rescue it.
+    expect(
+      verdictForRun(500, { rawBytes: 14_333_283, encodedBytes: 20_000_000 }),
+    ).toBe("NOT_VIABLE");
+  });
+
+  it("refuses when the output exactly equals the input", () => {
+    expect(verdictForRun(500, { rawBytes: 1_000, encodedBytes: 1_000 })).toBe(
+      "NOT_VIABLE",
+    );
+  });
+
+  it("POSITIVE CONTROL: the same ceiling IS viable when the file shrank", () => {
+    // Without this, the two assertions above would pass against a function
+    // that returned NOT_VIABLE unconditionally.
+    expect(
+      verdictForRun(500, { rawBytes: 14_333_283, encodedBytes: 4_000_000 }),
+    ).toBe("VIABLE");
+  });
+
+  it("falls back to the ceiling when no file was measured", () => {
+    // A device that cannot decode the footage still measured its encoder, and
+    // that is the most that can be said.
+    expect(verdictForRun(500, null)).toBe("VIABLE");
+    expect(verdictForRun(1, null)).toBe("NOT_VIABLE");
+  });
+
+  it("falls back to the ceiling when nothing was encoded", () => {
+    expect(verdictForRun(500, { rawBytes: 100, encodedBytes: 0 })).toBe(
+      "VIABLE",
+    );
+  });
+
+  it("still honours the ceiling bands when the file did shrink", () => {
+    const shrank = { rawBytes: 100_000_000, encodedBytes: 10_000_000 };
+    expect(verdictForRun(5, shrank)).toBe("NOT_VIABLE");
+    expect(verdictForRun(25, shrank)).toBe("CAVEAT");
+    expect(verdictForRun(500, shrank)).toBe("VIABLE");
+  });
+});
+
 describe("bytesPerSecondToMbit", () => {
   it("converts using decimal megabits, as link speeds are quoted", () => {
     expect(bytesPerSecondToMbit(1_250_000)).toBeCloseTo(10, 6);
@@ -552,6 +599,7 @@ describe("formatReport", () => {
       webCodecsPresent: true,
       secureContext: true,
       encoder: { codec: "avc1.4D401F", label: "H.264 Main" },
+      ceilingEncoder: { codec: "avc1.4D401F", label: "H.264 Main" },
       setting: ENCODE_SETTINGS.a,
       frameFormat: "I420",
       file: {
@@ -562,6 +610,7 @@ describe("formatReport", () => {
       },
       measurement,
       ceilingBytesPerSecond: 3_000_000,
+      ceilingBytesPerSecondB: 2_000_000,
       ceilingEncodedBytes: 5_000_000,
       hiddenMs: 0,
       ...over,
@@ -575,7 +624,8 @@ describe("formatReport", () => {
       "VERDICT",
       "DEVICE",
       "WEBCODECS",
-      "ENCODER",
+      "ENCODER (file)",
+      "ENCODER (ceil)",
       "SETTING",
       "FRAME FORMAT",
       "RAW BYTES",
@@ -680,6 +730,37 @@ describe("formatReport", () => {
     expect(text).toContain("the phone said nothing");
   });
 
+  it("prints the second pinned policy, which used to be unreachable", () => {
+    // The settings docblock claimed both were measured while nothing in the app
+    // could reach the larger one at all.
+    const text = formatReport(input());
+    expect(text).toContain(`AT SETTING ${ENCODE_SETTINGS.b.name}`);
+    expect(text).toContain(String(ENCODE_SETTINGS.b.maxEdge));
+  });
+
+  it("attributes the ceiling's encoder separately from the file's", () => {
+    // The two passes probe at different shapes and can land on different
+    // codecs, so one field would credit the verdict to the wrong one.
+    const text = formatReport(
+      input({
+        encoder: { codec: "avc1.640028", label: "H.264 High" },
+        ceilingEncoder: { codec: "avc1.4D401F", label: "H.264 Main" },
+      }),
+    );
+    expect(text).toContain("ENCODER (file):  H.264 High");
+    expect(text).toContain("ENCODER (ceil):  H.264 Main");
+  });
+
+  it("does not print a stray unit when the ratio could not be computed", () => {
+    // The suffix sat outside the ternary, so a zero-byte run printed
+    // "not computedx" into the one block a tester pastes into a card.
+    const text = formatReport(
+      input({ measurement: { ...measurement, encodedBytes: 0 } }),
+    );
+    expect(text).toContain("RATIO:         not computed");
+    expect(text).not.toContain("not computedx");
+  });
+
   it("states that the encoded total is not an on-wire size", () => {
     const text = formatReport(input());
     expect(text).toContain("Not an on-wire size");
@@ -707,6 +788,7 @@ describe("formatReport", () => {
         file: null,
         measurement: null,
         ceilingBytesPerSecond: null,
+        ceilingBytesPerSecondB: null,
         ceilingEncodedBytes: null,
       }),
     );

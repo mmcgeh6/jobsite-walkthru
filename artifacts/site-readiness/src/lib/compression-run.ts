@@ -248,7 +248,28 @@ async function awaitQueueSpace(
   }
 }
 
-const microTask = () => Promise.resolve();
+/**
+ * Hand control back to the event loop, as a MACROTASK.
+ *
+ * This is the default because the microtask version silently disarms the
+ * backpressure above, and it did: one call site passed a real
+ * `setTimeout`-based yield and the other relied on the default, so the pass
+ * that ran against the client's actual footage, the one that matters, was the
+ * unbraked one.
+ *
+ * `Promise.resolve()` drains within the SAME task, and `encodeQueueSize` is
+ * decremented by the browser between tasks, so a loop awaiting it spins its
+ * whole guard budget without the queue ever moving and then submits anyway.
+ * That converts the guard from a bound into a delay and hands the instrument
+ * exactly the failure it exists to observe.
+ *
+ * Living here rather than at each call site is the point: a caller cannot
+ * forget it.
+ */
+const macroTask = () =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
 
 export type CeilingResult = {
   ceiling: Ceiling | null;
@@ -257,6 +278,20 @@ export type CeilingResult = {
   errored: boolean;
   flushRejected: boolean;
   frames: FrameLedger;
+  /**
+   * True when the screen went away during the benchmark with nothing being
+   * encoded, which makes its elapsed time include waiting that was not work.
+   *
+   * THE CEILING NEEDS THIS MORE THAN THE FILE PASS DOES, and an earlier version
+   * had it only on the file pass. The verdict rests entirely on this number, so
+   * a phone locking here inflates the elapsed time, lowers the measured
+   * throughput and can print NOT VIABLE about a device that is perfectly fast,
+   * with no refusal anywhere because the refusal only ever looked at the other
+   * pass. The page's own first instruction tells the tester to stop the screen
+   * locking, which is an admission that locking is expected.
+   */
+  hadUnproductiveHiddenTime: boolean;
+  hiddenMs: number;
 };
 
 /**
@@ -286,9 +321,31 @@ export async function runCeilingPass(
    * error rather than a quietly flattering result.
    */
   paint: (surface: SurfaceLike, index: number) => void,
-  yieldControl: () => Promise<void> = microTask,
+  yieldControl: () => Promise<void> = macroTask,
 ): Promise<CeilingResult> {
   const frames = new FrameLedger();
+  // The verdict is drawn from THIS pass, so its elapsed time has to exclude
+  // stretches where the screen was away and nothing was being encoded. Same
+  // ledger, same rule, same reason as the file pass.
+  const ledger = new VisibilityLedger(seams.now, seams.isHidden());
+  const unsubscribe = seams.onVisibilityChange((hidden) =>
+    ledger.setHidden(hidden),
+  );
+  const abandon = (over: Partial<CeilingResult> = {}): CeilingResult => {
+    ledger.finish();
+    unsubscribe();
+    return {
+      ceiling: null,
+      encoder: null,
+      frameFormat: null,
+      errored: false,
+      flushRejected: false,
+      frames,
+      hadUnproductiveHiddenTime: ledger.hadUnproductiveHiddenTime,
+      hiddenMs: ledger.hiddenMs,
+      ...over,
+    };
+  };
   // Square at the setting's long edge: no source to take a shape from, and the
   // pixel count is what the encoder's throughput actually responds to.
   const dims = targetDimensions(
@@ -297,14 +354,7 @@ export async function runCeilingPass(
     setting.maxEdge,
   );
   if (dims === null) {
-    return {
-      ceiling: null,
-      encoder: null,
-      frameFormat: null,
-      errored: true,
-      flushRejected: false,
-      frames,
-    };
+    return abandon({ errored: true });
   }
 
   const candidate = await pickEncoderConfig(
@@ -313,14 +363,7 @@ export async function runCeilingPass(
     setting.bitrate,
   );
   if (candidate === null) {
-    return {
-      ceiling: null,
-      encoder: null,
-      frameFormat: null,
-      errored: false,
-      flushRejected: false,
-      frames,
-    };
+    return abandon();
   }
 
   let encodedBytes = 0;
@@ -331,6 +374,7 @@ export async function runCeilingPass(
   const encoder = seams.createEncoder({
     onChunk: (byteLength) => {
       encodedBytes += byteLength;
+      ledger.noteChunk();
     },
     // The error callback is asynchronous and does NOT reject the awaited loop,
     // so it is latched and read afterwards. Left unlatched, a mid-pass encoder
@@ -342,7 +386,6 @@ export async function runCeilingPass(
   });
 
   const surface = seams.createSurface(dims);
-  const startedAt = seams.now();
 
   try {
     encoder.configure({
@@ -390,16 +433,26 @@ export async function runCeilingPass(
     } catch {
       // An encoder already torn down by its own error path. Nothing to add.
     }
+    ledger.finish();
+    unsubscribe();
   }
 
-  const elapsedMs = Math.max(0, seams.now() - startedAt);
+  // PRODUCTIVE time, not wall clock. A phone that locks mid-benchmark would
+  // otherwise report an encoder several times slower than it is, and the
+  // verdict is drawn from this number alone.
   return {
-    ceiling: { framesEncoded: frames.createdCount, elapsedMs, encodedBytes },
+    ceiling: {
+      framesEncoded: frames.createdCount,
+      elapsedMs: ledger.productiveMs,
+      encodedBytes,
+    },
     encoder: candidate,
     frameFormat,
     errored,
     flushRejected,
     frames,
+    hadUnproductiveHiddenTime: ledger.hadUnproductiveHiddenTime,
+    hiddenMs: ledger.hiddenMs,
   };
 }
 
@@ -476,7 +529,7 @@ export async function runFilePass(
   setting: EncodeSetting,
   rawBytes: number,
   onProgress: (framesEncoded: number, framesExpected: number) => void,
-  yieldControl: () => Promise<void> = microTask,
+  yieldControl: () => Promise<void> = macroTask,
 ): Promise<FilePassResult> {
   const frames = new FrameLedger();
   const ledger = new VisibilityLedger(seams.now, seams.isHidden());
@@ -574,7 +627,12 @@ export async function runFilePass(
       width: dims.width,
       height: dims.height,
       bitrate: setting.bitrate,
-      framerate: observedFps,
+      // NO framerate hint. It is optional, and at this point the real rate is
+      // not known: the observed value below is still the provisional 30 and is
+      // only corrected once frames start arriving, after configure has already
+      // run. Passing 30 here told the encoder's rate control the wrong thing
+      // for every source that is not 30fps, including the 15fps walkthrough in
+      // the corpus, and contradicted the provisional value's own docblock.
     });
 
     let index = 0;

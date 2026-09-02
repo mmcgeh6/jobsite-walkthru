@@ -488,6 +488,61 @@ describe("runCeilingPass", () => {
     expect(paint.calls).toEqual([0, 1, 2, 3, 4, 5, 6]);
   });
 
+  it("EXCLUDES hidden time from the ceiling, which the verdict rests on", async () => {
+    // The ceiling pass had no visibility ledger at all while being the only
+    // number the verdict reads, so a phone locking mid-benchmark inflated its
+    // elapsed time, lowered the measured throughput, and could print NOT
+    // VIABLE about a fast device with nothing refusing.
+    const ctx = fakeSeams();
+    const enc = fakeEncoder();
+    const ctx2 = fakeSeams({ encoder: enc });
+    // Lock the screen with nothing being encoded, part way through.
+    const paint = (_s: SurfaceLike, index: number) => {
+      if (index === 2) {
+        ctx2.fireVisibility(true);
+        ctx2.clock.advance(30_000);
+        ctx2.fireVisibility(false);
+      }
+    };
+    const result = await runCeilingPass(
+      ctx2.seams,
+      ENCODE_SETTINGS.a,
+      5,
+      paint,
+    );
+    expect(result.hadUnproductiveHiddenTime).toBe(true);
+    expect(result.hiddenMs).toBeGreaterThanOrEqual(30_000);
+    // The dead 30 seconds must not be in the number the throughput divides by.
+    expect(result.ceiling!.elapsedMs).toBeLessThan(30_000);
+    void ctx;
+  });
+
+  it("POSITIVE CONTROL: an unlocked ceiling reports no unproductive hidden time", async () => {
+    const { seams } = fakeSeams();
+    const result = await runCeilingPass(
+      seams,
+      ENCODE_SETTINGS.a,
+      5,
+      paintSpy(),
+    );
+    expect(result.hadUnproductiveHiddenTime).toBe(false);
+    expect(result.hiddenMs).toBe(0);
+  });
+
+  it("unsubscribes from visibility even when it accepts no encoder", async () => {
+    const ctx = fakeSeams({
+      isConfigSupported: vi.fn(async () => ({ supported: false })),
+    });
+    const result = await runCeilingPass(
+      ctx.seams,
+      ENCODE_SETTINGS.a,
+      5,
+      paintSpy(),
+    );
+    expect(result.ceiling).toBeNull();
+    expect(ctx.unsubscribeCount()).toBe(1);
+  });
+
   it("records the frame format it actually saw", async () => {
     const { seams } = fakeSeams();
     const result = await runCeilingPass(
@@ -665,6 +720,23 @@ describe("runFilePass", () => {
     );
     expect(result.errored).toBe(true);
     expect(enc.state.encoded).toBe(2);
+  });
+
+  it("does NOT assert a frame rate it has not observed", async () => {
+    // configure() ran before any frame arrived, so the only rate available was
+    // the provisional 30. Passing it told the encoder's rate control the wrong
+    // thing for every source that is not 30fps, including the 15fps file in
+    // the corpus, and contradicted the provisional value's own docblock.
+    const enc = fakeEncoder();
+    const configs: unknown[] = [];
+    enc.encoder.configure = (config: unknown) => {
+      configs.push(config);
+    };
+    const { seams } = fakeSeams({ encoder: enc });
+    const { source } = fakeSource(facts, times.slice(0, 4));
+    await runFilePass(seams, source, ENCODE_SETTINGS.a, 1, () => {});
+    expect(configs).toHaveLength(1);
+    expect(configs[0]).not.toHaveProperty("framerate");
   });
 
   it("keeps the 352x200 walkthrough at its own size", async () => {

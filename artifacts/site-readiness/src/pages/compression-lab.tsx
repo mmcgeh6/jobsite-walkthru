@@ -13,7 +13,7 @@ import {
   formatReport,
   frameCoverage,
   refusalReason,
-  verdictFromCeiling,
+  verdictForRun,
   type EncodeSetting,
   type Outcome,
   type ReportInput,
@@ -369,6 +369,19 @@ export default function CompressionLab() {
   const [support] = useState(probeSupport);
   const [recovered, setRecovered] = useState<Partial | null>(null);
   const progressRef = useRef({ framesEncoded: 0, framesExpected: 0, at: 0 });
+  /**
+   * Set SYNCHRONOUSLY, before the first await, and that is the whole point.
+   *
+   * `running` below is derived from state, and the first `setPhase` happens
+   * after `await requestWakeLock()`. On a browser that has the wake lock, that
+   * await is a real permission-shaped call, so both the guard and the
+   * pointer-events class kept reading "not running" for its whole duration. A
+   * second tap in that window started a concurrent pair of passes competing
+   * for the same encoder. On a phone, tapping again a button that has not
+   * visibly changed is the expected thing to do.
+   */
+  const inFlight = useRef(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const running = phase.kind === "ceiling" || phase.kind === "file";
 
   useEffect(() => {
@@ -416,7 +429,8 @@ export default function CompressionLab() {
 
   const measure = useCallback(
     async (setting: EncodeSetting) => {
-      if (!file || running) return;
+      if (!file || running || inFlight.current) return;
+      inFlight.current = true;
       clearPartial();
       setRecovered(null);
       setCopied(false);
@@ -425,14 +439,20 @@ export default function CompressionLab() {
 
       try {
         setPhase({ kind: "ceiling" });
+        // Both pinned policies, because the benchmark is a fixed frame count
+        // and costs seconds. The file pass below runs at setting A only, since
+        // that one costs the length of the video and there is one run to spend.
         const ceilingRun = await runCeilingPass(
           seams,
           setting,
           CEILING_FRAME_COUNT,
           paintSynthetic,
-          async () => {
-            await new Promise((r) => window.setTimeout(r, 0));
-          },
+        );
+        const ceilingRunB = await runCeilingPass(
+          seams,
+          ENCODE_SETTINGS.b,
+          CEILING_FRAME_COUNT,
+          paintSynthetic,
         );
 
         setPhase({ kind: "file", framesEncoded: 0, framesExpected: 0 });
@@ -467,9 +487,24 @@ export default function CompressionLab() {
           ? "This phone could not decode the video at all, which is itself an answer."
           : refusalReason({
               coverage,
-              hadUnproductiveHiddenTime: filePass.hadUnproductiveHiddenTime,
-              encoderErrored: filePass.errored || ceilingRun.errored,
-              flushRejected: filePass.flushRejected || ceilingRun.flushRejected,
+              // The CEILING's hidden time counts too, and leaving it out was a
+              // real hole: the verdict is drawn from that pass alone, so a
+              // screen locking during it lowered the measured throughput and
+              // could print NOT VIABLE with nothing refusing, because the
+              // refusal only ever looked at the file pass.
+              hadUnproductiveHiddenTime:
+                filePass.hadUnproductiveHiddenTime ||
+                ceilingRun.hadUnproductiveHiddenTime ||
+                ceilingRunB.hadUnproductiveHiddenTime,
+              // All three passes, same as the hidden-time check above. An
+              // errored second ceiling would otherwise print its number with
+              // nothing saying it was short.
+              encoderErrored:
+                filePass.errored || ceilingRun.errored || ceilingRunB.errored,
+              flushRejected:
+                filePass.flushRejected ||
+                ceilingRun.flushRejected ||
+                ceilingRunB.flushRejected,
             });
 
         const ceilingBytesPerSecond =
@@ -483,12 +518,27 @@ export default function CompressionLab() {
               })
             : null;
 
+        const ceilingBytesPerSecondB =
+          ceilingRunB.ceiling && filePass.measurement
+            ? ceilingCrossoverBytesPerSecond(ceilingRunB.ceiling, {
+                rawBytes: filePass.measurement.rawBytes,
+                durationSeconds: filePass.measurement.durationSeconds,
+                sourceFps:
+                  filePass.measurement.framesExpected /
+                  Math.max(1, filePass.measurement.durationSeconds),
+              })
+            : null;
+
         const outcome: Outcome =
           refusal === null
             ? {
                 status: "VALID",
-                verdict: verdictFromCeiling(
+                // Gated on the measured file as well as the ceiling: a fast
+                // encoder cannot rescue an encode that made the file bigger,
+                // which is reachable on the smallest walkthrough in the set.
+                verdict: verdictForRun(
                   bytesPerSecondToMbit(ceilingBytesPerSecond),
+                  filePass.measurement,
                 ),
               }
             : {
@@ -502,7 +552,8 @@ export default function CompressionLab() {
           userAgent: navigator.userAgent,
           webCodecsPresent: support.webCodecs,
           secureContext: support.secure,
-          encoder: filePass.encoder ?? ceilingRun.encoder,
+          encoder: filePass.encoder,
+          ceilingEncoder: ceilingRun.encoder,
           setting,
           frameFormat: filePass.frameFormat ?? ceilingRun.frameFormat,
           file: {
@@ -513,6 +564,7 @@ export default function CompressionLab() {
           },
           measurement: filePass.measurement,
           ceilingBytesPerSecond,
+          ceilingBytesPerSecondB,
           ceilingEncodedBytes: ceilingRun.ceiling?.encodedBytes ?? null,
           hiddenMs: filePass.hiddenMs,
         };
@@ -544,6 +596,7 @@ export default function CompressionLab() {
         });
       } finally {
         wakeLock.release();
+        inFlight.current = false;
       }
     },
     [file, running, support],
@@ -560,10 +613,24 @@ export default function CompressionLab() {
     // Built already, and written inside the gesture: iOS refuses a clipboard
     // write that arrives after an await.
     if (!report) return;
+    if (!navigator.clipboard) {
+      setCopyFailed(true);
+      return;
+    }
     void navigator.clipboard
-      ?.writeText(report)
-      .then(() => setCopied(true))
-      .catch(() => setCopied(false));
+      .writeText(report)
+      .then(() => {
+        setCopied(true);
+        setCopyFailed(false);
+      })
+      // Without a visible signal the button simply looks inert, and the tester
+      // has no way to know the text is still sitting there to be selected by
+      // hand. The box below is always rendered precisely so this path is a
+      // detour rather than a dead end.
+      .catch(() => {
+        setCopied(false);
+        setCopyFailed(true);
+      });
   }, [report]);
 
   const blocked = !support.webCodecs
@@ -576,7 +643,7 @@ export default function CompressionLab() {
 
   return (
     <Layout>
-      <main className="container mx-auto px-4 md:px-8 py-6 max-w-xl">
+      <div className="container mx-auto px-4 md:px-8 py-6 max-w-xl">
         <h1 className="text-2xl font-semibold tracking-tight uppercase flex items-center gap-2">
           <Gauge className="w-6 h-6 shrink-0" aria-hidden="true" />
           Compression check
@@ -802,7 +869,7 @@ export default function CompressionLab() {
           Diagnostic page. It will be removed once the question it answers is
           settled.
         </p>
-      </main>
+      </div>
     </Layout>
   );
 }

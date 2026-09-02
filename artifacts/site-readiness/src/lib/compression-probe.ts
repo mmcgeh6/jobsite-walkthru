@@ -75,8 +75,14 @@ export type EncoderCandidate = { codec: string; label: string };
  *
  * Before this was pinned the encoded size was a free parameter, which made the
  * whole verdict a function of an unwritten choice: any answer could be produced
- * by picking a bitrate. Both are measured and both are reported. Setting A is
- * the one the decision rule reads.
+ * by picking a bitrate.
+ *
+ * WHAT IS ACTUALLY MEASURED AT EACH, because an earlier version of this comment
+ * claimed both were measured in full while nothing in the app could reach B at
+ * all. The CEILING runs at both, since it is a fixed frame count and costs
+ * seconds. The FILE pass runs at A only, since it costs the length of the video
+ * and the tester has one run on a real device. So B answers "is the encoder
+ * fast enough at the larger policy" and A answers everything else.
  */
 export const ENCODE_SETTINGS = {
   a: { name: "A", maxEdge: 1280, bitrate: 4_000_000, keyframeIntervalMs: 2000 },
@@ -460,6 +466,39 @@ export function verdictFromCeiling(
   return "CAVEAT";
 }
 
+/**
+ * The verdict a whole run supports: the ceiling band, floored by whether the
+ * encode actually made the file smaller.
+ *
+ * THE CEILING ALONE IS NOT ENOUGH, and reading it alone was a real defect. The
+ * crossover asks whether the device is fast enough; it does not ask whether
+ * there are any bytes to save. Those come apart on a file already smaller than
+ * the target bitrate would produce, which is not hypothetical: the 352x200
+ * walkthrough in the corpus stays 352x200 by the no-upscale rule and is then
+ * re-encoded at 4 Mbit/s, far above what it carries, so the output GROWS.
+ *
+ * When the output is at least as large as the input, uploading it cannot beat
+ * uploading the original at ANY bandwidth, so no encoder speed can rescue it
+ * and the honest answer is NOT VIABLE however fast the phone turned out to be.
+ * Without this the page could print VIABLE, whose band is documented as
+ * "compression wins on essentially any mobile link", about a file compression
+ * makes bigger.
+ *
+ * A run with no file measurement (the device could not decode it) falls back to
+ * the ceiling alone, which is the most that can be said.
+ */
+export function verdictForRun(
+  ceilingMbit: number | null,
+  measurement: Pick<Measurement, "rawBytes" | "encodedBytes"> | null,
+): Exclude<DecisionVerdict, "REFUSED"> {
+  const fromCeiling = verdictFromCeiling(ceilingMbit);
+  if (measurement === null) return fromCeiling;
+  if (!Number.isFinite(measurement.encodedBytes)) return fromCeiling;
+  if (measurement.encodedBytes <= 0) return fromCeiling;
+  if (measurement.encodedBytes >= measurement.rawBytes) return "NOT_VIABLE";
+  return fromCeiling;
+}
+
 export function bytesPerSecondToMbit(value: number | null): number | null {
   if (value === null || !Number.isFinite(value)) return null;
   return (value * BITS_PER_BYTE) / BITS_PER_MEGABIT;
@@ -495,13 +534,26 @@ export type ReportInput = {
   userAgent: string;
   webCodecsPresent: boolean;
   secureContext: boolean;
+  /** The encoder the FILE pass accepted. May differ from the ceiling's. */
   encoder: EncoderCandidate | null;
+  /**
+   * The encoder the CEILING pass accepted, reported separately.
+   *
+   * The two passes probe at different shapes, a square at the setting's long
+   * edge against a source-shaped frame, and the candidate list is walked per
+   * call, so a device whose support depends on shape can legitimately land on
+   * different codecs. Collapsing them into one field attributed the file pass's
+   * encoder to a verdict computed from the ceiling's.
+   */
+  ceilingEncoder: EncoderCandidate | null;
   setting: EncodeSetting;
   frameFormat: string | null;
   file: PickedFileFacts | null;
   measurement: Measurement | null;
   /** Ceiling pass, bytes per second, from the synthetic no-decode benchmark. */
   ceilingBytesPerSecond: number | null;
+  /** The same benchmark at the larger pinned policy, for comparison only. */
+  ceilingBytesPerSecondB: number | null;
   /** Ceiling pass encoded output, for the record. */
   ceilingEncodedBytes: number | null;
   hiddenMs: number;
@@ -550,7 +602,10 @@ export function formatReport(input: ReportInput): string {
   );
   lines.push(`SECURE CONTEXT:  ${input.secureContext ? "yes" : "NO"}`);
   lines.push(
-    `ENCODER:         ${input.encoder ? `${input.encoder.label} (${input.encoder.codec})` : "none accepted"}`,
+    `ENCODER (file):  ${input.encoder ? `${input.encoder.label} (${input.encoder.codec})` : "none accepted"}`,
+  );
+  lines.push(
+    `ENCODER (ceil):  ${input.ceilingEncoder ? `${input.ceilingEncoder.label} (${input.ceilingEncoder.codec})` : "none accepted"}`,
   );
   lines.push(
     `SETTING:         ${input.setting.name}, long edge ${input.setting.maxEdge}, ${input.setting.bitrate / 1_000_000} Mbit/s`,
@@ -578,6 +633,9 @@ export function formatReport(input: ReportInput): string {
   lines.push(
     `  CEILING BYTES: ${input.ceilingEncodedBytes === null ? "not measured" : String(input.ceilingEncodedBytes)}`,
   );
+  lines.push(
+    `  AT SETTING ${ENCODE_SETTINGS.b.name}:  ${formatMbit(input.ceilingBytesPerSecondB)} (${ENCODE_SETTINGS.b.maxEdge} long edge, ${ENCODE_SETTINGS.b.bitrate / 1_000_000} Mbit/s)`,
+  );
   lines.push("  This is the fastest this device could go under any design, so");
   lines.push("  it is the only number a NOT VIABLE verdict may rest on.");
   lines.push("");
@@ -596,7 +654,7 @@ export function formatReport(input: ReportInput): string {
     );
     lines.push("   while raw is a whole QuickTime file. Not an on-wire size.)");
     lines.push(
-      `  RATIO:         ${measurement.encodedBytes > 0 ? (measurement.rawBytes / measurement.encodedBytes).toFixed(2) : "not computed"}x`,
+      `  RATIO:         ${measurement.encodedBytes > 0 ? `${(measurement.rawBytes / measurement.encodedBytes).toFixed(2)}x` : "not computed"}`,
     );
     lines.push(
       `  PRODUCTIVE:    ${(measurement.transcodeMs / 1000).toFixed(1)} s`,
