@@ -51,5 +51,27 @@ export const sessionsTable = pgTable(
   (table) => [index("sessions_user_id_idx").on(table.userId)],
 );
 
+// One-time password reset grants. The emailed token is random and opaque; only
+// its SHA-256 hash is stored, the same way session tokens are, so a database
+// leak hands nobody a live reset link.
+//
+// Single use is enforced by the UPDATE that redeems it rather than by a read:
+// `used_at IS NULL` lives in the WHERE, so two redemptions of one token cannot
+// both find it unused. A refusal that a row can decide belongs in the query.
+export const passwordResetTokensTable = pgTable(
+  "password_reset_tokens",
+  {
+    tokenHash: text("token_hash").primaryKey(),
+    userId: integer("user_id")
+      .notNull()
+      .references(() => usersTable.id, { onDelete: "cascade" }),
+    expiresAt: timestamp("expires_at").notNull(),
+    usedAt: timestamp("used_at"),
+    createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
+  },
+  (table) => [index("password_reset_tokens_user_id_idx").on(table.userId)],
+);
+
 export type User = typeof usersTable.$inferSelect;
 export type Session = typeof sessionsTable.$inferSelect;
+export type PasswordResetToken = typeof passwordResetTokensTable.$inferSelect;

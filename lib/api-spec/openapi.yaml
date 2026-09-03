@@ -426,7 +426,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.24.0
+  version: 0.25.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -547,6 +547,75 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
           description: Too many login attempts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/forgot-password:
+    post:
+      operationId: requestPasswordReset
+      tags: [auth]
+      summary: Ask for a password reset link
+      description: >-
+        Answers identically for an address that has an account and one that does
+        not, so it cannot be used to find out who has an account. A deployment
+        with no delivery configured refuses every address alike, for the same
+        reason.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForgotPasswordInput"
+      responses:
+        "202":
+          description: Accepted, whether or not the address has an account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          description: Missing or malformed address
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Too many reset requests for this account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Reset delivery is not configured on this deployment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/reset-password:
+    post:
+      operationId: resetPassword
+      tags: [auth]
+      summary: Set a new password using a reset link
+      description: >-
+        Redeems a one-time token, sets the new password and signs the account
+        out everywhere, in one transaction. A token that is expired, unknown or
+        already used is refused the same way.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResetPasswordInput"
+      responses:
+        "204":
+          description: Password changed and every session ended
+        "400":
+          description: The token is expired, unknown or used, or the password is too short
           content:
             application/json:
               schema:
@@ -2763,6 +2832,35 @@ components:
       required:
         - email
         - password
+
+    ForgotPasswordInput:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+      required:
+        - email
+
+    ResetPasswordInput:
+      type: object
+      properties:
+        token:
+          type: string
+        password:
+          type: string
+          minLength: 12
+      required:
+        - token
+        - password
+
+    MessageResponse:
+      type: object
+      properties:
+        message:
+          type: string
+      required:
+        - message
 
     AuthUser:
       type: object

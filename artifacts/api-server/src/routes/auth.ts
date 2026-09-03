@@ -1,7 +1,12 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
-import { db, usersTable, sessionsTable } from "@workspace/db";
-import { eq } from "drizzle-orm";
+import {
+  db,
+  usersTable,
+  sessionsTable,
+  passwordResetTokensTable,
+} from "@workspace/db";
+import { and, eq, gt, isNull } from "drizzle-orm";
 import {
   SESSION_COOKIE,
   SESSION_TTL_MS,
@@ -11,7 +16,9 @@ import {
   hashToken,
   sessionCookieOptions,
   readCookie,
+  hashPassword,
 } from "../lib/auth";
+import { resolveResetDelivery, resetLinkBase } from "../lib/reset-delivery";
 import { requireAuth } from "../middlewares/require-auth";
 
 const router = Router();
@@ -165,6 +172,193 @@ router.post("/logout", async (req: Request, res: Response) => {
 // GET /api/auth/me — current user; powers the frontend auth guard.
 router.get("/me", requireAuth, (req: Request, res: Response) => {
   res.json({ user: req.user });
+});
+
+// --- Password reset -------------------------------------------------------
+//
+// Both routes are deliberately uninformative. `/forgot-password` answers the
+// same way for an address with an account and one without, and a deployment
+// with no delivery configured refuses EVERY address rather than only the
+// unknown ones, so neither the armed nor the disarmed state can be used to
+// find out who has an account.
+
+// An hour is long enough for somebody to walk back to a signal and short
+// enough that a link left in an inbox stops working the same day.
+const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
+// bcrypt reads only the first 72 bytes, so the ceiling is generous rather than
+// meaningful. The floor is a real policy choice and it applies only to
+// passwords set through this route.
+const MIN_NEW_PASSWORD_LENGTH = 12;
+
+const forgotSchema = z.object({
+  email: z.string().trim().min(1).max(254).email(),
+});
+
+const resetSchema = z.object({
+  token: z.string().min(1).max(256),
+  password: z.string().min(MIN_NEW_PASSWORD_LENGTH).max(256),
+});
+
+// Reset requests are throttled per account for the same reason sign in is:
+// behind the proxy every request shares one address, so an address key would
+// let one person lock everyone out.
+const RESET_MAX_REQUESTS = 5;
+const RESET_WINDOW_MS = 60 * 60 * 1000;
+const resetRequests = new Map<string, { count: number; resetAt: number }>();
+
+function resetThrottled(email: string): boolean {
+  const entry = resetRequests.get(email);
+  if (!entry) return false;
+  if (Date.now() > entry.resetAt) {
+    resetRequests.delete(email);
+    return false;
+  }
+  return entry.count >= RESET_MAX_REQUESTS;
+}
+
+function recordResetRequest(email: string): void {
+  const now = Date.now();
+  const entry = resetRequests.get(email);
+  if (entry && now <= entry.resetAt) {
+    entry.count += 1;
+    return;
+  }
+  if (resetRequests.size >= MAX_TRACKED) {
+    for (const [key, e] of resetRequests) {
+      if (now > e.resetAt) resetRequests.delete(key);
+    }
+  }
+  resetRequests.set(email, { count: 1, resetAt: now + RESET_WINDOW_MS });
+}
+
+// POST /api/auth/forgot-password
+router.post("/forgot-password", async (req: Request, res: Response) => {
+  const parsed = forgotSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "A valid email address is required" });
+    return;
+  }
+  const email = parsed.data.email.toLowerCase();
+
+  const delivery = resolveResetDelivery(req.log);
+  const base = resetLinkBase();
+  if (!delivery || !base) {
+    // Answered for every address, known or not. See the header above.
+    res.status(503).json({
+      error:
+        "Password reset is not available yet. Ask your administrator to reset it for you.",
+    });
+    return;
+  }
+
+  if (resetThrottled(email)) {
+    res
+      .status(429)
+      .json({ error: "Too many reset requests. Try again later." });
+    return;
+  }
+  recordResetRequest(email);
+
+  try {
+    const [user] = await db
+      .select({ id: usersTable.id })
+      .from(usersTable)
+      .where(eq(usersTable.email, email))
+      .limit(1);
+
+    if (user) {
+      const token = newSessionToken();
+      await db.insert(passwordResetTokensTable).values({
+        tokenHash: hashToken(token),
+        userId: user.id,
+        expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
+      });
+      await delivery.send(email, `${base}/reset-password?token=${token}`);
+    }
+
+    // Identical for a known and an unknown address, and identical whether or
+    // not delivery threw: a send failure must not become an account oracle.
+    res.status(202).json({
+      message: "If that address has an account, a reset link is on its way.",
+    });
+  } catch (err) {
+    req.log.error({ err }, "Password reset request failed");
+    res.status(202).json({
+      message: "If that address has an account, a reset link is on its way.",
+    });
+  }
+});
+
+// POST /api/auth/reset-password
+router.post("/reset-password", async (req: Request, res: Response) => {
+  const parsed = resetSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: `Choose a new password of at least ${MIN_NEW_PASSWORD_LENGTH} characters.`,
+    });
+    return;
+  }
+  const { token, password } = parsed.data;
+
+  try {
+    // Hash before opening the transaction. bcrypt at cost 12 is deliberately
+    // slow and there is no reason to hold a pool client while it runs.
+    const passwordHash = await hashPassword(password);
+    const now = new Date();
+
+    const outcome = await db.transaction(async (tx) => {
+      // Redeeming IS the check. `used_at IS NULL` and the expiry live in the
+      // WHERE, so two redemptions of one token cannot both succeed and a
+      // read-then-write window never exists.
+      const redeemed = await tx
+        .update(passwordResetTokensTable)
+        .set({ usedAt: now })
+        .where(
+          and(
+            eq(passwordResetTokensTable.tokenHash, hashToken(token)),
+            isNull(passwordResetTokensTable.usedAt),
+            gt(passwordResetTokensTable.expiresAt, now),
+          ),
+        )
+        .returning({ userId: passwordResetTokensTable.userId });
+
+      if (redeemed.length === 0) return "invalid" as const;
+
+      const updated = await tx
+        .update(usersTable)
+        .set({ passwordHash })
+        .where(eq(usersTable.id, redeemed[0].userId))
+        .returning({ id: usersTable.id });
+
+      // The account can be gone between the grant and the redemption. Throwing
+      // rather than returning is deliberate: a return COMMITS, which would mark
+      // the token spent for a password change that never happened.
+      if (updated.length === 0) {
+        throw new Error("The account for this reset no longer exists");
+      }
+
+      // A password change that leaves live cookies working is not a password
+      // change. Any session a sign in mints during this change is refused
+      // separately, by the credential fence in require-auth.
+      await tx
+        .delete(sessionsTable)
+        .where(eq(sessionsTable.userId, redeemed[0].userId));
+
+      return "reset" as const;
+    });
+
+    if (outcome === "invalid") {
+      res.status(400).json({
+        error: "That reset link has expired or has already been used.",
+      });
+      return;
+    }
+
+    res.status(204).end();
+  } catch (err) {
+    req.log.error({ err }, "Password reset failed");
+    res.status(500).json({ error: "Password reset failed" });
+  }
 });
 
 export default router;

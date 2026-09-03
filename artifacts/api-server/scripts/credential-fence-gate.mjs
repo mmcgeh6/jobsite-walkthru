@@ -299,6 +299,128 @@ section(
   is("credential_fingerprint is nullable", rows[0]?.is_nullable, "YES");
 }
 
+// The reset route's redemption, copied. Section 0 guards the copy.
+const REDEEM = `
+  update password_reset_tokens
+     set used_at = $2
+   where token_hash = $1
+     and used_at is null
+     and expires_at > $2
+  returning user_id
+`;
+
+section("7. a reset token is single use, and the WHERE is what enforces it");
+{
+  const {
+    rows: [user],
+  } = await db.query("select id from users limit 1");
+  const soon = new Date(Date.now() + 3_600_000).toISOString();
+  await db.query(
+    "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
+    ["reset-token-hash", user.id, soon],
+  );
+
+  const first = await db.query(REDEEM, [
+    "reset-token-hash",
+    new Date().toISOString(),
+  ]);
+  is("the first redemption matches the grant", first.rows.length, 1);
+
+  // Nothing was read and then written: the second attempt fails on the same
+  // statement, so two redemptions racing cannot both succeed.
+  const second = await db.query(REDEEM, [
+    "reset-token-hash",
+    new Date().toISOString(),
+  ]);
+  is("the second redemption matches nothing", second.rows.length, 0);
+}
+
+section("8. an expired token is refused by that same statement");
+{
+  const {
+    rows: [user],
+  } = await db.query("select id from users limit 1");
+  const past = new Date(Date.now() - 1000).toISOString();
+  await db.query(
+    "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
+    ["expired-token-hash", user.id, past],
+  );
+
+  const r = await db.query(REDEEM, [
+    "expired-token-hash",
+    new Date().toISOString(),
+  ]);
+  is("an expired grant matches nothing", r.rows.length, 0);
+
+  const {
+    rows: [row],
+  } = await db.query(
+    "select used_at from password_reset_tokens where token_hash = $1",
+    ["expired-token-hash"],
+  );
+  is("and it was not marked used by the attempt", row.used_at, null);
+}
+
+section(
+  "9. a reset ends every session for that account, and only that account",
+);
+{
+  const {
+    rows: [user],
+  } = await db.query("select id from users limit 1");
+  await db.query(
+    "insert into users (email, name, password_hash) values ($1,$2,$3)",
+    ["other@tmeco.com", "Somebody Else", OLD_HASH],
+  );
+  const {
+    rows: [other],
+  } = await db.query("select id from users where email = $1", [
+    "other@tmeco.com",
+  ]);
+
+  await db.query("delete from sessions");
+  for (const [tokenHash, ownerId] of [
+    ["s-mine-1", user.id],
+    ["s-mine-2", user.id],
+    ["s-theirs", other.id],
+  ]) {
+    await db.query(
+      "insert into sessions (token_hash, user_id, expires_at, credential_fingerprint) values ($1,$2,$3,$4)",
+      [tokenHash, ownerId, FUTURE, fingerprint(OLD_HASH)],
+    );
+  }
+
+  await db.query("delete from sessions where user_id = $1", [user.id]);
+
+  const { rows } = await db.query(
+    "select token_hash from sessions order by token_hash",
+  );
+  is("only the other account's session survives", rows.length, 1);
+  is("and it is the right one", rows[0].token_hash, "s-theirs");
+}
+
+section("10. removing an account takes its outstanding grants with it");
+{
+  // The grant references users ON DELETE CASCADE. Without that a removed
+  // account leaves a live reset token pointing at an id that can be reissued.
+  const {
+    rows: [other],
+  } = await db.query("select id from users where email = $1", [
+    "other@tmeco.com",
+  ]);
+  await db.query(
+    "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
+    ["doomed-token", other.id, FUTURE],
+  );
+  await db.query("delete from users where id = $1", [other.id]);
+
+  const { rows } = await db.query(
+    "select 1 from password_reset_tokens where token_hash = $1",
+    ["doomed-token"],
+  );
+  is("the grant went with the account", rows.length, 0);
+}
+
 await db.close();
 
 console.log(`\n${checks} checks, ${failures} failures`);
