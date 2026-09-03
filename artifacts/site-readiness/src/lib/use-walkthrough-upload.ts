@@ -1,0 +1,200 @@
+import { useCallback, useRef, useState } from "react";
+import { useMutation, type UseMutationOptions } from "@tanstack/react-query";
+import { ApiError, type ReportJobAccepted } from "@workspace/api-client-react";
+import {
+  uploadWalkthrough,
+  percentOf,
+  UploadFileUnavailableError,
+  UploadTransportError,
+  type WalkthroughUploadInput,
+} from "./upload-walkthrough";
+
+/**
+ * The upload's whole state machine, out of `home.tsx` on purpose.
+ *
+ * That component is already 900 lines and renders the picker, the dropzone, the
+ * protocol box and several queries. Nine states, an abort controller, an
+ * attempt token, a raw byte ref and a throttled percentage scattered through it
+ * as loose `useState` calls is how the interactions between them stop being
+ * reviewable. Here they are one object with one set of transitions, and the
+ * states can be driven in a test without mounting the page.
+ */
+
+export type UploadFailure =
+  /** Bytes were still unsent, so no job can exist. Retrying is provably safe. */
+  | { kind: "incomplete"; percent: number | null }
+  /**
+   * The body was fully sent and the answer was lost. A job may exist, and
+   * nothing in the app can delete a queued one, so this can never be presented
+   * as safe.
+   */
+  | { kind: "receipt-unknown" }
+  /** The server answered and refused, with its own sentence. */
+  | { kind: "refused"; message: string }
+  /** The session is gone. Retrying the same 300MB earns another 401. */
+  | { kind: "unauthorized" }
+  /** The browser could not read the file, or the request could not start. */
+  | { kind: "file-unavailable" };
+
+export type UploadState =
+  | { status: "idle" }
+  /** Sent, but the transport has reported nothing yet. */
+  | { status: "starting" }
+  | { status: "sending"; percent: number | null; totalBytes: number | null }
+  /** Every byte is gone; the server has not answered. */
+  | { status: "finishing" }
+  | { status: "stopped" }
+  | { status: "failed"; failure: UploadFailure };
+
+const GENERIC_REFUSAL = "The upload could not be queued.";
+
+/**
+ * Exported so a test can read it, the way `login.tsx` exports its own.
+ *
+ * `networkMode: "always"` is the load bearing part and NO component test can
+ * observe it, because jsdom reports `navigator.onLine` as true for ever. Under
+ * the default `"online"` React Query PAUSES a mutation while the browser
+ * believes itself offline: the screen shows an upload in progress, no XHR
+ * exists, so Stop aborts a controller nothing is listening to, and reconnecting
+ * fires the upload later, on its own. On a jobsite that is the normal case, not
+ * the edge one.
+ */
+export const walkthroughUploadMutationOptions: Pick<
+  UseMutationOptions,
+  "networkMode" | "retry"
+> = {
+  networkMode: "always",
+  // A 300MB body is not something to send again on the client's behalf without
+  // being asked. Retrying is a control on the screen, deliberately.
+  retry: false,
+};
+
+function classify(error: unknown, bodyFullySent: boolean): UploadFailure {
+  if (error instanceof UploadFileUnavailableError) {
+    return { kind: "file-unavailable" };
+  }
+  if (error instanceof ApiError) {
+    if (error.status === 401) return { kind: "unauthorized" };
+    const data = error.data as { error?: string } | string | null;
+    const message =
+      data && typeof data === "object" && typeof data.error === "string"
+        ? data.error
+        : GENERIC_REFUSAL;
+    return { kind: "refused", message };
+  }
+  if (error instanceof UploadTransportError) {
+    return error.bodyFullySent
+      ? { kind: "receipt-unknown" }
+      : {
+          kind: "incomplete",
+          percent: percentOf(error.bytesSent, error.bytesTotal),
+        };
+  }
+  // FAILS CLOSED. An error shape nothing recognised, after a body that was
+  // fully sent, is exactly the case that may have created a job. Only a known
+  // incomplete transfer is ever called safe.
+  return bodyFullySent
+    ? { kind: "receipt-unknown" }
+    : { kind: "incomplete", percent: null };
+}
+
+export function useWalkthroughUpload(options: {
+  onAccepted: (job: ReportJobAccepted) => void;
+}) {
+  const { onAccepted } = options;
+  const [state, setState] = useState<UploadState>({ status: "idle" });
+
+  const controllerRef = useRef<AbortController | null>(null);
+  // Fences EVERY async continuation, not just the transport's handlers: a
+  // mutation callback, a progress event and a cleanup can all land after the
+  // person has started a second attempt. A handler whose token is stale returns
+  // without touching anything.
+  const attemptRef = useRef(0);
+  // The raw counts the classification reads. Deliberately NOT the rendered
+  // percentage: that is floored and throttled, and a rounded 99.6% would read
+  // as a completed body and warn about a duplicate that cannot exist.
+  const bodyFullySentRef = useRef(false);
+
+  const mutation = useMutation({
+    ...walkthroughUploadMutationOptions,
+    mutationFn: (input: WalkthroughUploadInput) => {
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      const attempt = attemptRef.current;
+      bodyFullySentRef.current = false;
+      return uploadWalkthrough(input, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          if (attempt !== attemptRef.current) return;
+          if (progress.phase === "finishing") {
+            bodyFullySentRef.current = true;
+            setState({ status: "finishing" });
+            return;
+          }
+          setState((previous) => {
+            // Throttled to whole percent: `onprogress` fires many times a
+            // second and this re-renders a large page. The upper bound over an
+            // entire upload is 100 renders instead of thousands.
+            if (
+              previous.status === "sending" &&
+              previous.percent === progress.percent
+            ) {
+              return previous;
+            }
+            return {
+              status: "sending",
+              percent: progress.percent,
+              totalBytes: progress.total,
+            };
+          });
+        },
+      });
+    },
+    onSuccess: (job, _input, _ctx) => {
+      setState({ status: "idle" });
+      onAccepted(job);
+    },
+    onError: (error) => {
+      // An AbortError is an ORDINARY mutation failure here: React Query does not
+      // treat a rejected promise as a cancellation whatever it rejects with. So
+      // the stop path is mapped explicitly rather than hoped for, and it must
+      // never paint the failure panel.
+      if (error instanceof Error && error.name === "AbortError") {
+        setState({ status: "stopped" });
+        return;
+      }
+      setState({
+        status: "failed",
+        failure: classify(error, bodyFullySentRef.current),
+      });
+    },
+  });
+
+  const start = useCallback(
+    (input: WalkthroughUploadInput) => {
+      attemptRef.current += 1;
+      setState({ status: "starting" });
+      mutation.mutate(input);
+    },
+    [mutation],
+  );
+
+  const stop = useCallback(() => {
+    // The token moves FIRST, so anything already in flight for the old attempt
+    // is stale before the abort event can arrive.
+    attemptRef.current += 1;
+    controllerRef.current?.abort();
+  }, []);
+
+  const reset = useCallback(() => {
+    attemptRef.current += 1;
+    setState({ status: "idle" });
+  }, []);
+
+  const isBusy =
+    state.status === "starting" ||
+    state.status === "sending" ||
+    state.status === "finishing";
+
+  return { state, start, stop, reset, isBusy };
+}

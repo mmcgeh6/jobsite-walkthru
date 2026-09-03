@@ -11,7 +11,9 @@ import {
 } from "./upload-walkthrough";
 
 const video = () =>
-  new File([new Uint8Array(10)], "walkthrough.mov", { type: "video/quicktime" });
+  new File([new Uint8Array(10)], "walkthrough.mov", {
+    type: "video/quicktime",
+  });
 
 describe("percentOf", () => {
   it("floors rather than rounding", () => {
@@ -262,7 +264,10 @@ describe("uploadWalkthrough", () => {
     const original = globalThis.XMLHttpRequest;
     class Throwing extends (original as unknown as { new (): XMLHttpRequest }) {
       send() {
-        throw new DOMException("The operation is insecure", "InvalidStateError");
+        throw new DOMException(
+          "The operation is insecure",
+          "InvalidStateError",
+        );
       }
     }
     vi.stubGlobal("XMLHttpRequest", Throwing);

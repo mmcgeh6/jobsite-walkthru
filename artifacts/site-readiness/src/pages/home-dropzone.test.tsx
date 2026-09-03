@@ -12,6 +12,7 @@ import { Toaster } from "@/components/ui/toaster";
 import {
   renderWithClient,
   stubFetch,
+  stubXhr,
   jsonResponse,
   type FetchStub,
 } from "@/test/utils";
@@ -830,6 +831,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
    */
   it("is cleared by the form reset that a finished upload runs", async () => {
     stubAll();
+    const xhr = stubXhr();
     const user = userEvent.setup();
     renderWithClient(
       <>
@@ -853,6 +855,12 @@ describe("the refusal a PM has to act on after leaving the app", () => {
       await screen.findByRole("option", { name: /Cypress Wood/i }),
     );
     await user.click(screen.getByRole("button", { name: /generate report/i }));
+
+    // The upload is XHR now, so the test has to answer it. Waiting for the
+    // instance first: `mutate` is async, and responding before the request
+    // exists would assert against a page that never started one.
+    await waitFor(() => expect(xhr.instances).toHaveLength(1));
+    xhr.last().respond(202, { job_id: 1, status: "queued" });
 
     // The form clears itself on success, and the panel has to go with it.
     await waitFor(
