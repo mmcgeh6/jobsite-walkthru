@@ -6,6 +6,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
+import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { errorHandler } from "../middlewares/error-handler";
 
 /**
@@ -236,10 +237,21 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
  */
 describe("the size limit multer actually enforces", () => {
   const TINY_LIMIT = 8;
+  // One directory for the block, removed after it. Creating one per call is
+  // what the rest of this file already avoids: the accepted case makes multer
+  // write its upload into dest, so a per-call temp dir leaves a directory and
+  // a file behind on every run, local and CI alike.
+  let sizeGateDir = "";
+  beforeAll(() => {
+    sizeGateDir = fs.mkdtempSync(path.join(os.tmpdir(), "tme-size-gate-"));
+  });
+  afterAll(() => {
+    fs.rmSync(sizeGateDir, { recursive: true, force: true });
+  });
 
   function appAtTinyLimit() {
     const upload = multer({
-      dest: fs.mkdtempSync(path.join(os.tmpdir(), "tme-size-gate-")),
+      dest: sizeGateDir,
       limits: { fileSize: TINY_LIMIT },
     });
     const app = express();
@@ -277,7 +289,11 @@ describe("the size limit multer actually enforces", () => {
       });
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/upload limit$/);
+    // Identity with the shared constant, not a shape match. `/upload limit$/`
+    // is satisfied by the PHOTO refusal too, so it would pass against a handler
+    // that answered the wrong one, and it would pass against a retyped copy
+    // that had drifted from what the upload screen shows.
+    expect(res.body.error).toBe(OVERSIZED_WALKTHROUGH_MESSAGE);
   });
 
   it("takes a file one byte under the limit", async () => {

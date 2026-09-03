@@ -1446,3 +1446,31 @@ It ships disarmed, like `ORPHAN_SWEEP_DELETE`: without
 and removes nothing. An armed pass also refuses a retention below 30 days,
 while a disarmed one accepts any value, which is what makes the rehearsal
 exercisable without waiting a year.
+
+<a id="size-is-judged-separately-from-type"></a>
+
+## Size is judged separately from type, and the comparison is `>=`
+
+`isOversizedWalkthrough` lives in `lib/video-upload` beside the type rule but is
+NOT part of `isAcceptableVideoUpload`, because that predicate is also what the
+API's `fileFilter` and `compression-lab.tsx` ask, and the lab exists to measure
+exactly the oversized walkthroughs the upload screen refuses. Folding size in
+looks like tidying and would disable the instrument.
+
+It compares `>=`, not `>`, and the reason is on the far end: busboy emits
+`limit` when a part's accumulated size EQUALS the configured `fileSize`
+(`multipart.js:476`), so the server refuses a file of exactly the ceiling.
+Written `>`, the browser would pass that one file, upload it in full over
+jobsite cellular, and have it refused on arrival, which is the whole failure the
+client-side check removes. multer is caret-ranged and busboy is transitive, so
+the boundary is proved rather than documented: the two cases in
+`reports-video-upload-gate.test.ts` drive a real multer at an eight-byte limit
+and are the only thing that goes red if a bump moves it.
+
+The ceiling is now also a client-side REFUSAL rather than only a hint, and that
+adds one deploy-order consequence. `deploy.yml` ships the API first and the
+static site second, so if the ceiling is ever RAISED there is a window where the
+new API accepts a larger file and a still-cached bundle refuses it. It fails
+closed and heals itself when the bundle updates, so it is a note rather than a
+defect, but before this the client had no ceiling of its own and could not
+disagree in that direction.

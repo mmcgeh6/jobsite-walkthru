@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   GENERIC_MIME_TYPES,
   MAX_WALKTHROUGH_BYTES,
@@ -356,5 +357,32 @@ describe("OVERSIZED_WALKTHROUGH_MESSAGE", () => {
    */
   it("carries no terminal punctuation, because the screen adds its own", () => {
     expect(OVERSIZED_WALKTHROUGH_MESSAGE).not.toMatch(/[.!]$/);
+  });
+});
+
+describe("the refusal sentence is written once, not retyped", () => {
+  /**
+   * The property the shared constant exists for, and the only thing that pins
+   * it.
+   *
+   * Every assertion elsewhere compares TEXT: the error handler's test retypes
+   * the sentence, and so does the upload screen's. All of them stay green if
+   * somebody inlines the template back into either consumer, and the API's
+   * refusal and the screen's refusal can then drift apart in silence the next
+   * time the ceiling is retuned.
+   *
+   * A source rule is the instrument, so it reads the file and says so: the
+   * positive control below fails if the read returned nothing, which is how a
+   * scan like this otherwise passes by scanning air.
+   */
+  it("error-handler.ts imports the constant rather than building the sentence", () => {
+    const src = readFileSync(
+      new URL("../middlewares/error-handler.ts", import.meta.url),
+      "utf8",
+    );
+    // Positive control: prove the scan is reading the file it thinks it is.
+    expect(src).toContain("LIMIT_FILE_SIZE");
+    expect(src).toContain("OVERSIZED_WALKTHROUGH_MESSAGE");
+    expect(src).not.toMatch(/Video exceeds the \$\{/);
   });
 });

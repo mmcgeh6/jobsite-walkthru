@@ -52,7 +52,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useQueryClient, keepPreviousData } from "@tanstack/react-query";
 
 export function Home() {
-  const { toast } = useToast();
+  const { toast, dismiss } = useToast();
   const queryClient = useQueryClient();
 
   const [file, setFile] = useState<File | null>(null);
@@ -68,15 +68,29 @@ export function Home() {
   // how much to cut. A wrong file TYPE is recovered without leaving the page,
   // so that refusal keeps its toast.
   //
-  // `nonce` is the element key. Picking the same oversized file twice writes
-  // identical state, React bails out of the re-render, and role="alert"
-  // announces on insertion or content change rather than on an identical
-  // write, so the second tap would produce nothing visible or audible.
+  // `nonce` is the element key, and it exists for the second tap. Picking the
+  // same oversized file twice renders byte-identical content, so React reuses
+  // the existing node and mutates nothing, and role="alert" announces on
+  // insertion or content change rather than on an identical write: the PM taps,
+  // picks their video, and the app appears not to have noticed. A new key
+  // remounts the element, which is what announces again.
+  //
+  // NOT React bailing out of the render, which an earlier version of this
+  // comment claimed: `setRefusedForSize` is always called with a fresh object,
+  // so Object.is never holds and the render always runs. The reuse is in the
+  // DOM diff, not in the state compare.
+  //
+  // A COUNTER, not a clock. Date.now() has millisecond resolution, so two
+  // writes inside one millisecond produce the same key and reintroduce the
+  // exact silence this field removes. That is rare between two picker round
+  // trips and routine inside jsdom, which would make the test for it flaky.
+  const refusalCount = useRef(0);
   const [refusedForSize, setRefusedForSize] = useState<{
     name: string;
     bytes: number;
     nonce: number;
   } | null>(null);
+  const refusalPanelRef = useRef<HTMLDivElement>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -224,10 +238,17 @@ export function Home() {
       // set `value`, so asserting it is empty afterwards would pass with this
       // line deleted. The browser gate is where re-picking is real.
       if (isOversizedWalkthrough(candidate.size)) {
+        // The wrong-type refusal is a toast with Radix's 5000ms default, so
+        // without this a .mkv refused four seconds ago is still on screen when
+        // this panel mounts, and the PM reads two refusals about two different
+        // files at once. The clear at the top of this function guards the other
+        // direction; this guards THIS one.
+        dismiss();
+        refusalCount.current += 1;
         setRefusedForSize({
           name: candidate.name,
           bytes: candidate.size,
-          nonce: Date.now(),
+          nonce: refusalCount.current,
         });
         return false;
       }
@@ -235,7 +256,7 @@ export function Home() {
       setFile(candidate);
       return true;
     },
-    [toast],
+    [toast, dismiss],
   );
 
   const handleDrop = useCallback(
@@ -270,6 +291,17 @@ export function Home() {
   // This used to be reachable only by tapping the clear button; queueing now
   // clears the form on every successful upload, which puts it on the main path
   // (re-uploading the same walkthrough after picking the wrong project).
+  // The panel sits under a min-h-[300px] dropzone, so on a phone a PM who had
+  // scrolled before tapping can get no visible change when the picker returns,
+  // which reads as a dead control on the only path a walkthrough enters the
+  // product. Focus is deliberately NOT moved: the refusal path disarms the
+  // focus restore so the chooser keeps it, and role="alert" already speaks.
+  // Keyed on the nonce so a second refusal scrolls again.
+  useEffect(() => {
+    if (!refusedForSize) return;
+    refusalPanelRef.current?.scrollIntoView({ block: "nearest" });
+  }, [refusedForSize]);
+
   const clearSelectedFile = () => {
     // Armed here because Remove File lives inside the chosen-file container
     // and unmounts itself by running this. Focus therefore has nowhere to go.
@@ -600,6 +632,7 @@ export function Home() {
                       // state would otherwise re-render to nothing and the
                       // second tap would look like a dead control.
                       key={refusedForSize.nonce}
+                      ref={refusalPanelRef}
                       // `alert`, not a polite region: the PM has just tapped and
                       // is waiting for a verdict, and this one has to interrupt
                       // rather than queue.
@@ -622,7 +655,15 @@ export function Home() {
                           is wrong with it. The verdict cannot be truncated;
                           the name can.
                         */}
-                        <p className="font-bold text-sm">
+                        {/*
+                          text-base, not text-sm, for the two lines that are
+                          instructions. This is read outdoors in daylight, and
+                          the copy deciding whether a walkthrough gets uploaded
+                          should not be smaller than the copy explaining the
+                          product two elements up. The filename and the size
+                          stay small: they are reference, not instruction.
+                        */}
+                        <p className="font-bold text-base">
                           This video is too large to upload
                         </p>
                         <p
@@ -656,7 +697,15 @@ export function Home() {
                         saying that would be recommending data loss in the
                         product's own voice.
                       */}
-                        <p className="text-sm">
+                        <p
+                          // Its own hook, because the browser gate measures the
+                          // contrast of THIS sentence. Selecting it by position
+                          // would silently move that measurement to a different
+                          // line the day a fifth one is added, and still report
+                          // a pass.
+                          data-testid="oversized-refusal-recovery"
+                          className="text-base"
+                        >
                           Trim it in your camera roll and choose it again.
                           Whatever you trim is not in the report.
                         </p>

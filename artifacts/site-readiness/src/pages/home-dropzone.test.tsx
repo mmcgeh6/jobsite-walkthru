@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
@@ -783,6 +785,85 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     );
   });
 
+  /**
+   * The mirror of the case above, and the direction that was NOT guarded.
+   *
+   * The clear at the top of acceptVideoFile stops a size panel outliving a
+   * later type refusal. Nothing stopped the reverse: the type refusal is a
+   * toast with Radix's 5000ms default, so a .mkv refused four seconds ago is
+   * still on screen when the panel mounts, and the PM reads two refusals about
+   * two different files at once. That is the same failure, and it needed its
+   * own dismiss and its own test.
+   */
+  it("does not leave a wrong-type toast beside a later size refusal", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [textFile()]);
+    expect(await screen.findByText(/invalid file type/i)).toBeInTheDocument();
+
+    dropFiles(dropzoneButton(), [
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+    await screen.findByTestId("oversized-refusal");
+
+    await waitFor(() =>
+      expect(screen.queryByText(/invalid file type/i)).not.toBeInTheDocument(),
+    );
+  });
+
+  /**
+   * The OTHER half of clearSelectedFile, which its docblock claimed and no
+   * test drove.
+   *
+   * That function is shared by Remove File and by the form clear a finished
+   * upload runs. Only the first was exercised, so replacing the shared call in
+   * the success path with an inline setFile(null) would leave a stale panel
+   * beside an empty dropzone with nothing red. A docblock naming a defect is
+   * not a test for it.
+   */
+  it("is cleared by the form reset that a finished upload runs", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [videoFile()]);
+    const chosen = await screen.findByText("walkthrough.mp4");
+    dropFiles(chosen.closest("[data-dropzone='chosen']")!, [
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+    await screen.findByTestId("oversized-refusal");
+
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(
+      await screen.findByRole("option", { name: /Cypress Wood/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /generate report/i }));
+
+    // The form clears itself on success, and the panel has to go with it.
+    await waitFor(
+      () =>
+        expect(
+          screen.queryByTestId("oversized-refusal"),
+        ).not.toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+  });
+
   it("is announced, so a PM using a screen reader hears the verdict", async () => {
     stubAll();
     renderWithClient(<Home />);
@@ -791,5 +872,27 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
 
     expect(await screen.findByRole("alert")).toBe(oversizedRefusal());
+  });
+});
+
+describe("the upload screen does not retype the API's refusal", () => {
+  /**
+   * The frontend half of the same property. Every other assertion in this file
+   * compares rendered text, which stays green if the sentence is inlined here
+   * and drifts from what the API returns.
+   */
+  it("home.tsx imports the shared sentence", () => {
+    // Resolved from the package root rather than from import.meta.url: under
+    // the jsdom environment this file runs in, that URL carries no file
+    // scheme and new URL() throws. The existence assertion below is what
+    // stops a wrong path passing as an empty scan.
+    const src = readFileSync(
+      path.resolve(process.cwd(), "src/pages/home.tsx"),
+      "utf8",
+    );
+    // Positive control: this is the file, and it is the refusal path.
+    expect(src).toContain("oversized-refusal");
+    expect(src).toContain("OVERSIZED_WALKTHROUGH_MESSAGE");
+    expect(src).not.toMatch(/Video exceeds the \$\{/);
   });
 });
