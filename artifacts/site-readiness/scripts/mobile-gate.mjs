@@ -5957,8 +5957,15 @@ guideChecks: {
     page,
     'nav[aria-label="Sections"] li:first-child a',
   ).catch(() => null);
+  // NAMED FOR WHAT IT MEASURES, which is the section index and not the body
+  // copy below it. The four constraints above rule the body out: its bullets
+  // sit below the fold. And `furthest` keeps the sample most distant from the
+  // ground, so a muted token sharing the box with a foreground one could not
+  // trip this even if it were in range. What it does prove is that the page
+  // paints real glyphs in a real typeface at a real contrast, which is the
+  // failure a stylesheet regression produces.
   check(
-    "the guide's body text is legible",
+    "the guide's section index is legible",
     guideContrast !== null && guideContrast >= LABEL_FLOOR,
     guideContrast === null
       ? "(not measured)"
