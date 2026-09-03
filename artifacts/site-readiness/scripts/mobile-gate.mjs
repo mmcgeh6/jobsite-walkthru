@@ -146,15 +146,25 @@ const LABEL_FLOOR = 4.5;
  *
  * Returns null when there is no link to measure, so the caller reports "no link
  * to measure" rather than a number it did not take.
+ *
+ * THE SELECTOR IS A PARAMETER, and it stays defaulted to the screen this was
+ * written for. The recovery screen a thrown render paints carries two controls
+ * of its own, on a tinted ground, and the press overlay that closed the gap to
+ * 4.00 on an outline control is the same overlay there. Measuring them with a
+ * second copy of this scan is how the two error screens drifted apart in the
+ * first place.
  */
-async function measurePressedWayBack(target) {
+async function measurePressedWayBack(
+  target,
+  selector = '[data-error-panel="back"]',
+) {
   const cdp = await target.context().newCDPSession(target);
   await cdp.send("DOM.enable");
   await cdp.send("CSS.enable");
   const { root } = await cdp.send("DOM.getDocument");
   const { nodeId } = await cdp.send("DOM.querySelector", {
     nodeId: root.nodeId,
-    selector: '[data-error-panel="back"]',
+    selector,
   });
   if (!nodeId) {
     await cdp.detach();
@@ -178,22 +188,20 @@ async function measurePressedWayBack(target) {
       .send("CSS.getPlatformFontsForNode", { nodeId })
       .then((r) => r.fonts)
       .catch(() => null);
-    recordPaintedFace("app", '[data-error-panel="back"] pressed', backFonts);
-    // 6% across is inside the 16px padding on a control ~199px wide, so it is
-    // the pressed surface rather than any glyph.
-    const fill = await pixelAt(target, '[data-error-panel="back"]', 0.06, 0.5);
+    recordPaintedFace("app", `${selector} pressed`, backFonts);
+    // 6% across is inside the horizontal padding on every control this is
+    // pointed at (~199px wide on the two error screens, ~306px on the recovery
+    // panel), so it is the pressed surface rather than any glyph. Both labels
+    // are centred, which is what keeps a wider control safe here rather than
+    // luckier.
+    const fill = await pixelAt(target, selector, 0.06, 0.5);
     const fillLum = relLum(fill);
     let label = fill;
     let best = 0;
     for (let i = 0; i <= 24; i++) {
       // 0.12 to 0.88 keeps the scan clear of the padding at both ends.
       const xFrac = 0.12 + (0.76 * i) / 24;
-      const sample = await pixelAt(
-        target,
-        '[data-error-panel="back"]',
-        xFrac,
-        0.5,
-      );
+      const sample = await pixelAt(target, selector, xFrac, 0.5);
       const distance = Math.abs(relLum(sample) - fillLum);
       if (distance > best) {
         best = distance;
@@ -3768,6 +3776,204 @@ check(
   await sessionPage.close();
 }
 
+// ─── The screen for a render that THREW ────────────────────────────────────
+//
+// The recovery panel, reached through the diagnostic route that throws on
+// purpose. Same shape as the session panel above: a full page replacement with
+// nothing else on screen, so the 44px floors, the separation between two
+// stacked controls, whether it fits a 390px phone, and whether either label
+// survives a press are all layout questions jsdom cannot answer.
+//
+// THE CONSOLE ERROR IS EXPECTED HERE, and it is handled by scope rather than by
+// switching anything off. The run-wide console collector is attached to the
+// primary page only, and the context-level listeners installed with the font
+// snapshot cover responses and requests, never console output, so a deliberate
+// crash on a page of its own reaches no existing assertion. Rather than leave
+// that as silence, this page carries its own collector and asserts that the
+// only thing it logged is the throw that was asked for, the same way the sign
+// in section asserts its two deliberate 401s. Nothing about console checking
+// elsewhere in the run is relaxed.
+//
+// REACHING THE SECOND STATE TAKES A SECOND TRIGGER, not a second press of
+// Retry, and that was measured rather than assumed. Retry resets the boundary,
+// which unmounts the subtree and mounts it fresh, so the probe comes back
+// unarmed and the screen genuinely recovers. The panel counts consecutive
+// failures of the SAME fault, so the terminal state is reached by throwing the
+// same error again, which is exactly what a deterministic crash does on its
+// own.
+{
+  const crashPage = await ctx.newPage();
+  const crashLogs = [];
+  crashPage.on(
+    "console",
+    (m) => m.type() === "error" && crashLogs.push(m.text()),
+  );
+  crashPage.on("pageerror", (e) => crashLogs.push(String(e)));
+
+  // The route is behind the auth gate, so the probe has to answer before the
+  // screen under test exists at all.
+  await crashPage.route("**/api/**", (route) =>
+    new URL(route.request().url()).pathname === "/api/auth/me"
+      ? route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            user: { id: 8, email: "qa@example.test", name: "Dana Cruz" },
+          }),
+        })
+      : route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: "{}",
+        }),
+  );
+
+  const trigger = crashPage.locator('[data-crash-probe="trigger"]');
+  const crashBox = crashPage.locator('[data-crash-panel="box"]');
+  const crashRetry = crashPage.locator('[data-crash-panel="retry"]');
+  const crashBack = crashPage.locator('[data-crash-panel="back"]');
+
+  await crashPage.goto(`${base}/lab/crash`, { waitUntil: "domcontentloaded" });
+  await trigger.waitFor({ state: "visible", timeout: 15000 });
+  await trigger.click();
+  await crashBox.waitFor({ state: "visible", timeout: 15000 });
+  await crashPage.screenshot({ path: `${OUT}/24b-crash-recovery.png` });
+
+  const controlBoxes = [];
+  for (const [label, locator] of [
+    ["Try again", crashRetry],
+    ["Back to dashboard", crashBack],
+  ]) {
+    const box = await locator.boundingBox();
+    controlBoxes.push(box);
+    check(
+      `the recovery panel's ${label} is a real touch target on screen`,
+      Boolean(
+        box &&
+        box.height >= MIN_TOUCH_TARGET_PX - SUBPIXEL_TOLERANCE_PX &&
+        box.width >= MIN_TOUCH_TARGET_PX &&
+        box.x >= 0 &&
+        box.x + box.width <= VIEWPORT.width &&
+        box.y + box.height <= VIEWPORT.height,
+      ),
+      box
+        ? `(${box.width.toFixed(2)}x${box.height.toFixed(2)} at x=${box.x.toFixed(0)}, bottom y=${(box.y + box.height).toFixed(0)} of ${VIEWPORT.height})`
+        : "(not found)",
+    );
+  }
+
+  // Height is not what stops the adjacent mis-tap; pitch is. These two sit one
+  // above the other and are the only controls on screen, so a thumb aiming at
+  // the way out with the retry directly above it is the whole risk.
+  const [retryBox, backBox] = controlBoxes;
+  const controlGap =
+    retryBox && backBox ? backBox.y - (retryBox.y + retryBox.height) : NaN;
+  check(
+    "the recovery panel's two controls are separated",
+    controlGap >= MIN_ROW_GAP_PX,
+    `(${Number.isNaN(controlGap) ? "no box" : controlGap.toFixed(0)}px between them)`,
+  );
+
+  const panelBox = await crashBox.boundingBox();
+  check(
+    "the recovery panel itself fits across the screen",
+    Boolean(
+      panelBox &&
+      panelBox.x >= 0 &&
+      panelBox.x + panelBox.width <= VIEWPORT.width,
+    ),
+    panelBox
+      ? `(${panelBox.width.toFixed(0)}px at x=${panelBox.x.toFixed(0)} of ${VIEWPORT.width})`
+      : "(not found)",
+  );
+  check(
+    "the recovery panel does not push the page sideways",
+    !(await crashPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The same scan the two error screens use, against the same floor. Both
+  // controls, because both carry their own surface on a tinted ground and the
+  // press overlay is what closed an outline control to 4.00 once already.
+  for (const [label, selector] of [
+    ["Try again", '[data-crash-panel="retry"]'],
+    ["Back to dashboard", '[data-crash-panel="back"]'],
+  ]) {
+    const pressed = await measurePressedWayBack(crashPage, selector);
+    check(
+      `the recovery panel's ${label} stays readable while it is pressed`,
+      pressed !== null && pressed >= LABEL_FLOOR,
+      pressed === null
+        ? "(no control to measure)"
+        : `contrast ${pressed.toFixed(3)} (floor ${LABEL_FLOOR})`,
+    );
+  }
+
+  // Retry really recovers, which is what makes the second trigger below the
+  // honest way to reach the terminal state rather than an arbitrary extra step.
+  await crashRetry.click();
+  await trigger.waitFor({ state: "visible", timeout: 15000 });
+  check(
+    "Try again puts the screen back rather than leaving the panel up",
+    (await crashBox.count()) === 0,
+    `(${await crashBox.count()} panel(s) left on screen)`,
+  );
+
+  await trigger.click();
+  await crashBox.waitFor({ state: "visible", timeout: 15000 });
+  await crashPage.screenshot({ path: `${OUT}/24c-crash-exhausted.png` });
+
+  check(
+    "a second failure of the same fault takes the retry away",
+    (await crashRetry.count()) === 0,
+    `(${await crashRetry.count()} retry control(s) still on screen)`,
+  );
+  const exhaustedBack = await crashBack.boundingBox().catch(() => null);
+  check(
+    "and leaves the way out on screen at the touch floor",
+    Boolean(
+      exhaustedBack &&
+      exhaustedBack.height >= MIN_TOUCH_TARGET_PX - SUBPIXEL_TOLERANCE_PX &&
+      exhaustedBack.width >= MIN_TOUCH_TARGET_PX &&
+      exhaustedBack.x >= 0 &&
+      exhaustedBack.x + exhaustedBack.width <= VIEWPORT.width &&
+      exhaustedBack.y + exhaustedBack.height <= VIEWPORT.height,
+    ),
+    exhaustedBack
+      ? `(${exhaustedBack.width.toFixed(2)}x${exhaustedBack.height.toFixed(2)} at x=${exhaustedBack.x.toFixed(0)}, bottom y=${(exhaustedBack.y + exhaustedBack.height).toFixed(0)} of ${VIEWPORT.height})`
+      : "(not found)",
+  );
+  // MEASURED AGAIN, not carried over from above. The way out changes its
+  // variant in this state, so it is a different fill under the same press, and
+  // the earlier number says nothing about it.
+  const exhaustedPressed = await measurePressedWayBack(
+    crashPage,
+    '[data-crash-panel="back"]',
+  );
+  check(
+    "and it is still readable while it is pressed",
+    exhaustedPressed !== null && exhaustedPressed >= LABEL_FLOOR,
+    exhaustedPressed === null
+      ? "(no control to measure)"
+      : `contrast ${exhaustedPressed.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+
+  // Both halves are needed. `every` on an empty array is true, so on its own
+  // the second half passes on a run where the throw never happened and the
+  // panel came from somewhere else entirely.
+  check(
+    "the crash screen logs the deliberate throw and nothing else",
+    crashLogs.length > 0 &&
+      crashLogs.every((t) => /Deliberate crash probe/.test(t)),
+    crashLogs.length
+      ? `(${crashLogs.length} logged, all naming the probe)`
+      : "(nothing was logged at all, so nothing threw)",
+  );
+
+  await crashPage.close();
+}
+
 // ─── The screen for a URL this app does not serve ──────────────────────────
 //
 // FOUND BY OPENING IT. Every other section here was written against a surface
@@ -6124,7 +6330,7 @@ check(
 // same `>= 1` weakness one size up.
 const bySurface = (name) =>
   paintedFaces.filter((f) => f.surface === name).length;
-const APP_PAGE_FLOOR = 7;
+const APP_PAGE_FLOOR = 10;
 const HARNESS_FLOOR = 30;
 check(
   `glyphs were sampled on both surfaces (app ${bySurface("app")}, harness ${bySurface("harness")})`,
