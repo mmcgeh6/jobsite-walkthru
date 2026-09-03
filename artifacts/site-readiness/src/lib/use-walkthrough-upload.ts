@@ -159,7 +159,15 @@ export function useWalkthroughUpload(options: {
       // treat a rejected promise as a cancellation whatever it rejects with. So
       // the stop path is mapped explicitly rather than hoped for, and it must
       // never paint the failure panel.
-      if (error instanceof Error && error.name === "AbortError") {
+      // Checked by NAME alone, never `instanceof Error`. A cancellation
+      // rejects with a `DOMException`, and `DOMException` is not an instance of
+      // `Error` in jsdom while it IS one in a browser. An `instanceof` guard
+      // therefore passes in production and fails in the suite, or the reverse
+      // on another runtime, and what it does when it fails is paint the failure
+      // panel for an upload the person stopped on purpose. Measured, not
+      // assumed: jsdom 30 reports `instanceof Error` false for
+      // `new DOMException("Aborted", "AbortError")`.
+      if ((error as { name?: string })?.name === "AbortError") {
         setState({ status: "stopped" });
         return;
       }

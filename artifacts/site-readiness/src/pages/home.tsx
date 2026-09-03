@@ -180,8 +180,11 @@ export function Home() {
       // panel is not a toast: the PM may have pocketed the phone for the whole
       // upload, and Radix closes a toast after five seconds. Cleared by the
       // next pick, like every other panel here.
-      setLastAccepted(true);
+      // AFTER the clear, not before: `clearSelectedFile` resets this flag too,
+      // so setting it first meant the success statement was switched on and
+      // then immediately off by the next line, and nothing was ever shown.
       clearSelectedFile();
+      setLastAccepted(true);
       setProject(null);
       // Wake the panel immediately instead of waiting for its next poll: it
       // only polls while something is active, and this is what makes

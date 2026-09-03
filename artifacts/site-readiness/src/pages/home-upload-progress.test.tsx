@@ -1,0 +1,405 @@
+import { describe, it, expect } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Home } from "./home";
+import { Toaster } from "@/components/ui/toaster";
+import {
+  renderWithClient,
+  stubFetch,
+  stubXhr,
+  jsonResponse,
+  type FetchStub,
+  type XhrStub,
+} from "@/test/utils";
+
+/**
+ * What a project manager sees while a walkthrough is going up, and afterwards.
+ *
+ * Everything here is driven through the XHR double rather than through
+ * `stubFetch`, because the walkthrough upload is the one request in the product
+ * that does not use `fetch`. A test on this screen that reaches for the fetch
+ * stub is asserting nothing about the upload, silently.
+ */
+
+const CURRENT_USER = { id: 3, email: "pm@texasmetal.test", name: "Dana Cruz" };
+
+function stubAll(): FetchStub {
+  return stubFetch((url) => {
+    if (url.startsWith("/api/auth/me"))
+      return jsonResponse({ user: CURRENT_USER });
+    if (url.startsWith("/api/projects"))
+      return jsonResponse([
+        { id: 4, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+        { id: 9, name: "Baytown Shell", created_at: "2026-07-02" },
+      ]);
+    if (url.startsWith("/api/reports/owners"))
+      return jsonResponse({ owners: [], has_unowned: false });
+    if (url.startsWith("/api/reports/stats"))
+      return jsonResponse({ total: 0, ready: 0, needs_attention: 0 });
+    return jsonResponse([]);
+  });
+}
+
+const videoFile = (name = "walkthrough.mp4") =>
+  new File([new Uint8Array(64)], name, { type: "video/mp4" });
+
+const fileInput = (): HTMLInputElement => {
+  const el = document.querySelector('input[type="file"]');
+  if (!el) throw new Error("no file input rendered");
+  return el as HTMLInputElement;
+};
+
+const generateButton = () =>
+  screen.getByRole("button", { name: /generate report|uploading|finishing/i });
+
+/** Attach a video, pick a jobsite, and press Generate. */
+async function startUpload(
+  user: ReturnType<typeof userEvent.setup>,
+  { project = /Cypress Wood/i } = {},
+) {
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: /choose or drag a video here/i }),
+    ).toBeTruthy(),
+  );
+  await user.upload(fileInput(), videoFile());
+  await screen.findByText("walkthrough.mp4");
+
+  const picker = document.querySelector("#project-picker");
+  if (!picker) throw new Error("no project picker rendered");
+  await user.click(picker);
+  await user.click(await screen.findByRole("option", { name: project }));
+  await user.click(generateButton());
+}
+
+/** Render WITHOUT a Toaster on purpose; see the individual tests. */
+function renderBare() {
+  renderWithClient(<Home />);
+}
+
+async function firstRequest(xhr: XhrStub) {
+  await waitFor(() => expect(xhr.instances.length).toBeGreaterThan(0));
+  return xhr.last();
+}
+
+describe("while the walkthrough is going up", () => {
+  it("says it is starting before the transport has reported anything", async () => {
+    // Without this state the screen sits at 0% on a weak link, which is the
+    // frozen spinner it replaced with a number attached.
+    stubAll();
+    stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    expect(await screen.findByText(/starting the upload/i)).toBeTruthy();
+  });
+
+  it("shows a percentage that moves with the bytes reported", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+
+    request.uploadProgress(2500, 10000);
+    expect(await screen.findByText(/uploading… 25%/i)).toBeTruthy();
+
+    request.uploadProgress(6200, 10000);
+    expect(await screen.findByText(/uploading… 62%/i)).toBeTruthy();
+
+    const bar = screen.getByRole("progressbar");
+    // Not decoration: the vendored Progress consumed `value` for its transform
+    // and never forwarded it to the Radix root, so the bar animated correctly
+    // and announced nothing. This assertion is what caught it.
+    expect(bar).toHaveAttribute("aria-valuenow", "62");
+    expect(bar).toHaveAccessibleName(/upload progress/i);
+  });
+
+  it("shows no bar and no number when the total is unknown", async () => {
+    // A bar that cannot move is worse than no bar: the vendored Progress with
+    // no value paints an empty motionless track, which reads as frozen.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).uploadProgress(2500, null);
+
+    expect(await screen.findByText(/percentage unavailable/i)).toBeTruthy();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText(/NaN/)).toBeNull();
+  });
+
+  it("stops claiming a percentage once the body is gone, and removes the stop control", async () => {
+    // 100% is not done, and a control that cannot do what it says is worse
+    // than no control: nothing on this device can cancel receipt.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+
+    request.uploadProgress(9000, 10000);
+    expect(screen.getByRole("button", { name: /stop upload/i })).toBeTruthy();
+
+    request.uploadComplete();
+    expect(await screen.findByText(/confirming receipt/i)).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /stop upload/i })).toBeNull(),
+    );
+  });
+
+  it("says it is uploading, not analysing, on the button itself", async () => {
+    // The button said "Analyzing Site Data" while the line under it said
+    // "Uploading the video". Both were on screen at once.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).uploadProgress(10, 100);
+
+    await waitFor(() =>
+      expect(screen.queryByText(/analyzing site data/i)).toBeNull(),
+    );
+    expect(generateButton()).toHaveAccessibleName(/uploading/i);
+  });
+
+  it("does not render Remove File, rather than rendering it switched off", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    expect(await screen.findByRole("button", { name: /choose or drag/i }));
+    await startUpload(user);
+    (await firstRequest(xhr)).uploadProgress(10, 100);
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /remove file/i })).toBeNull(),
+    );
+  });
+
+  it("hides the Analysis Protocol box, which is height between the file and the button", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    // Present and readable while idle: it explains what the product will do.
+    await waitFor(() =>
+      expect(screen.getByText(/analysis protocol/i)).toBeVisible(),
+    );
+    await startUpload(user);
+    (await firstRequest(xhr)).uploadProgress(10, 100);
+    await waitFor(() =>
+      expect(screen.getByText(/analysis protocol/i)).not.toBeVisible(),
+    );
+  });
+});
+
+describe("stopping an upload", () => {
+  it("aborts the request and says so, with the video still attached", async () => {
+    // Cancelling used to show nothing, on the reasoning that the PM knows what
+    // they did. On a bad link a screen that simply stops moving cannot be told
+    // apart from one that froze.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(3000, 10000);
+
+    await user.click(screen.getByRole("button", { name: /stop upload/i }));
+
+    expect(request.aborted).toBe(true);
+    expect(await screen.findByTestId("upload-stopped")).toBeTruthy();
+    // Still attached: the whole point is not having to pick it again.
+    expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
+    // A stop is not a failure.
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+  });
+
+  it("does not let a stopped attempt paint over the one started after it", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const first = await firstRequest(xhr);
+    await user.click(screen.getByRole("button", { name: /stop upload/i }));
+    await screen.findByTestId("upload-stopped");
+
+    await user.click(generateButton());
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+
+    // The first attempt's late event must not repaint the second one's state.
+    expect(() => first.uploadProgress(9999, 10000)).toThrow(/already finished/);
+    expect(screen.queryByText(/uploading… 99%/i)).toBeNull();
+  });
+});
+
+describe("when the upload does not get through", () => {
+  it("names the percentage reached and says a resend starts over", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(6200, 10000);
+    request.failTransport();
+
+    const panel = await screen.findByTestId("upload-failure");
+    expect(panel).toHaveTextContent(/stopped at 62%/i);
+    expect(panel).toHaveTextContent(/starts from the beginning/i);
+    expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
+  });
+
+  it("never calls a fully sent body safe to retry", async () => {
+    // The one branch that can put a second report in the general contractor's
+    // Dropbox. A queued job cannot be deleted from this app.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(10000, 10000);
+    request.uploadComplete();
+    request.failTransport();
+
+    const panel = await screen.findByTestId("upload-failure");
+    expect(panel).toHaveTextContent(/whole video was sent/i);
+    expect(panel).toHaveTextContent(/may already have been received/i);
+    expect(panel).toHaveTextContent(/two reports/i);
+    // It must not claim the percentage story, which would read as safe.
+    expect(panel).not.toHaveTextContent(/check your signal/i);
+  });
+
+  it("renders with NO Toaster mounted, because a toast would be gone", async () => {
+    // The failure arrives minutes after the tap, to a pocketed phone. Radix
+    // closes a toast after 5000ms. This is the assertion that goes red the day
+    // somebody converts the panel back into one, and it needs no timer.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(1000, 10000);
+    request.failTransport();
+
+    expect(await screen.findByTestId("upload-failure")).toBeTruthy();
+  });
+
+  it("shows the server's own sentence when the server refused it", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).respond(400, {
+      error: "Video exceeds the 500MB upload limit",
+    });
+
+    const panel = await screen.findByTestId("upload-failure");
+    expect(panel).toHaveTextContent(/Video exceeds the 500MB upload limit/i);
+  });
+
+  it("offers no retry after a 401, because the same 300MB would earn another one", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).respond(401, { error: "Unauthorized" });
+
+    const panel = await screen.findByTestId("upload-failure");
+    expect(panel).toHaveTextContent(/signed out/i);
+    expect(screen.queryByRole("button", { name: /try again/i })).toBeNull();
+  });
+
+  it("sends to the jobsite currently selected, not the one captured at the first tap", async () => {
+    // The picker is live again after a failure. A PM who notices the wrong
+    // jobsite, fixes it and presses Try again must get the one they can see;
+    // filing against the previous one is silent and reaches the contractor.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).failTransport();
+    await screen.findByTestId("upload-failure");
+
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: /Baytown/i }));
+
+    await user.click(screen.getByRole("button", { name: /try again/i }));
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+    expect(xhr.last().form).toMatchObject({ project_id: "9" });
+  });
+});
+
+describe("only one panel at a time", () => {
+  it("clears an upload failure when a different file is refused for its size", async () => {
+    // The sequence the mutual-exclusion argument got wrong. Refusing a
+    // candidate does not clear `file`, so a good file survives a refusal: fail
+    // an upload of A, pick an oversized B, and without the clear both panels
+    // are on screen, one offering to retry a file the other is refusing.
+    const { MAX_WALKTHROUGH_BYTES } = await import("@workspace/video-upload");
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    await startUpload(user);
+    (await firstRequest(xhr)).failTransport();
+    await screen.findByTestId("upload-failure");
+
+    const oversized = new File([new Uint8Array(8)], "too-big.mov", {
+      type: "video/quicktime",
+    });
+    Object.defineProperty(oversized, "size", {
+      value: MAX_WALKTHROUGH_BYTES,
+    });
+    await user.upload(fileInput(), oversized);
+
+    expect(await screen.findByTestId("oversized-refusal")).toBeTruthy();
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+  });
+
+  it("clears the failure when a new good file is picked", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).failTransport();
+    await screen.findByTestId("upload-failure");
+
+    await user.upload(fileInput(), videoFile("second-walkthrough.mp4"));
+    await screen.findByText("second-walkthrough.mp4");
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+  });
+
+  it("leaves a statement on screen after a success, which a toast would not", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).respond(202, { job_id: 5, status: "queued" });
+
+    expect(await screen.findByTestId("upload-accepted")).toBeTruthy();
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+    expect(screen.queryByTestId("oversized-refusal")).toBeNull();
+  });
+});
