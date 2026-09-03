@@ -185,6 +185,12 @@ router.get("/me", requireAuth, (req: Request, res: Response) => {
 // An hour is long enough for somebody to walk back to a signal and short
 // enough that a link left in an inbox stops working the same day.
 const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
+// The delivery seam takes a deadline and, until this, nothing passed one, which
+// is worse than not having the parameter: it reads as done. The request has
+// already been answered by the time a send starts, so this bounds a background
+// task rather than a caller's wait, and an unbounded one holds a pool client
+// and a provider socket for as long as the provider feels like it.
+const RESET_SEND_TIMEOUT_MS = 10_000;
 // bcrypt reads only the first 72 bytes, so the ceiling is generous rather than
 // meaningful. The floor is a real policy choice and it applies only to
 // passwords set through this route.
@@ -297,15 +303,25 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
       // sitting in an old email stops working. And the table is bounded by the
       // number of accounts with a request outstanding rather than growing
       // forever, which is what makes a sweeper unnecessary.
-      await db
-        .delete(passwordResetTokensTable)
-        .where(eq(passwordResetTokensTable.userId, user.id));
-      await db.insert(passwordResetTokensTable).values({
-        tokenHash: hashToken(token),
-        userId: user.id,
-        expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
+      // One transaction, because the pair has to stand or fall together. As
+      // two statements, an insert that fails after the delete commits leaves
+      // the account with its older links destroyed and no new one, having
+      // already been told a link is on its way.
+      await db.transaction(async (tx) => {
+        await tx
+          .delete(passwordResetTokensTable)
+          .where(eq(passwordResetTokensTable.userId, user.id));
+        await tx.insert(passwordResetTokensTable).values({
+          tokenHash: hashToken(token),
+          userId: user.id,
+          expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
+        });
       });
-      await delivery.send(email, `${base}/reset-password?token=${token}`);
+      await delivery.send(
+        email,
+        `${base}/reset-password?token=${token}`,
+        AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
+      );
     }
   } catch (err) {
     // The response has already gone, so this can only be recorded. A send
@@ -344,8 +360,16 @@ function safeResetFailure(err: unknown): Record<string, string> {
 router.post("/reset-password", async (req: Request, res: Response) => {
   const parsed = resetSchema.safeParse(req.body);
   if (!parsed.success) {
+    // A malformed token is not a password problem, and answering it with the
+    // password rule sends somebody to change a password that was never the
+    // reason they were refused.
+    const passwordFailed = parsed.error.issues.some(
+      (issue) => issue.path[0] === "password",
+    );
     res.status(400).json({
-      error: `Choose a new password of at least ${MIN_NEW_PASSWORD_LENGTH} characters.`,
+      error: passwordFailed
+        ? `Choose a new password of at least ${MIN_NEW_PASSWORD_LENGTH} characters.`
+        : "That reset link has expired or has already been used.",
     });
     return;
   }

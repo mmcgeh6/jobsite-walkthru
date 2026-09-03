@@ -43,6 +43,9 @@ describe("asking for a reset link", () => {
     expect(screen.getByText(/if that address has an account/i)).toBeVisible();
     expect(fetchStub.calls).toHaveLength(1);
     expect(fetchStub.calls[0].url).toContain("/auth/forgot-password");
+    expect(JSON.parse(String(fetchStub.calls[0].body))).toMatchObject({
+      email: "pm@tmeco.com",
+    });
   });
 
   it("says reset is switched off when the deployment has no delivery", async () => {
@@ -200,6 +203,10 @@ describe("setting a new password", () => {
     );
 
     await waitFor(() => expect(fetchStub.calls).toHaveLength(1));
-    expect(String(fetchStub.calls[0].body)).toContain("the-real-token");
+    // The field, not a substring of the body: a substring would also match the
+    // token appearing somewhere it should not, such as the password.
+    expect(JSON.parse(String(fetchStub.calls[0].body))).toMatchObject({
+      token: "the-real-token",
+    });
   });
 });

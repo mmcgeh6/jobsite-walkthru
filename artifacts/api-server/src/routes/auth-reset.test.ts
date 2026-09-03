@@ -59,6 +59,8 @@ vi.mock("../lib/reset-delivery", () => ({
   resetLinkBase: () => process.env.PASSWORD_RESET_LINK_BASE ?? null,
 }));
 
+const sessionsTableRef = { userId: "sessions.user_id" };
+
 vi.mock("@workspace/db", () => {
   const select = {
     from: () => select,
@@ -99,9 +101,22 @@ vi.mock("@workspace/db", () => {
         }),
       };
     },
-    delete: () => ({
+    // Both grant statements and the session sweep run through the same
+    // transaction handle now, so this has to branch on the table the way the
+    // real call does. Collapsing them would have recorded a cleared grant as a
+    // revoked session.
+    delete: (table: unknown) => ({
       where: async (arg: unknown) => {
-        deletedSessionUserIds.push(Number((arg as { __v?: number })?.__v));
+        if (table === sessionsTableRef) {
+          deletedSessionUserIds.push(Number((arg as { __v?: number })?.__v));
+        } else {
+          grantOps.push("delete");
+        }
+      },
+    }),
+    insert: () => ({
+      values: async () => {
+        grantOps.push("insert");
       },
     }),
   };
@@ -118,7 +133,7 @@ vi.mock("@workspace/db", () => {
       $count: () => ({}),
     },
     usersTable: { id: "users.id", email: "users.email" },
-    sessionsTable: { userId: "sessions.user_id" },
+    sessionsTable: sessionsTableRef,
     passwordResetTokensTable: {},
   };
 });
@@ -365,8 +380,11 @@ describe("POST /api/auth/reset-password", () => {
   });
 
   it("refuses a token the redeeming update did not match", async () => {
-    // Expired, unknown and already used all arrive here as zero rows, and all
-    // three are answered the same way on purpose.
+    // The cheap pre-check must PASS here, or this never reaches the update and
+    // the test measures the wrong refusal. Expired, unknown and already used
+    // all arrive at the update as zero rows, and all three are answered the
+    // same way on purpose.
+    knownEmails = ["a-candidate"];
     redeemedRows = [];
 
     const res = await request(app())
