@@ -213,9 +213,16 @@ export function Home() {
       // lives in @workspace/video-upload beside the ceiling, because it has to
       // match what busboy does on the far end byte for byte.
       //
-      // Returning FALSE is load-bearing rather than tidy: that boolean is what
-      // clears the file input in handleFileSelect, and without it re-picking
-      // the same file fires no change event and the control looks dead.
+      // Returning FALSE is load-bearing rather than tidy. handleFileSelect
+      // reads that boolean to do two things: disarm the focus restore, and
+      // clear the file input so re-picking the same file still fires a change
+      // event instead of looking like a dead control.
+      //
+      // Only the DISARM is pinned by a test ("does not carry a stale focus
+      // restore across a size refusal"). The input clear is not, and cannot
+      // usefully be: these tests install `files` with defineProperty and never
+      // set `value`, so asserting it is empty afterwards would pass with this
+      // line deleted. The browser gate is where re-picking is real.
       if (isOversizedWalkthrough(candidate.size)) {
         setRefusedForSize({
           name: candidate.name,
