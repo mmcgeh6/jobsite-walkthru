@@ -104,7 +104,13 @@ describe("nothing else uploads a walkthrough", () => {
     const offenders = files.filter(
       (f) =>
         !f.file.endsWith("upload-walkthrough-contract.test.ts") &&
-        /\b(useGenerateReport|generateReport)\s*[(,)]/.test(f.text),
+        // Both the CALL and the IMPORT. The import is the earlier signal and
+        // the one a reviewer sees first in a diff; catching only the call lets
+        // the dependency land in a file and wait.
+        (/\b(useGenerateReport|generateReport)\s*[(,)]/.test(f.text) ||
+          /import[^;]*\b(useGenerateReport|generateReport)\b[^;]*from/s.test(
+            f.text,
+          )),
     );
     expect(offenders.map((f) => path.relative(SRC, f.file))).toEqual([]);
   });
