@@ -1,4 +1,3 @@
-import { Suspense, lazy } from "react";
 import { Switch, Route, Router as WouterRouter } from "wouter";
 import {
   QueryClient,
@@ -14,12 +13,12 @@ import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
 import { HowTo } from "@/pages/how-to";
+import CrashProbe from "@/pages/crash-probe";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
-
-// Lazy so the encoder plumbing stays out of the main bundle. See the route.
-const CompressionLab = lazy(() => import("@/pages/compression-lab"));
+import { AppErrorBoundary } from "@/components/app-error-boundary";
+import { LazyRoute } from "@/components/lazy-route";
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
 // expired session), so a global handler must ignore them.
@@ -103,7 +102,12 @@ export const queryClient = new QueryClient({
   }),
 });
 
-function Router() {
+/**
+ * Exported so a test can drive the REAL composition rather than read this file
+ * as text. A source scan can only see token order, which is not nesting, and
+ * nesting is the whole claim about where the boundary sits.
+ */
+export function Router() {
   return (
     <Switch>
       <Route path="/login" component={Login} />
@@ -136,21 +140,30 @@ function Router() {
         and no machine here can decode this client's HEVC footage.
 
         Lazy, so its encoder plumbing is not in the bundle every project
-        manager downloads on a jobsite. The Suspense fallback is not decoration:
+        manager downloads on a jobsite. The waiting state is not decoration:
         without one, the first thing the tester sees on a slow link is a blank
         screen, and a blank screen is indistinguishable from a broken address.
+
+        `LazyRoute` rather than a bare lazy component, because a rejected load
+        is remembered for the life of the payload and the recovery screen's
+        Retry would otherwise be a control that cannot work.
       */}
       <Route path="/lab/compression">
         <RequireAuth>
-          <Suspense
-            fallback={
-              <p className="p-6 text-sm text-muted-foreground">
-                Loading the compression check…
-              </p>
-            }
-          >
-            <CompressionLab />
-          </Suspense>
+          <LazyRoute
+            load={() => import("@/pages/compression-lab")}
+            label="Loading the compression check…"
+          />
+        </RequireAuth>
+      </Route>
+      {/*
+        The other diagnostic: a deliberate throw, so the recovery screen can be
+        seen working in production, where there is no staging and nothing has
+        ever crashed on its own. Unlinked, and eager because it is nine lines.
+      */}
+      <Route path="/lab/crash">
+        <RequireAuth>
+          <CrashProbe />
         </RequireAuth>
       </Route>
       <Route component={NotFound} />
@@ -163,7 +176,16 @@ function App() {
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
-          <Router />
+          {/*
+            INSIDE the router, so the recovery screen is reached with routing
+            available, and ABOVE the switch, so it covers every route rather
+            than one. It does not cover these providers, nor a module that
+            throws while being imported; `app-error-boundary.tsx` names the
+            class it actually catches.
+          */}
+          <AppErrorBoundary>
+            <Router />
+          </AppErrorBoundary>
         </WouterRouter>
         <Toaster />
       </TooltipProvider>

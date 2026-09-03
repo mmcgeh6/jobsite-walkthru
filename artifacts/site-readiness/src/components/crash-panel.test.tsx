@@ -1,0 +1,87 @@
+import { describe, expect, it, vi, afterEach } from "vitest";
+import { render, screen } from "@testing-library/react";
+import { CrashPanel } from "./crash-panel";
+
+describe("the way out of the crash panel", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is a real anchor, so the browser performs a document load", () => {
+    render(<CrashPanel failures={1} onRetry={() => {}} />);
+    const back = screen.getByRole("link", { name: /back to dashboard/i });
+
+    // A client-side link would keep the module state, the query cache and the
+    // tree that just crashed. The tag is the mechanism, so the tag is the
+    // assertion: this must be a plain anchor the browser navigates.
+    expect(back.tagName).toBe("A");
+    expect(back).toHaveAttribute("href");
+  });
+
+  it("follows the app's base path rather than the site root", () => {
+    // THE POINT OF THIS TEST. The base under test defaults to the root, so
+    // asserting a literal slash passes against a hardcoded slash and proves
+    // nothing. Stubbing a sub-path is what separates reading the base from
+    // guessing it, and a wrong answer here strands a project manager outside
+    // the application entirely on any non-root deployment.
+    vi.stubEnv("BASE_URL", "/field/");
+    render(<CrashPanel failures={1} onRetry={() => {}} />);
+
+    expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute(
+      "href",
+      "/field/",
+    );
+  });
+});
+
+describe("the crash panel's two states", () => {
+  it("offers a retry on the first failure", () => {
+    render(<CrashPanel failures={1} onRetry={() => {}} />);
+    expect(
+      screen.getByRole("button", { name: "Try again" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/your saved work is safe/i)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/close this tab/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("names the tab as the way out once retrying has failed", () => {
+    render(<CrashPanel failures={2} onRetry={() => {}} />);
+
+    // Not decoration. Session storage survives a refresh and does not survive
+    // the tab, so for the one white screen this repository has written down,
+    // in lib/draft-stash.ts, closing the tab is the recovery and reloading is
+    // not.
+    expect(screen.getByText(/close this tab/i)).toBeInTheDocument();
+  });
+
+  it("removes the retry rather than disabling it", () => {
+    render(<CrashPanel failures={2} onRetry={() => {}} />);
+
+    // A disabled control still reads as "this is the thing to press", and a
+    // reader who has already pressed it once has no reason to believe a
+    // greyed version of it. Asserting absence rather than a disabled state is
+    // the difference.
+    expect(
+      screen.queryByRole("button", { name: "Try again" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("paints both controls on their own surface", () => {
+    render(<CrashPanel failures={1} onRetry={() => {}} />);
+    const back = screen.getByRole("link", { name: /back to dashboard/i });
+    const retry = screen.getByRole("button", { name: "Try again" });
+
+    // error-panel.tsx measured a transparent control on this tinted ground at
+    // 4.00:1 under a press, below the floor index.css pins. Both controls
+    // therefore have to carry a background of their own. The painted result
+    // is what the browser gate measures; this only pins that neither control
+    // asks for the variant that paints nothing.
+    for (const control of [back, retry]) {
+      expect(control.className).not.toMatch(/\boutline\b/);
+      expect(control.className).toMatch(/bg-/);
+    }
+  });
+});
