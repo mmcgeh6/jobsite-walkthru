@@ -1,0 +1,168 @@
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  renderWithClient,
+  stubFetch,
+  jsonResponse,
+  errorResponse,
+} from "@/test/utils";
+import { ForgotPassword } from "./forgot-password";
+import { ResetPassword } from "./reset-password";
+import { MIN_PASSWORD_LENGTH } from "./reset-password";
+
+/**
+ * The two screens somebody reaches when they cannot sign in.
+ *
+ * Against a stubbed fetch rather than a mocked client, per this package's
+ * harness rule: mocking the generated hook would turn loading, error and
+ * success into props set by the test instead of states the component reaches.
+ */
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.history.replaceState({}, "", "/");
+});
+
+describe("asking for a reset link", () => {
+  it("sends the address and then makes no promise the server did not make", async () => {
+    const fetchStub = stubFetch(() =>
+      jsonResponse({ message: "If that address has an account..." }, 202),
+    );
+    renderWithClient(<ForgotPassword />);
+
+    await userEvent.type(screen.getByLabelText(/email/i), "pm@tmeco.com");
+    await userEvent.click(screen.getByRole("button", { name: /send reset/i }));
+
+    await screen.findByText(/check your email/i);
+    // "If that address has an account" and not "we sent you an email": the
+    // server answers the same way for an address without one, so the stronger
+    // sentence would sometimes be false.
+    expect(screen.getByText(/if that address has an account/i)).toBeVisible();
+    expect(fetchStub.calls).toHaveLength(1);
+    expect(fetchStub.calls[0].url).toContain("/auth/forgot-password");
+  });
+
+  it("says reset is switched off when the deployment has no delivery", async () => {
+    stubFetch(() => errorResponse(503, "not available"));
+    renderWithClient(<ForgotPassword />);
+
+    await userEvent.type(screen.getByLabelText(/email/i), "pm@tmeco.com");
+    await userEvent.click(screen.getByRole("button", { name: /send reset/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/not switched on/i);
+    // It must NOT claim a link is coming, which is what the success branch says.
+    expect(screen.queryByText(/on its way/i)).toBeNull();
+  });
+
+  it("distinguishes being throttled from a server fault", async () => {
+    stubFetch(() => errorResponse(429, "too many"));
+    renderWithClient(<ForgotPassword />);
+
+    await userEvent.type(screen.getByLabelText(/email/i), "pm@tmeco.com");
+    await userEvent.click(screen.getByRole("button", { name: /send reset/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/too many/i);
+  });
+
+  it("refuses an empty address without a request", async () => {
+    const fetchStub = stubFetch(() => jsonResponse({}, 202));
+    renderWithClient(<ForgotPassword />);
+
+    await userEvent.click(screen.getByRole("button", { name: /send reset/i }));
+
+    expect(await screen.findByText(/enter your email/i)).toBeVisible();
+    expect(fetchStub.calls).toHaveLength(0);
+  });
+});
+
+describe("setting a new password", () => {
+  function atLink(token: string | null) {
+    window.history.replaceState(
+      {},
+      "",
+      token === null ? "/reset-password" : `/reset-password?token=${token}`,
+    );
+  }
+
+  it("says the link is incomplete when it carries no token", async () => {
+    atLink(null);
+    renderWithClient(<ResetPassword />);
+
+    expect(await screen.findByText(/link incomplete/i)).toBeVisible();
+    // No password field: asking somebody to type one and then refusing it for
+    // a reason that is not about what they typed is the worse screen.
+    expect(screen.queryByLabelText(/new password/i)).toBeNull();
+  });
+
+  it("refuses a short password without asking the server", async () => {
+    atLink("a-token");
+    const fetchStub = stubFetch(() => new Response(null, { status: 204 }));
+    renderWithClient(<ResetPassword />);
+
+    await userEvent.type(screen.getByLabelText(/new password/i), "short");
+    await userEvent.click(
+      screen.getByRole("button", { name: /set password/i }),
+    );
+
+    expect(
+      await screen.findByText(new RegExp(`${MIN_PASSWORD_LENGTH} characters`)),
+    ).toBeVisible();
+    expect(fetchStub.calls).toHaveLength(0);
+  });
+
+  it("offers a new link when the one used is spent", async () => {
+    atLink("a-token");
+    stubFetch(() => errorResponse(400, "expired"));
+    renderWithClient(<ResetPassword />);
+
+    await userEvent.type(
+      screen.getByLabelText(/new password/i),
+      "a-long-enough-password",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: /set password/i }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/expired or has already been used/i);
+    expect(
+      screen.getByRole("link", { name: /ask for a new link/i }),
+    ).toBeVisible();
+  });
+
+  it("confirms, and says the other sessions are gone", async () => {
+    atLink("a-token");
+    const fetchStub = stubFetch(() => new Response(null, { status: 204 }));
+    renderWithClient(<ResetPassword />);
+
+    await userEvent.type(
+      screen.getByLabelText(/new password/i),
+      "a-long-enough-password",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: /set password/i }),
+    );
+
+    await screen.findByText(/password changed/i);
+    expect(screen.getByText(/signed out everywhere else/i)).toBeVisible();
+    expect(fetchStub.calls[0].url).toContain("/auth/reset-password");
+  });
+
+  it("sends the token from the address, not one it invented", async () => {
+    atLink("the-real-token");
+    const fetchStub = stubFetch(() => new Response(null, { status: 204 }));
+    renderWithClient(<ResetPassword />);
+
+    await userEvent.type(
+      screen.getByLabelText(/new password/i),
+      "a-long-enough-password",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: /set password/i }),
+    );
+
+    await waitFor(() => expect(fetchStub.calls).toHaveLength(1));
+    expect(String(fetchStub.calls[0].body)).toContain("the-real-token");
+  });
+});

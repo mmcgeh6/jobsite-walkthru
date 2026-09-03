@@ -12,6 +12,8 @@ import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
+import { ForgotPassword } from "@/pages/forgot-password";
+import { ResetPassword } from "@/pages/reset-password";
 import { HowTo } from "@/pages/how-to";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
@@ -105,6 +107,11 @@ function Router() {
   return (
     <Switch>
       <Route path="/login" component={Login} />
+      {/* Both reachable with NO session, deliberately: somebody who cannot sign
+          in is exactly who needs them. They sit beside /login rather than
+          inside the guarded block for that reason. */}
+      <Route path="/forgot-password" component={ForgotPassword} />
+      <Route path="/reset-password" component={ResetPassword} />
       <Route path="/">
         <RequireAuth>
           <Home />

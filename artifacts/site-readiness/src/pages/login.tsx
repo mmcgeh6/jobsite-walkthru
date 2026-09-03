@@ -6,7 +6,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { useLocation } from "wouter";
+import { Link, useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, AlertTriangle, LogIn } from "lucide-react";
 import { BrandPlate } from "@/components/brand-mark";
@@ -618,6 +618,16 @@ export function Login() {
                 </>
               )}
             </Button>
+
+            {/* Under the button rather than beside the password label: the
+                label row is already tight at 390px, and somebody reaches for
+                this only after the button has not worked. */}
+            <Link
+              href="/forgot-password"
+              className="block min-h-11 content-center text-center font-mono text-sm underline underline-offset-4"
+            >
+              Forgot your password?
+            </Link>
           </form>
         </div>
 
