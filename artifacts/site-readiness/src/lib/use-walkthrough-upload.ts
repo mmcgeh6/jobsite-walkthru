@@ -132,6 +132,11 @@ export function useWalkthroughUpload(options: {
   // person has started a second attempt. A handler whose token is stale returns
   // without touching anything.
   const attemptRef = useRef(0);
+  // Which attempt the mutation currently in flight belongs to. The token above
+  // fenced the transport's own handlers; this fences REACT QUERY's, which land
+  // separately and just as late. Without it a superseded attempt's onError can
+  // paint a failure over the attempt started after it.
+  const inFlightAttemptRef = useRef(-1);
   // The raw counts the classification reads. Deliberately NOT the rendered
   // percentage: that is floored and throttled, and a rounded 99.6% would read
   // as a completed body and warn about a duplicate that cannot exist.
@@ -143,6 +148,7 @@ export function useWalkthroughUpload(options: {
       const controller = new AbortController();
       controllerRef.current = controller;
       const attempt = attemptRef.current;
+      inFlightAttemptRef.current = attempt;
       bodyFullySentRef.current = false;
       return uploadWalkthrough(input, {
         signal: controller.signal,
@@ -179,10 +185,15 @@ export function useWalkthroughUpload(options: {
       });
     },
     onSuccess: (job, _input, _ctx) => {
+      if (inFlightAttemptRef.current !== attemptRef.current) return;
       setState({ status: "idle" });
       onAccepted(job);
     },
     onError: (error) => {
+      // A superseded attempt has nothing to say. `stop()` and `reset()` both
+      // bump the token and both set the state they want, so dropping this
+      // callback loses nothing.
+      if (inFlightAttemptRef.current !== attemptRef.current) return;
       // An AbortError is an ORDINARY mutation failure here: React Query does not
       // treat a rejected promise as a cancellation whatever it rejects with. So
       // the stop path is mapped explicitly rather than hoped for, and it must
@@ -222,8 +233,12 @@ export function useWalkthroughUpload(options: {
   );
 
   const stop = useCallback(() => {
-    // The token moves FIRST, so anything already in flight for the old attempt
-    // is stale before the abort event can arrive.
+    // The state is set HERE rather than left to the abort's own callback,
+    // because bumping the token below deliberately silences that callback. The
+    // ordering is the contract: say what happened, then stop listening, then
+    // abort.
+    setState({ status: "stopped" });
+    setAnnouncement("Upload stopped. Your video is still attached.");
     attemptRef.current += 1;
     controllerRef.current?.abort();
   }, []);

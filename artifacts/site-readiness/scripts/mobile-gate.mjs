@@ -6439,8 +6439,11 @@ console.log("\n-- the upload states, at /lab/upload --");
       .evaluate((el) => getComputedStyle(el).animationName)
       .catch(() => null);
     check(
+      // `=== "none"` only. Accepting null as well meant a selector that matched
+      // nothing scored a pass, which is this repository's signature gate defect
+      // written into a check added to prevent it.
       "the upload status text does not pulse",
-      statusAnimation === "none" || statusAnimation === null,
+      statusAnimation === "none",
       `(animation ${statusAnimation ?? "not measured"})`,
     );
 

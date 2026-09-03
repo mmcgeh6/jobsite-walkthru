@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -64,6 +64,9 @@ const FAILURES: { key: string; label: string; failure: UploadFailure }[] = [
 
 export default function UploadStatesLab() {
   const [percent, setPercent] = useState(62);
+  // Stable, so the panel's bounded re-check timers are not torn down and
+  // restarted on every render of this page.
+  const noop = useCallback(() => {}, []);
 
   return (
     <Layout>
@@ -141,9 +144,9 @@ export default function UploadStatesLab() {
             <UploadFailurePanel
               failure={failure}
               projectLabel="Perry’s - Cypress Wood"
-              onRetry={() => {}}
-              onRemove={() => {}}
-              onCheckJobs={() => {}}
+              onRetry={noop}
+              onRemove={noop}
+              onCheckJobs={noop}
             />
           </section>
         ))}

@@ -565,3 +565,34 @@ describe("picking a new file while one is uploading", () => {
     expect(first.aborted).toBe(true);
   });
 });
+
+describe("a superseded attempt says nothing", () => {
+  it("does not paint 'stopped' over the idle state after a replacement file is picked", async () => {
+    // Picking a new file mid-upload aborts the old request, and that abort
+    // rejects the old mutation. React Query delivers that rejection to the
+    // hook's onError, which without an attempt fence would paint the stopped
+    // state over a form the PM has just re-armed with a different video.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const first = await firstRequest(xhr);
+    first.uploadProgress(3000, 10000);
+    expect(await screen.findByText(/uploading… 30%/i)).toBeTruthy();
+
+    await user.upload(fileInput(), videoFile("replacement.mp4"));
+    await screen.findByText("replacement.mp4");
+
+    expect(first.aborted).toBe(true);
+    // The old attempt's rejection has landed by now; nothing of it is on screen.
+    await waitFor(() =>
+      expect(screen.queryByTestId("upload-stopped")).toBeNull(),
+    );
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+    // And the screen is ready for the new file rather than describing the old.
+    expect(
+      screen.getByRole("button", { name: /generate report/i }),
+    ).toBeTruthy();
+  });
+});

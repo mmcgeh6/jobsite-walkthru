@@ -49,10 +49,16 @@ describe("the uploader matches the generated client", () => {
   it("appends exactly the fields the generated function appends", () => {
     // Pulled out of the generated body rather than out of a list somebody
     // remembered to update. The generator writes them with backticks.
-    const body = generated.slice(
-      generated.indexOf("export const generateReport"),
-      generated.indexOf("export const getGenerateReportMutationOptions"),
+    // BOTH ends asserted. A missing end marker makes `indexOf` return -1 and
+    // `slice(start, -1)` runs to the end of the module, so the extraction would
+    // quietly widen to every `formData.append` in the file rather than fail.
+    const start = generated.indexOf("export const generateReport");
+    const end = generated.indexOf(
+      "export const getGenerateReportMutationOptions",
     );
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const body = generated.slice(start, end);
     const generatedFields = [
       ...body.matchAll(/formData\.append\(`([a-z_]+)`/g),
     ].map((m) => m[1]);
