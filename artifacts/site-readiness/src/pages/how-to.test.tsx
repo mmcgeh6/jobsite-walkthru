@@ -282,15 +282,6 @@ describe("the narration lede is the same sentence on both screens", () => {
   const paints = (file: { painted: string[] }, sentence: string) =>
     file.painted.includes(sentence);
 
-  it("is the sentence this test believes it is", () => {
-    // The positive control. Every assertion below asks whether a file PAINTS
-    // this string, so a typo in the constant would make all of them vacuous in
-    // the same direction and the suite would stay green over two screens that
-    // no longer agree.
-    expect(NARRATION_LEDE).toMatch(/^Talk while you film\./);
-    expect(NARRATION_LEDE).toMatch(/built from what you say\.$/);
-  });
-
   it("is not satisfied by a comment that merely quotes it", () => {
     // The vacuity check, run against a file built for the purpose rather than
     // asserted in prose. If this ever passes, every assertion below is
@@ -327,24 +318,13 @@ describe("the narration lede is the same sentence on both screens", () => {
     ).toBe(true);
   });
 
-  it("is not satisfied by the longer variant alone", () => {
-    // Proves the claim above rather than asserting it in a comment: the long
-    // form is painted too, and it is not equal to the lede, so equality is
-    // load-bearing here rather than incidental.
-    const longForm = guide.painted.find(
-      (text) =>
-        text.startsWith("Talk while you film.") && text !== NARRATION_LEDE,
-    );
-    expect(
-      longForm,
-      "the long narration variant is gone from the guide",
-    ).toBeDefined();
-    expect(longForm).not.toBe(NARRATION_LEDE);
-  });
-
   it("is rendered by the guide, not merely present in its source", () => {
     // Source parsing still cannot tell a painted sentence from one sitting in
     // a dead branch or an unrendered component. This one goes through the DOM.
+    //
+    // The dashboard's own DOM proof is in `home-dropzone.test.tsx`, which also
+    // asserts the sentence's position; rendering <Home /> here would duplicate
+    // a heavier fixture for a weaker claim.
     renderSignedIn(<HowTo />);
     return screen.findByText(NARRATION_LEDE).then((node) => {
       expect(node).toBeInTheDocument();

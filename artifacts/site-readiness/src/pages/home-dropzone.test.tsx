@@ -509,14 +509,23 @@ describe("the screen says what the PM has to do, and what it will take", () => {
     );
     expect(lede).toBeInTheDocument();
 
-    // ABOVE the protocol list, in document order, not merely present. Placement
-    // is the decision this card actually made: the same sentence inside the
-    // Analysis Protocol box stacks below a 300px dropzone and the project
-    // picker on a phone, which is off the first screen.
-    const protocol = await screen.findByText("Analysis Protocol");
-    expect(
-      lede.compareDocumentPosition(protocol) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    // OUTSIDE AND ABOVE the whole two-column grid, not merely above the
+    // protocol box. Placement is the decision this card actually made, and
+    // "above the protocol box" is too weak to express it: the bottom of the
+    // left column is also above that box in document order, and on a phone it
+    // sits below a 300px dropzone, which is the outcome being rejected.
+    //
+    // jsdom paints nothing, so this is the strongest form available here. The
+    // pixel claim, that the sentence is on the first screen at 390px, is not
+    // testable in this file and is not claimed by it.
+    const grid = document.querySelector(".grid.md\\:grid-cols-2");
+    expect(grid, "the two-column upload grid is gone").not.toBeNull();
+    // The exact mask, not truthiness: PRECEDING|CONTAINS would also be
+    // truthy, and that is the case where the lede has been moved INSIDE the
+    // grid, which is exactly what this forbids.
+    expect(lede.compareDocumentPosition(grid as Node)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
   });
 
   it("states the size ceiling the API actually enforces", async () => {

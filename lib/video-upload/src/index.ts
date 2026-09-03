@@ -133,23 +133,41 @@ const EXTENSION_PATTERN = /^.+\.([A-Za-z0-9]+)$/;
 export const MAX_WALKTHROUGH_BYTES = 500 * 1024 * 1024;
 
 /**
- * The same ceiling as a person reads it, so a screen cannot disagree with the
+ * A byte count as a person reads it: whole mebibytes, suffixed "MB".
+ *
+ * A FUNCTION rather than the expression inlined at its one call site, and that
+ * is deliberate. `Math.round` here is not cosmetic, and a module-level constant
+ * cannot be driven with an input, so with the arithmetic inlined the rounding
+ * was untestable: at today's ceiling the division is exact, rounded and
+ * unrounded produce the identical "500MB", and a mutation run confirmed that
+ * deleting the round left the whole suite green under a docblock asserting it
+ * mattered. Given an input, the round dies with its own test.
+ *
+ * The unit is MEBIbytes, matching `error-handler.ts`'s photo ceiling, so a
+ * ceiling authored in decimal renders about 5% below what a phone's file
+ * browser reports. Author ceilings in MiB and the two agree.
+ */
+export function mibLabel(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))}MB`;
+}
+
+/**
+ * The upload ceiling as a person reads it, so a screen cannot disagree with the
  * gate that enforces it.
  *
- * Three surfaces state this number to a project manager: the dropzone hint, the
- * How To page, and the refusal message the API returns when multer rejects the
- * upload. All three typed "500MB" by hand, which means the ceiling could be
- * retuned and every one of them would keep saying the old number, in the copy a
- * PM reads at the exact moment the upload was refused.
+ * Three surfaces state this number to a project manager and all three typed it
+ * by hand, which meant the ceiling could be retuned while every one of them
+ * kept saying the old number, including the copy a PM reads at the exact moment
+ * the upload was refused.
  *
- * `Math.round` is not cosmetic. The division is exact only because 500 MiB
- * divides cleanly; a ceiling of `750 * 1000 * 1000` renders as
- * "715.2559356689453MB" without it. `error-handler.ts` already rounds the photo
- * ceiling for this reason, and this is that pattern rather than a new one.
+ * TWO of the three derive from this, not three: the dropzone hint and the API's
+ * refusal message. The How To page still writes the number as a literal,
+ * because the guide's label scan matches on text a screen paints and a template
+ * expression paints no literal to match. It is not unprotected: `how-to.test.tsx`
+ * compares that quote against this constant, so a retune sends the guide red
+ * rather than leaving it lying. Different mechanism, same guarantee.
  */
-export const MAX_WALKTHROUGH_LABEL = `${Math.round(
-  MAX_WALKTHROUGH_BYTES / (1024 * 1024),
-)}MB`;
+export const MAX_WALKTHROUGH_LABEL = mibLabel(MAX_WALKTHROUGH_BYTES);
 
 /** The lowercased extension of a filename, or null when it has none we accept. */
 export function videoExtensionOf(filename: string): string | null {

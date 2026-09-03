@@ -381,39 +381,18 @@ export function Home() {
         {/* Upload Section */}
         <section>
           <div className="mb-6 border-l-4 border-primary pl-4">
-            <h1 className="text-3xl font-bold tracking-tight uppercase">
+            <h1 className="text-3xl font-bold tracking-tight uppercase text-balance">
               New Site Inspection
             </h1>
             {/*
-              THE ONE SENTENCE ON THIS SCREEN ADDRESSED TO THE PM, and it is
-              here rather than in the Analysis Protocol box for a reason that is
-              only visible on a phone. That box is the right cell of a
-              `md:grid-cols-2` grid, so below the md breakpoint it stacks under
-              the 300px dropzone and the project picker, roughly 720px down a
-              viewport that is about 660px tall. It is also the block on this
-              screen that has never rewarded reading: four unchanging lines of
-              pipeline the PM cannot influence. A standing instruction put there
-              is one a PM learns to scroll past.
+              Word for word what `how-to.tsx` leads with, in the same slot with
+              the same classes, and `how-to.test.tsx` pins the two equal. Edit
+              one and you must edit the other; nothing else would notice the
+              product's central instruction being stated two ways.
 
-              The line it replaces said "Upload video walkthrough for automated
-              readiness analysis", which restated the heading and named the half
-              of the system the reader has no lever on.
-
-              Word for word what `how-to.tsx` leads with, in the same slot under
-              the same heading block, with the same classes. `how-to.test.tsx`
-              asserts that equality, because two surfaces stating the product's
-              central instruction differently is the defect this whole change
-              exists to remove, and nothing else would notice one of them being
-              reworded.
-
-              Not uppercase, not mono, not muted, unlike every neighbour. Caps
-              cost word shape, which is the cue used for scanning; mono is this
-              app's machine voice, used for sizes and timestamps and the very
-              pipeline list this sentence must outrank; and muted is 5.13
-              contrast where foreground is 19.4. On a sunlit jobsite phone
-              ambient light adds a constant to both terms of a contrast ratio,
-              so the gap between those two is much wider outdoors than the
-              numbers suggest.
+              Deliberately NOT in the Analysis Protocol box below: that box is
+              the right cell of a `md:grid-cols-2` grid, so on a phone it stacks
+              under the dropzone and the picker, off the first screen.
             */}
             <p className="mt-2 text-base font-semibold text-foreground text-balance">
               Talk while you film. The report is built from what you say.
@@ -525,19 +504,17 @@ export function Home() {
                           Choose or drag a video here
                         </span>
                         {/*
-                          The size comes from the constant the API actually
-                          enforces, so the hint cannot outlive the ceiling. The
-                          two container names stay written: eleven extensions
-                          are accepted, and naming all of them does not fit a
-                          390px screen, while naming none is what the rejection
-                          toast does deliberately. Two is a hint, not the
-                          accepted set.
+                          The size derives from the constant the API enforces,
+                          so the hint cannot outlive the ceiling. The two
+                          container names stay hand-written: more are accepted,
+                          and listing them all does not fit a phone, while
+                          listing none is what the rejection toast does. A hint,
+                          not the accepted set.
 
-                          The How To page quotes this whole string inside `<Ui>`
-                          and `how-to.test.tsx` matches it, so the template form
-                          is listed in that file's RENDERED_FROM_TEMPLATE map.
-                          Changing the wording here without changing it there
-                          goes red.
+                          The How To page quotes this whole string, so the
+                          template form is registered in that file's
+                          RENDERED_FROM_TEMPLATE map. Reword here without
+                          rewording there and it goes red.
                         */}
                         <span className="block text-sm font-mono text-muted-foreground mt-2">
                           {`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`}
