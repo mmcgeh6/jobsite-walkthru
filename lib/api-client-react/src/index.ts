@@ -8,5 +8,11 @@ export {
   setBaseUrl,
   setAuthTokenGetter,
   RequestTimeoutError,
+  // Exported for the walkthrough uploader, which is the one request in the
+  // product that cannot go through `customFetch` (XHR is the only transport
+  // that reports bytes sent). It builds the SAME error type rather than a
+  // parallel one, so status handling, the message text and `error.data.error`
+  // stay identical to every other call in the app.
+  ApiError,
 } from "./custom-fetch";
 export type { AuthTokenGetter } from "./custom-fetch";
