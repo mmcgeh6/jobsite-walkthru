@@ -27,10 +27,9 @@ describe("the way out of the crash panel", () => {
     vi.stubEnv("BASE_URL", "/field/");
     render(<CrashPanel failures={1} onRetry={() => {}} />);
 
-    expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute(
-      "href",
-      "/field/",
-    );
+    expect(
+      screen.getByRole("link", { name: /back to dashboard/i }),
+    ).toHaveAttribute("href", "/field/");
   });
 });
 
@@ -41,9 +40,7 @@ describe("the crash panel's two states", () => {
       screen.getByRole("button", { name: "Try again" }),
     ).toBeInTheDocument();
     expect(screen.getByText(/your saved work is safe/i)).toBeInTheDocument();
-    expect(
-      screen.queryByText(/close this tab/i),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/close this tab/i)).not.toBeInTheDocument();
   });
 
   it("names the tab as the way out once retrying has failed", () => {
@@ -77,11 +74,15 @@ describe("the crash panel's two states", () => {
     // error-panel.tsx measured a transparent control on this tinted ground at
     // 4.00:1 under a press, below the floor index.css pins. Both controls
     // therefore have to carry a background of their own. The painted result
-    // is what the browser gate measures; this only pins that neither control
-    // asks for the variant that paints nothing.
+    // is what the browser gate measures; this only pins that each control
+    // asks for a variant that paints one.
+    //
+    // Matching a filled variant by name, NOT the absence of the word outline:
+    // the shared base classes carry a focus ring built from an outline
+    // utility, so a "does not mention outline" assertion fails on a correct
+    // control and would have been deleted rather than fixed.
     for (const control of [back, retry]) {
-      expect(control.className).not.toMatch(/\boutline\b/);
-      expect(control.className).toMatch(/bg-/);
+      expect(control.className).toMatch(/\bbg-(primary|secondary)\b/);
     }
   });
 });

@@ -50,13 +50,17 @@ import { Button } from "@/components/ui/button";
  * the tint at rest or under a press.
  *
  * FOCUS MOVES TO THE HEADING, and it is keyed to the failure count rather than
- * to mount. The panel does NOT unmount between a first and a second failure,
- * so a mount-only effect would leave a screen reader user with no announcement
- * at the moment the sentence and the controls both change. Focus rather than a
- * live region, for the reason `error-panel.tsx` and `lib/auth.tsx` both already
- * argue: a region that is already populated when it is inserted is announced
- * inconsistently, and iOS VoiceOver is the known silent case on the platform
- * this tool runs on.
+ * to mount. The announcement has to happen on EVERY failure, and whether React
+ * rebuilds this panel or updates it in place between two of them is a
+ * reconciliation detail nothing here should rest on. Measured today it
+ * rebuilds, since resetting the boundary renders the children before they
+ * throw again; the test pins that with an `isConnected` assertion so a change
+ * in either direction is loud. Keying on the count is correct under both.
+ *
+ * Focus rather than a live region, for the reason `error-panel.tsx` and
+ * `lib/auth.tsx` both already argue: a region that is already populated when
+ * it is inserted is announced inconsistently, and iOS VoiceOver is the known
+ * silent case on the platform this tool runs on.
  *
  * KNOWN GAP, stated rather than promised: focus after a retry that SUCCEEDS.
  * The panel unmounts and the restored screen owns its own structure, which

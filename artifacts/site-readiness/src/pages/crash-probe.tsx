@@ -44,8 +44,8 @@ export default function CrashProbe() {
         </h1>
         <p className="font-mono text-sm text-muted-foreground text-balance mb-6">
           A diagnostic. Pressing the button below throws on purpose, so the
-          recovery screen can be checked. It changes nothing and reports
-          nothing about your work.
+          recovery screen can be checked. It changes nothing and reports nothing
+          about your work.
         </p>
         <Button
           type="button"

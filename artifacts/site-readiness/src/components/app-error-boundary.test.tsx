@@ -131,7 +131,7 @@ describe("a retry that fails again", () => {
     ).toBeInTheDocument();
   });
 
-  it("moves focus again, though the panel never unmounted", async () => {
+  it("moves focus to the heading again when the second failure lands", async () => {
     const user = userEvent.setup();
     render(
       <AppErrorBoundary>
@@ -139,18 +139,30 @@ describe("a retry that fails again", () => {
       </AppErrorBoundary>,
     );
 
-    const heading = await screen.findByRole("heading", {
+    const first = await screen.findByRole("heading", {
       name: /stopped working/i,
     });
-    await waitFor(() => expect(heading).toHaveFocus());
+    await waitFor(() => expect(first).toHaveFocus());
 
-    // Take focus away, then fail again. The panel is preserved across this,
-    // so an effect keyed to mount would never fire and a screen reader user
-    // would hear nothing at the moment the sentence changes.
+    // Take focus away, then fail again. Without an announcement at this
+    // moment a screen reader user is told nothing while the sentence and the
+    // controls both change under them.
     screen.getByRole("link", { name: /back to dashboard/i }).focus();
     await user.click(screen.getByRole("button", { name: "Try again" }));
 
-    await waitFor(() => expect(heading).toHaveFocus());
+    await screen.findByText(/trying again did not fix it/i);
+
+    // RE-QUERIED, not reused. Resetting the boundary renders the children
+    // before they throw again, so the panel is rebuilt rather than updated in
+    // place and the node captured above is detached by now. Holding the old
+    // reference is how this assertion fails against a correct implementation,
+    // and the pin below records which of the two it is.
+    expect(first.isConnected).toBe(false);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: /stopped working/i }),
+      ).toHaveFocus(),
+    );
   });
 });
 
