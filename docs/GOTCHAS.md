@@ -1380,3 +1380,34 @@ in more than one section.
 
 A red run here is not a broken test. It means a control was renamed and the
 guide now lies about it: fix the guide, or restore the name.
+
+## The PR hygiene gate reads the event, so a re-run cannot see an edited body
+
+`check:pr-hygiene` runs the docs rules over the surfaces a file scan cannot
+reach: every commit message on the branch, the pull request title and body, and
+the branch name. It is in `verify`, so it blocks the merge, and it takes the
+same per-line escape a file does.
+
+**Correcting a flagged body and pressing re-run fails again on the old text.**
+`ci.yml` passes `PR_BODY: ${{ github.event.pull_request.body }}`, and re-running
+a job replays the payload its run was created with. Editing the body changes
+what the API returns and changes nothing about that payload. Push a commit
+instead: `synchronize` raises a fresh event carrying the current body.
+
+**The squash body is built from the COMMIT MESSAGES here, not the PR body.**
+This repository sets `squash_merge_commit_message = COMMIT_MESSAGES`, which is
+not GitHub's default, so the usual advice that a squash merge copies the pull
+request body is wrong for this repo. The body still matters, because the pull
+request page keeps it and that setting is one click from changing, but the
+commit messages are the surface that actually lands in `main`. A merge can pass
+an explicit body to override what is assembled.
+
+To run it locally you have to supply the three surfaces CI takes from the event,
+or the gate reports clean having read only the commit messages:
+
+```
+PR_TITLE="$(gh pr view <n> --json title -q .title)" \
+PR_BODY="$(gh pr view <n> --json body -q .body)" \
+PR_BRANCH="$(git branch --show-current)" \
+  pnpm --filter @workspace/scripts run check:pr-hygiene
+```
