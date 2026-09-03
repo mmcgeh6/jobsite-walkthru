@@ -81,6 +81,22 @@ describe("the crash panel's two states", () => {
     ).toHaveFocus();
   });
 
+  it("carries the changing sentence into the announcement", () => {
+    render(<CrashPanel failures={2} onRetry={() => {}} />);
+    const heading = screen.getByRole("heading", { name: /stopped working/i });
+
+    // The heading is the SAME words in both states, so the focus move on its
+    // own tells a reader who is listening nothing at all. Everything that
+    // changed is in the paragraph, and this attribute is the only thing that
+    // makes the move carry it. Losing it is silent and invisible to a sighted
+    // reader, which is why it is asserted rather than assumed.
+    const describedBy = heading.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)).toHaveTextContent(
+      /this keeps happening/i,
+    );
+  });
+
   it("paints both controls on their own surface", () => {
     render(<CrashPanel failures={1} onRetry={() => {}} />);
     const back = screen.getByRole("link", { name: /return to dashboard/i });
