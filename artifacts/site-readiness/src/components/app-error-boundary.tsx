@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { ReactNode } from "react";
 import * as Sentry from "@sentry/react";
 import { CrashPanel } from "@/components/crash-panel";
@@ -31,13 +31,20 @@ import { CrashPanel } from "@/components/crash-panel";
  * a default. The component can render the vendor's own branded modal, and this
  * is a client's field tool.
  *
- * RETRY BUMPS THE KEY AND CLEARS THE BOUNDARY, in that order, both inside the
- * one handler. The remount is the load bearing half: React memoises a REJECTED
- * lazy payload for the life of that payload, so clearing the boundary alone
- * would re-render the same rejection and the control would do nothing at all.
- * `lazy-route.tsx` rebuilds its payload per mount, which is what turns this
- * into a real second attempt. Doing both here rather than in the SDK's reset
- * callback keeps the ordering ours instead of the vendor's.
+ * RETRY IS JUST `resetError()`, AND THAT IS A MEASURED CLAIM RATHER THAN AN
+ * OBVIOUS ONE. React memoises a REJECTED lazy payload for the life of that
+ * payload, so a boundary that re-rendered its children in place would show the
+ * same rejection and the control would do nothing at all. This one does not:
+ * it unmounts the children to render the fallback, so clearing the error
+ * mounts them fresh and `lazy-route.tsx` builds a new payload.
+ *
+ * An earlier version carried an attempt counter and a keyed fragment to force
+ * that remount. A mutation run deleted both and every test still passed,
+ * including the one asserting a second request actually goes out, which is
+ * what proved the machinery was doing nothing. It is gone rather than kept as
+ * insurance: unused machinery under a docblock claiming it is load bearing is
+ * worse than neither. What protects the behaviour is the test, which fails if
+ * this boundary ever starts restoring children in place.
  *
  * WHAT A REMOUNT CANNOT FIX, and this is not a defect to file: a chunk whose
  * asset a deploy has replaced. Re-importing requests the same hashed URL,
@@ -60,7 +67,6 @@ import { CrashPanel } from "@/components/crash-panel";
  * survived one retry will survive another.
  */
 export function AppErrorBoundary({ children }: { children: ReactNode }) {
-  const [attempt, setAttempt] = useState(0);
   const [failures, setFailures] = useState(0);
   const lastError = useRef<string | null>(null);
 
@@ -81,16 +87,10 @@ export function AppErrorBoundary({ children }: { children: ReactNode }) {
         setFailures((count) => (sameFault ? count + 1 : 1));
       }}
       fallback={({ resetError }) => (
-        <CrashPanel
-          failures={failures}
-          onRetry={() => {
-            setAttempt((value) => value + 1);
-            resetError();
-          }}
-        />
+        <CrashPanel failures={failures} onRetry={resetError} />
       )}
     >
-      <Fragment key={attempt}>{children}</Fragment>
+      {children}
     </Sentry.ErrorBoundary>
   );
 }

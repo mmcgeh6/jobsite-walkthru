@@ -241,4 +241,42 @@ describe("a later, unrelated crash", () => {
       screen.getByRole("button", { name: "Try again" }),
     ).toBeInTheDocument();
   });
+
+  it("tells two faults apart when only their constructor differs", async () => {
+    const user = userEvent.setup();
+
+    function Throws({ kind }: { kind: "type" | "range" | null }) {
+      if (kind === "type") throw new TypeError("x is not a function");
+      if (kind === "range") throw new RangeError("x is not a function");
+      return <p>working</p>;
+    }
+
+    const { rerender } = render(
+      <AppErrorBoundary>
+        <Throws kind="type" />
+      </AppErrorBoundary>,
+    );
+    await screen.findByRole("button", { name: "Try again" });
+
+    rerender(
+      <AppErrorBoundary>
+        <Throws kind={null} />
+      </AppErrorBoundary>,
+    );
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("working");
+
+    // Same message, different constructor. Identifying a fault by its message
+    // alone would fold these into one incident and open the second crash in
+    // the terminal state, having never retried it once.
+    rerender(
+      <AppErrorBoundary>
+        <Throws kind="range" />
+      </AppErrorBoundary>,
+    );
+
+    expect(
+      await screen.findByText(/your saved work is safe/i),
+    ).toBeInTheDocument();
+  });
 });

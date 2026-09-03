@@ -66,6 +66,21 @@ describe("the crash panel's two states", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
+  it("announces the change when the same panel moves to the second state", () => {
+    const { rerender } = render(<CrashPanel failures={1} onRetry={() => {}} />);
+    screen.getByRole("link", { name: /back to dashboard/i }).focus();
+
+    rerender(<CrashPanel failures={2} onRetry={() => {}} />);
+
+    // ONE mount, two states, which is the case an effect keyed to mount alone
+    // would miss. The boundary happens to rebuild this panel between failures
+    // today, so nothing else in the suite can tell the two dependency arrays
+    // apart, and the announcement is the whole reason the effect exists.
+    expect(
+      screen.getByRole("heading", { name: /stopped working/i }),
+    ).toHaveFocus();
+  });
+
   it("paints both controls on their own surface", () => {
     render(<CrashPanel failures={1} onRetry={() => {}} />);
     const back = screen.getByRole("link", { name: /back to dashboard/i });
