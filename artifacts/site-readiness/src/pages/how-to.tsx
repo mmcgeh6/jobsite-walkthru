@@ -145,7 +145,10 @@ function Section({
           {title}
         </h2>
       </div>
-      <ul className="space-y-3 text-sm leading-relaxed list-disc pl-5 marker:text-muted-foreground">
+      {/* `text-base`, not the `text-sm` every other panel uses: this is the
+          only page in the product meant to be READ rather than scanned, seven
+          hundred words of it, outdoors on a jobsite. */}
+      <ul className="space-y-3 text-base leading-relaxed list-disc pl-5 marker:text-muted-foreground">
         {children}
       </ul>
     </section>
@@ -201,7 +204,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           were on.
         </li>
         <li>
-          <Ui>Sign Out</Ui> is in the top bar. Use it on a shared phone.
+          Signing out is the last control in the top bar. On a phone it is the
+          door icon with no words beside it, and it reads as <Ui>Sign Out</Ui>{" "}
+          to a screen reader. Use it on a shared phone.
         </li>
       </>
     ),
@@ -316,10 +321,10 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           turns with <Ui>Turn right</Ui> and <Ui>Save this way up</Ui>.
         </li>
         <li>
-          Something the report missed? Tap <Ui>Add finding</Ui>, fill in{" "}
-          <Ui>Title</Ui>, <Ui>Location</Ui>, <Ui>Trade (optional)</Ui>,{" "}
-          <Ui>Status</Ui> and <Ui>Deficiency</Ui>, add a{" "}
-          <Ui>Photo (optional)</Ui> from the camera roll, and tap{" "}
+          Something the report missed? Tap <Ui>Add finding</Ui>. The form takes
+          a <Ui>Photo (optional)</Ui> first, then <Ui>Title</Ui>,{" "}
+          <Ui>Location</Ui>, <Ui>Status</Ui>, <Ui>Trade (optional)</Ui> and{" "}
+          <Ui>Deficiency</Ui>. Add the photo from the camera roll, and tap{" "}
           <Ui>Add finding</Ui> again to save it.
         </li>
         <li>
@@ -344,18 +349,20 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           version and then a corrected one.
         </li>
         <li>
-          The <Ui>Delivery to Dropbox</Ui> panel says where it stands. It sits
-          beside the summary, or just under it on a phone. <Ui>Queued</Ui>,{" "}
-          <Ui>Delivered</Ui> and <Ui>Trying again</Ui> all mean it is on its
-          way.
+          The <Ui>Delivery to Dropbox</Ui> panel says where it stands. It is
+          below <Ui>Action Items for General Contractor</Ui>, above the
+          findings. <Ui>Queued</Ui>, <Ui>Delivered</Ui> and{" "}
+          <Ui>Trying again</Ui> all mean it is on its way.
         </li>
         <li>
           Four states mean it is not. <Ui>Not delivered</Ui> is the one you can
-          act on: tap <Ui>Send again</Ui>, which is offered in that state and no
-          other. <Ui>Keeps failing</Ui> is for your administrator.{" "}
-          <Ui>Not sent</Ui> means the report is older than the delivery cutoff,
-          and editing it puts it back in the queue. <Ui>Not sending</Ui> means
-          automatic delivery is switched off.
+          act on: tap <Ui>Send again</Ui>. That button is on the panel in every
+          state, and in the other six it is greyed out with the reason
+          underneath, so read the reason before you press it.{" "}
+          <Ui>Keeps failing</Ui> is for your administrator. <Ui>Not sent</Ui>{" "}
+          means the report is older than the delivery cutoff, and editing it
+          puts it back in the queue. <Ui>Not sending</Ui> means automatic
+          delivery is switched off.
         </li>
         <li>
           <Ui>Open the jobsite folder</Ui> opens the Dropbox folder itself.
@@ -386,7 +393,8 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         </li>
         <li>
           <Ui>Manage Projects</Ui>, on the dashboard, removes a jobsite that has
-          nothing filed under it.
+          nothing filed under it. One with reports refuses and the row says so;{" "}
+          <Ui>Show These Reports</Ui> finds what is filed under it.
         </li>
       </>
     ),

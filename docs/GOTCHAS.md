@@ -1345,3 +1345,38 @@ the delivery sweeper has not created yet. Worth knowing when verifying by hand:
 a check that generates one report and looks at the folder immediately cannot see
 this, so do not rename a project between generating a test report and its
 delivery.
+
+## The guide quotes the app's own button names, and one test keeps that true.
+
+`artifacts/site-readiness/src/pages/how-to.tsx` is the project manager's guide,
+and every on-screen name it quotes is wrapped in a small local component. Its
+test reads the page's own source, extracts those names, and fails unless each
+one is painted somewhere else under `src/`. A guide that says "tap Upload" when
+the button says "Generate Report" is worse than no guide, because the reader
+concludes the app is broken rather than the guide, and no other test in the
+package can see both the guide and the screen it describes.
+
+Four things about that test are load-bearing, and each one is there because the
+weaker version passed while the guarantee was already gone.
+
+**It compares against RENDERED strings, not source text.** The first version
+joined whole files and used a substring match, so identifiers and comments
+satisfied labels: `Edit` occurs over a hundred times under `src/`, so renaming
+the visible word on the button left the test green on `onEdit` and `isEditing`
+alone. Each file is parsed now, and only JSX text and string literals are kept.
+
+**It compares by EQUALITY.** Substring matching passed on the accessible name
+built from a template, which contains the visible word but is not the word a
+project manager reads on the control.
+
+**A templated label needs BOTH its halves in ONE file.** A label the app
+composes at runtime has no literal to match, so the template's source form and
+its prop value are matched instead. Spread across two files they pass while the
+control they describe no longer exists.
+
+**The floor counts UNIQUE labels.** Counting occurrences let two thirds of the
+quotes be deleted while the floor still held, because several labels are named
+in more than one section.
+
+A red run here is not a broken test. It means a control was renamed and the
+guide now lies about it: fix the guide, or restore the name.
