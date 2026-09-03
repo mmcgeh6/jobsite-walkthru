@@ -1474,3 +1474,92 @@ new API accepts a larger file and a still-cached bundle refuses it. It fails
 closed and heals itself when the bundle updates, so it is a note rather than a
 defect, but before this the client had no ceiling of its own and could not
 disagree in that direction.
+
+## The walkthrough upload is the one request that does not use fetch
+
+`fetch` cannot report how much of a request body has been sent. Streaming a
+request body needs `duplex: "half"` over HTTP/2 and is Chromium-only, so there
+is no cross-browser way to count bytes leaving a phone. `XMLHttpRequest.upload`
+is the only universal one, so `src/lib/upload-walkthrough.ts` exists and
+everything else in the product stays on `customFetch`.
+
+**Five things about it are load-bearing.**
+
+**The body-sent latch comes from the `load` event on `xhr.upload`, never from
+the last progress sample.** A browser is not obliged to deliver a final sample
+at `loaded === total`, so inferring completion from progress can report a fully
+sent body as a partial one. That direction is the dangerous one: a partial body
+cannot have created a job, so retrying is safe, while a full body may have, and
+retrying then puts a second report in the general contractor's Dropbox. Nothing
+in the app can undo it, because `dismissReportJob` accepts only a FAILED job. It
+fails closed: unknown is treated as possibly received.
+
+**`percentOf` floors, and the classification never reads it.** Rounding shows
+100% at 99.6% of the body, and 100 is the number a person reads as "it all
+went". The display is also throttled to whole percent, so it is doubly wrong as
+an input to a decision; the discriminator reads raw byte counts from a ref.
+
+**The abort check is by NAME, never `instanceof Error`.** A cancellation rejects
+with a `DOMException`, and `DOMException` is not an instance of `Error` in jsdom
+while it IS one in a browser (measured on jsdom 30). An `instanceof` guard
+therefore passes in one and fails in the other, and what it does when it fails
+is paint the failure panel for an upload somebody stopped on purpose.
+
+**The mutation sets `networkMode: "always"`, and no component test can see it.**
+jsdom reports `navigator.onLine` true for ever. Under React Query's default
+`"online"`, a mutation is PAUSED while the browser believes itself offline: the
+screen shows an upload running, no XHR exists, Stop aborts a controller nothing
+is listening to, and reconnecting fires the upload later on its own. The options
+are exported so a test can read them, the same way `login.tsx` does.
+
+**The uploader is pinned to the generated client by
+`upload-walkthrough-contract.test.ts`.** It compares the multipart field names
+as a MULTISET, because the server rejects a repeated field with a 400 and a set
+comparison cannot see one appended twice. It also fails if anything under `src/`
+imports or calls the generated `useGenerateReport`, which still exists, still
+compiles, and has no progress, no stop and no failure panel.
+
+## A cancelled upload is classified by a typed error, not by a message
+
+multer raises three different plain `Error`s for a request that ends early:
+`Request error`, `Request aborted` and `Request closed`, and which one you get
+depends on how the connection died. A socket destroy gives the second; a body
+cut short at a proxy can give either of the others. So `tagClientAbort` in
+`error-handler.ts` converts a failure on a request that is destroyed AND whose
+body never finished arriving into a `ClientAbortError`, and both the Sentry
+decision and the log level key on the class.
+
+**Both surfaces, not one.** `isClientFaultError` gates only Sentry; the
+`req.log.error({ err }, "Unhandled error")` line runs for every error either
+way, so the log level is a separate branch. Without both, pressing Stop is an
+ERROR-level line and a Sentry 500 apiece, which is the alert-flood this file
+already fought once for oversized videos.
+
+**The tag is narrow on purpose.** It requires the body to be incomplete as well
+as the socket gone. A destroyed-but-complete request is an ordinary
+response-side failure and stays loud; without that condition this would be a way
+for any client to make a class of server error invisible by hanging up.
+
+## The browser gate cannot see upload progress, so /lab/upload exists
+
+`mobile-gate.mjs` stubs the API by intercepting routes, and an intercepted route
+produces **no** `xhr.upload` progress events. Measured: an 8MB POST through a
+fulfilled route fired zero, against one on a real connection to a local server,
+with that control proving the probe itself worked.
+
+So a gate check that waited for a determinate progress bar on the real screen
+would sit on an element that never rendered and report a clean pass. `/lab/upload`
+renders every visual state from local state instead, unlinked and lazy like
+`/lab/compression` and `/lab/crash`. The gate measures there what only a browser
+can answer (contrast, computed text size, touch targets, 320px layout); which
+state follows which belongs to the component tests, where bytes can be emitted.
+
+## The vendored Progress did not forward its value
+
+`components/ui/progress.tsx` destructured `value` out and used it only for the
+indicator's transform, so the Radix root fell back to its indeterminate state:
+the bar moved correctly and rendered `data-state="indeterminate"` with no
+`aria-valuenow` at all. Visually right, silent to a screen reader. Upstream
+shadcn has the same gap. It is fixed here, and since this directory is a
+vendored fork whose comments a re-vendor deletes, the assertion in
+`home-upload-progress.test.tsx` is what will say so if it regresses.

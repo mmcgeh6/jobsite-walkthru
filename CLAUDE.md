@@ -469,6 +469,14 @@ the long entries were 65% of it when the split was made.
 - **A renderer improvement reaches Dropbox through a fence, and the fence is a database row.** [Full entry](docs/GOTCHAS.md#a-renderer-improvement-reaches-dropbox-through-a-fence-and-the-fence-is-a-database-row)
 
 - **The retention purge is the only code in the product that DELETES from the client's Dropbox, and it addresses files by id rather than by path.** [Full entry](docs/GOTCHAS.md#the-retention-purge-addresses-files-by-id-never-by-path)
+- **The walkthrough upload is the one request that does not use `fetch`, because only XHR reports bytes sent.** [Full entry](docs/GOTCHAS.md#the-walkthrough-upload-is-the-one-request-that-does-not-use-fetch)
+
+- **A cancelled upload is classified by a typed error, not by a message: multer raises three different ones.** [Full entry](docs/GOTCHAS.md#a-cancelled-upload-is-classified-by-a-typed-error-not-by-a-message)
+
+- **The browser gate cannot see upload progress at all, so `/lab/upload` renders the states instead.** [Full entry](docs/GOTCHAS.md#the-browser-gate-cannot-see-upload-progress-so-labupload-exists)
+
+- **The vendored `Progress` did not forward its value, so it announced nothing.** [Full entry](docs/GOTCHAS.md#the-vendored-progress-did-not-forward-its-value)
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 

@@ -5,6 +5,7 @@ import { Home } from "./home";
 import {
   renderWithClient,
   stubFetch,
+  stubXhr,
   jsonResponse,
   pendingForever,
   type FetchStub,
@@ -40,11 +41,8 @@ const PROJECT = {
  * catch-all crashes the page outright, which presents as a missing element
  * rather than as a wrong fixture.
  */
-function stubHome(generate: () => Response | Promise<Response>): FetchStub {
-  return stubFetch((url, init) => {
-    if ((init?.method ?? "GET") === "POST" && url.startsWith("/api/reports")) {
-      return generate();
-    }
+function stubHome(): FetchStub {
+  return stubFetch((url, _init) => {
     if (url.startsWith("/api/auth/me"))
       return jsonResponse({ user: CURRENT_USER });
     if (url.startsWith("/api/projects")) return jsonResponse([PROJECT]);
@@ -64,7 +62,7 @@ function stubHome(generate: () => Response | Promise<Response>): FetchStub {
 }
 
 const generateButton = () =>
-  screen.getByRole("button", { name: /generate report|analyzing site data/i });
+  screen.getByRole("button", { name: /generate report|uploading|finishing/i });
 
 /** The hidden file input. It has no implicit role and is display:none. */
 const fileInput = (): HTMLInputElement => {
@@ -110,7 +108,8 @@ async function readyToGenerate(user: ReturnType<typeof userEvent.setup>) {
 
 describe("the Generate Report button", () => {
   it("keeps focus for the whole analysis, rather than dropping the PM at the top of the page", async () => {
-    stubHome(() => pendingForever());
+    stubHome();
+    stubXhr();
     const user = userEvent.setup();
     renderWithClient(<Home />);
     await readyToGenerate(user);
@@ -128,7 +127,8 @@ describe("the Generate Report button", () => {
   });
 
   it("refuses a second press while one analysis is running", async () => {
-    const fetchStub = stubHome(() => pendingForever());
+    const fetchStub = stubHome();
+    const xhr = stubXhr();
     const user = userEvent.setup();
     renderWithClient(<Home />);
     await readyToGenerate(user);
@@ -144,14 +144,20 @@ describe("the Generate Report button", () => {
     await user.keyboard("{Enter}");
     await user.keyboard(" ");
 
-    const posts = fetchStub.calls.filter(
-      (c) => c.method === "POST" && c.url.startsWith("/api/reports"),
-    );
-    expect(posts).toHaveLength(1);
+    expect(xhr.instances).toHaveLength(1);
+    // Pins the OLD instrument's silence too. Without this line the fetch stub
+    // would sit here recording nothing for ever while looking like coverage,
+    // which is exactly how a test survives the transport underneath it being
+    // replaced.
+    expect(
+      fetchStub.calls.filter(
+        (c) => c.method === "POST" && c.url.startsWith("/api/reports"),
+      ),
+    ).toHaveLength(0);
   });
 
   it("sends nothing when it is blocked, and says so without claiming to be busy", async () => {
-    const fetchStub = stubHome(() => jsonResponse({ id: 1 }));
+    const fetchStub = stubHome();
     const user = userEvent.setup();
     renderWithClient(<Home />);
 
@@ -185,7 +191,8 @@ describe("the Generate Report button", () => {
     // changed label carry the signal, and dimming the one control that explains
     // a several-minute wait is exactly backwards on a sunlit jobsite phone.
     // Without this, moving opacity-50 onto the busy branch measures green.
-    stubHome(() => pendingForever());
+    stubHome();
+    stubXhr();
     const user = userEvent.setup();
     renderWithClient(<Home />);
     await readyToGenerate(user);

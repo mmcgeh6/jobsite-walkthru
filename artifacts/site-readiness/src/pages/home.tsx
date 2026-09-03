@@ -10,6 +10,9 @@ import {
 } from "@workspace/video-upload";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import { UploadFailurePanel } from "@/components/upload-failure-panel";
+import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
 import { Card, CardContent } from "@/components/ui/card";
 import {
   ProjectPicker,
@@ -26,7 +29,6 @@ import {
 } from "lucide-react";
 import {
   useListReports,
-  useGenerateReport,
   useGetReportStats,
   getListReportsQueryKey,
   getListReportJobsQueryKey,
@@ -85,12 +87,15 @@ export function Home() {
   // exact silence this field removes. That is rare between two picker round
   // trips and routine inside jsdom, which would make the test for it flaky.
   const refusalCount = useRef(0);
+  // A success statement that outlives a toast, cleared by the next pick.
+  const [lastAccepted, setLastAccepted] = useState(false);
   const [refusedForSize, setRefusedForSize] = useState<{
     name: string;
     bytes: number;
     nonce: number;
   } | null>(null);
   const refusalPanelRef = useRef<HTMLDivElement>(null);
+  const generateButtonRef = useRef<HTMLButtonElement>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -161,7 +166,42 @@ export function Home() {
   // signal at all for the identical gesture (pick project A, then B, then A).
   const isRowsStale = isFetchingReports && !isLoadingReports;
 
-  const generateMutation = useGenerateReport();
+  const upload = useWalkthroughUpload({
+    // The job id is deliberately unused: there is no report to navigate to yet,
+    // and the uploads panel below already tracks what was queued.
+    onAccepted: () => {
+      // The upload is stored and queued; the report does not exist yet. Say
+      // that, rather than "analysis complete", and say the part that is the
+      // whole point: they can leave.
+      toast({
+        title: "Upload received",
+        description:
+          "Building the report now. You can close this page and come back to it.",
+      });
+      // A statement that outlives the toast, for the same reason the failure
+      // panel is not a toast: the PM may have pocketed the phone for the whole
+      // upload, and Radix closes a toast after five seconds. Cleared by the
+      // next pick, like every other panel here.
+      // AFTER the clear, not before: `clearSelectedFile` resets this flag too,
+      // so setting it first meant the success statement was switched on and
+      // then immediately off by the next line, and nothing was ever shown.
+      clearSelectedFile();
+      setLastAccepted(true);
+      setProject(null);
+      // Wake the panel immediately instead of waiting for its next poll: it
+      // only polls while something is active, and this is what makes
+      // something active.
+      queryClient.invalidateQueries({
+        queryKey: getListReportJobsQueryKey(),
+      });
+    },
+  });
+  const isUploading = upload.isBusy;
+  // Pulled out because the hook returns a fresh object every render, so
+  // depending on `upload` itself would rebuild `acceptVideoFile` and the drop
+  // handlers on every render and defeat their memoisation entirely. `reset` is
+  // stable.
+  const resetUpload = upload.reset;
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -194,7 +234,16 @@ export function Home() {
       // this, a wrong file type chosen after an oversized one raises the toast
       // while the size panel is still on screen, so the PM reads two refusals
       // about two different files at once.
+      //
+      // The upload state is cleared on the SAME line, and that is not tidiness.
+      // Refusing a candidate does not clear `file`, so a good file survives a
+      // size refusal: fail an upload of A, then pick an oversized B, and
+      // without this the failure panel for A and the refusal panel for B are on
+      // screen together, one of them offering to retry a file the other one is
+      // refusing. Found by review; the test drives that exact sequence.
       setRefusedForSize(null);
+      setLastAccepted(false);
+      resetUpload();
 
       if (
         !isAcceptableVideoUpload({
@@ -256,7 +305,7 @@ export function Home() {
       setFile(candidate);
       return true;
     },
-    [toast, dismiss],
+    [toast, dismiss, resetUpload],
   );
 
   const handleDrop = useCallback(
@@ -311,8 +360,18 @@ export function Home() {
     // Without this line a finished report leaves a stale refusal panel beside
     // an empty dropzone, describing a file the PM dealt with minutes ago.
     setRefusedForSize(null);
+    setLastAccepted(false);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
+
+  // After a failure where the whole body was sent, the walkthrough may already
+  // be queued. The panel makes resending take two taps for that reason, and
+  // this button sits three inches away with the file and project still
+  // selected: without this it re-sends in ONE tap and the confirmation guards
+  // nothing. Raised by cross-model review against the confirmation itself.
+  const receiptUncertain =
+    upload.state.status === "failed" &&
+    upload.state.failure.kind === "receipt-unknown";
 
   // The single reason the generate button is disabled, or null when it is
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
@@ -322,7 +381,9 @@ export function Home() {
     ? "Add a video to continue."
     : !project
       ? "Pick a project, or create one, to continue."
-      : null;
+      : receiptUncertain
+        ? "Check Uploads below first. That walkthrough may already be building."
+        : null;
 
   // The dropzone renders as a real <button> when it is empty and a plain <div>
   // once a file is chosen, rather than as one <div> with an onClick in both
@@ -417,53 +478,64 @@ export function Home() {
     target?.focus({ preventScroll: true });
   }, [file]);
 
+  /**
+   * Stop, and hand focus on before the control disappears.
+   *
+   * Pressing Stop unmounts the button that was pressed, and the browser's
+   * fallback for that is `document.body`: a keyboard or screen-reader PM ends
+   * up at the top of the document, mid page, having just used a control. Same
+   * defect the Generate button and the dropzone both already guard against.
+   */
+  // `invalidateQueries` with `refetchType: "all"`, not `refetchQueries`. The
+  // jobs query has no active observer while the panel below is rendering
+  // nothing, and a refetch of a query nobody is watching resolves immediately
+  // without asking the server. That would answer the one question this call
+  // exists to ask, from a stale cache, on the branch where being wrong costs
+  // the client a duplicate report.
+  const refreshJobs = useCallback(() => {
+    queryClient.invalidateQueries({
+      queryKey: getListReportJobsQueryKey(),
+      refetchType: "all",
+    });
+  }, [queryClient]);
+
+  /**
+   * The recovery for a file the browser could not read.
+   *
+   * `clearSelectedFile` alone left the failure panel up, with the same button
+   * on it, and the PM still had to find and activate the dropzone that had just
+   * reappeared. A button whose label is an instruction has to carry it out.
+   */
+  const chooseAnotherVideo = () => {
+    clearSelectedFile();
+    resetUpload();
+    restoreFocusRef.current = true;
+    fileInputRef.current?.click();
+  };
+
+  const handleStop = () => {
+    upload.stop();
+    generateButtonRef.current?.focus({ preventScroll: true });
+  };
+
   const handleGenerate = () => {
     if (!file || !project) return;
 
-    generateMutation.mutate(
-      {
-        data: {
-          video: file,
-          // Exactly one of the two, matching the API contract. Sending both, or
-          // neither, is a 400.
-          ...(project.kind === "existing"
-            ? { project_id: project.id }
-            : { new_project_name: project.name }),
-        },
-      },
-      {
-        onSuccess: () => {
-          // The upload is stored and queued; the report does not exist yet. Say
-          // that, rather than "analysis complete", and say the part that is the
-          // whole point of this change: they can leave.
-          toast({
-            title: "Upload received",
-            description:
-              "Building the report now. You can close this page and come back to it.",
-          });
-          // Clear the form so the same video cannot be queued twice by a second
-          // tap on a button that is no longer busy.
-          clearSelectedFile();
-          setProject(null);
-          // Wake the panel immediately instead of waiting for its next poll: it
-          // only polls while something is active, and this is what makes
-          // something active.
-          queryClient.invalidateQueries({
-            queryKey: getListReportJobsQueryKey(),
-          });
-          // Deliberately no navigation. The PM may already have scrolled away or
-          // walked off, and there is no report to navigate to yet. The panel below
-          // tracks it and the report lands at the top of the list when it is done.
-        },
-        onError: (error) => {
-          toast({
-            title: "Upload Failed",
-            description: error.data?.error || "The upload could not be queued.",
-            variant: "destructive",
-          });
-        },
-      },
-    );
+    // Reads `file` and `project` at PRESS time rather than replaying whatever
+    // the first attempt captured. The project picker is interactive again the
+    // moment an upload fails, so a PM who notices the wrong jobsite, fixes it
+    // and taps Try again must get the jobsite they can see. Filing a report
+    // against the previous one would be silent and would reach the general
+    // contractor.
+    setLastAccepted(false);
+    upload.start({
+      video: file,
+      // Exactly one of the two, matching the API contract. Sending both, or
+      // neither, is a 400.
+      ...(project.kind === "existing"
+        ? { projectId: project.id }
+        : { newProjectName: project.name }),
+    });
   };
 
   return (
@@ -556,15 +628,28 @@ export function Home() {
                             {(file.size / (1024 * 1024)).toFixed(2)} MB
                           </p>
                         </div>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={clearSelectedFile}
-                          className="font-mono text-xs uppercase"
-                          disabled={generateMutation.isPending}
-                        >
-                          <X className="w-3 h-3 mr-2" /> Remove File
-                        </Button>
+                        {/*
+                          NOT RENDERED during an upload, rather than rendered
+                          switched off. It carried `disabled` before, which is
+                          the focus-to-body defect the Generate button below
+                          documents at length. Explaining a dead button was the
+                          other candidate and is worse: the reason would be a
+                          restriction that "Stop upload" lifts, three lines
+                          away, which reads as an apology rather than an
+                          affordance. Two 44px controls side by side, one
+                          keeping the video and one discarding it, is the thing
+                          this avoids.
+                        */}
+                        {!isUploading && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={clearSelectedFile}
+                            className="font-mono text-xs uppercase"
+                          >
+                            <X className="w-3 h-3 mr-2" /> Remove File
+                          </Button>
+                        )}
                       </div>
                     </div>
                   ) : (
@@ -720,10 +805,20 @@ export function Home() {
                     <ProjectPicker
                       value={project}
                       onChange={setProject}
-                      disabled={generateMutation.isPending}
+                      disabled={isUploading}
                     />
 
-                    <div className="bg-secondary/50 p-4 border border-border">
+                    {/*
+                      Hidden while an upload runs. It explains what the product
+                      will do later; the upload's own state is what matters now,
+                      and on a phone this box is pure height between the file
+                      and the button. Operational status outranks product
+                      explanation.
+                    */}
+                    <div
+                      className="bg-secondary/50 p-4 border border-border"
+                      hidden={isUploading}
+                    >
                       <h4 className="font-bold uppercase text-xs tracking-wider mb-2 flex items-center gap-2">
                         <Activity className="w-3 h-3" /> Analysis Protocol
                       </h4>
@@ -738,28 +833,23 @@ export function Home() {
 
                   <div className="mt-8">
                     <Button
+                      ref={generateButtonRef}
                       className={cn(
                         "w-full h-14 text-base font-bold tracking-widest uppercase rounded-none",
-                        (blockedReason !== null ||
-                          generateMutation.isPending) &&
+                        (blockedReason !== null || isUploading) &&
                           "pointer-events-none",
                         // Restores what `disabled:opacity-50` used to paint,
                         // for the blocked case only. The busy case keeps full
                         // contrast on purpose: the spinner and "Analyzing Site
                         // Data" carry that signal, and dimming is invisible on
                         // a sunlit jobsite phone.
-                        blockedReason !== null &&
-                          !generateMutation.isPending &&
-                          "opacity-50",
+                        blockedReason !== null && !isUploading && "opacity-50",
                       )}
                       onClick={() => {
                         // The guard that replaces `disabled`.
                         // pointer-events-none stops a second tap, but a
                         // keyboard Enter reaches this handler regardless.
-                        if (
-                          blockedReason !== null ||
-                          generateMutation.isPending
-                        ) {
+                        if (blockedReason !== null || isUploading) {
                           return;
                         }
                         handleGenerate();
@@ -776,18 +866,16 @@ export function Home() {
                       // which scanned `report-editors.tsx` alone. The scan in
                       // in-flight-focus.test.tsx now walks every component, for
                       // exactly that reason.
-                      aria-disabled={
-                        blockedReason !== null || generateMutation.isPending
-                      }
+                      aria-disabled={blockedReason !== null || isUploading}
                       // Only the in-flight half is "busy". A Generate that is
                       // switched off because no video is attached is not
                       // working on anything.
-                      aria-busy={generateMutation.isPending}
+                      aria-busy={isUploading}
                       aria-describedby={
                         blockedReason ? "generate-blocked-reason" : undefined
                       }
                     >
-                      {generateMutation.isPending ? (
+                      {isUploading ? (
                         <>
                           {/* motion-reduce and aria-hidden to match every other
                               spinner in this product. This one predates the
@@ -802,7 +890,9 @@ export function Home() {
                           />
                           {/* A real ellipsis, matching Saving…, Checking… and
                               Adding… in the editors. */}
-                          Analyzing Site Data…
+                          {upload.state.status === "finishing"
+                            ? "Finishing…"
+                            : "Uploading…"}
                         </>
                       ) : (
                         <>
@@ -814,7 +904,7 @@ export function Home() {
                         </>
                       )}
                     </Button>
-                    {blockedReason && !generateMutation.isPending && (
+                    {blockedReason && !isUploading && (
                       <p
                         id="generate-blocked-reason"
                         className="text-center text-xs font-mono text-muted-foreground mt-3"
@@ -822,16 +912,139 @@ export function Home() {
                         {blockedReason}
                       </p>
                     )}
-                    {/* Now describes the upload, not the analysis. The request
-                        ends when the video is stored, and the report is built
-                        afterwards, so "do not close this window" was not just
-                        stale, it told the PM to stand still for the one part of
-                        the flow they no longer have to wait for. */}
-                    {generateMutation.isPending && (
-                      <p className="text-center text-xs font-mono text-muted-foreground mt-3 animate-pulse motion-reduce:animate-none">
-                        Uploading the video. Keep this page open until it
-                        finishes.
-                      </p>
+                    {/*
+                      THE UPLOAD STATE LIVES HERE, directly under the control
+                      that starts it, and that placement was reversed during
+                      review. It was going to sit on the chosen-file card, which
+                      reads better on a desktop and is wrong on a phone: the
+                      columns stack left then right, so the file card is at the
+                      top of the page and this button is at the bottom. A PM who
+                      taps Generate is looking at the bottom, and a percentage
+                      painted 400px above the fold reproduces the exact defect
+                      this card exists to remove.
+
+                      Text is 16px foreground and does not pulse. The old helper
+                      line was 12px, muted, monospaced and animated, which made
+                      the most important status on the screen the least readable
+                      thing on it in daylight.
+                    */}
+                    {/*
+                      Announced separately and sparingly. This block holds the
+                      percentage, which changes up to a hundred times, so it
+                      must NOT be a live region: inside one a screen reader
+                      reads every change, and a project manager who uses
+                      VoiceOver would get a hundred interruptions over a four
+                      minute upload. The progressbar exposes aria-valuenow for
+                      anyone who asks; the region below announces only the four
+                      quarter marks and the phase changes.
+                    */}
+                    <p aria-live="polite" className="sr-only">
+                      {upload.announcement}
+                    </p>
+                    <div data-testid="upload-status" className="mt-4 space-y-2">
+                      {upload.state.status === "starting" && (
+                        <p className="text-base font-semibold">
+                          Starting the upload…
+                        </p>
+                      )}
+
+                      {upload.state.status === "sending" &&
+                        (upload.state.percent === null ? (
+                          /*
+                            No bar at all when the total is unknown, rather than
+                            a bar that cannot move. The vendored Progress with
+                            no value paints translateX(-100%): present, empty
+                            and motionless, which is the frozen-spinner failure
+                            this card is fixing, with a box drawn round it.
+                          */
+                          <p className="text-base font-semibold">
+                            Uploading… percentage unavailable.
+                          </p>
+                        ) : (
+                          <>
+                            <p className="text-base font-semibold tabular-nums">
+                              Uploading… {upload.state.percent}%
+                            </p>
+                            <Progress
+                              value={upload.state.percent}
+                              aria-label="Upload progress"
+                              /*
+                                Square and thick, overriding the vendored
+                                rounded-full h-2. Eight translucent pixels is
+                                close to invisible on a phone in sunlight, and a
+                                bar nobody can see reads as no bar rather than
+                                as 0%. The border is what separates the empty
+                                track from the card behind it.
+                              */
+                              className="h-4 rounded-none border-2 border-foreground bg-background [&>div]:bg-primary"
+                            />
+                          </>
+                        ))}
+
+                      {upload.state.status === "finishing" && (
+                        /*
+                          100% is not done. The last byte leaving the phone is
+                          not the server having stored it, created the job and
+                          answered, which on a 300MB walkthrough is real
+                          seconds. A bar parked at 100% reads as frozen, so the
+                          label stops being a percentage and says who is working
+                          now. The stop control is gone here on purpose: once
+                          the body is sent, nothing on this device can cancel
+                          receipt, and a control that cannot do what it says is
+                          worse than no control.
+                        */
+                        <p className="text-base font-semibold">
+                          Upload sent. Confirming receipt…
+                        </p>
+                      )}
+
+                      {(upload.state.status === "starting" ||
+                        upload.state.status === "sending") && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={handleStop}
+                          className="w-full rounded-none font-mono text-xs uppercase"
+                        >
+                          Stop upload
+                        </Button>
+                      )}
+
+                      {upload.state.status === "stopped" && (
+                        /*
+                          Cancelling used to show nothing, on the reasoning that
+                          the PM knows what they did. That is missing feedback,
+                          not restraint: on a bad link a screen that simply
+                          stops moving cannot be told apart from one that froze,
+                          which is the ambiguity this whole card removes.
+                        */
+                        <p
+                          data-testid="upload-stopped"
+                          className="text-base font-semibold"
+                        >
+                          Upload stopped. Your video is still attached.
+                        </p>
+                      )}
+
+                      {lastAccepted && (
+                        <p
+                          data-testid="upload-accepted"
+                          className="text-base font-semibold"
+                        >
+                          Upload received. The report is building, see Uploads
+                          below.
+                        </p>
+                      )}
+                    </div>
+
+                    {upload.state.status === "failed" && (
+                      <UploadFailurePanel
+                        failure={upload.state.failure}
+                        projectLabel={project ? project.name : null}
+                        onRetry={handleGenerate}
+                        onRemove={chooseAnotherVideo}
+                        onCheckJobs={refreshJobs}
+                      />
                     )}
                   </div>
                 </div>

@@ -13,6 +13,7 @@ import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
 import {
   renderWithClient,
   stubFetch,
+  stubXhr,
   jsonResponse,
   type FetchStub,
 } from "@/test/utils";
@@ -266,6 +267,7 @@ describe("a walkthrough too big to upload is refused before it is sent", () => {
    */
   it("sends nothing for a refused file, and does send for an accepted one", async () => {
     const stub = stubAll();
+    const xhr = stubXhr();
     renderWithClient(
       <>
         <Home />
@@ -274,7 +276,12 @@ describe("a walkthrough too big to upload is refused before it is sent", () => {
     );
     await waitFor(dropzoneButton);
 
-    const uploads = () =>
+    // Counted on the transport that actually carries a walkthrough now. The
+    // fetch count is kept as well and asserted to stay at zero, because a
+    // refusal test whose only instrument is the transport the upload no longer
+    // uses would report a clean pass whatever the picker did.
+    const uploads = () => xhr.instances;
+    const fetchUploads = () =>
       stub.calls.filter(
         (c) => c.url.startsWith("/api/reports") && c.method === "POST",
       );
@@ -301,5 +308,6 @@ describe("a walkthrough too big to upload is refused before it is sent", () => {
     await user.click(screen.getByRole("button", { name: /generate report/i }));
 
     await waitFor(() => expect(uploads().length).toBeGreaterThan(0));
+    expect(fetchUploads()).toHaveLength(0);
   });
 });

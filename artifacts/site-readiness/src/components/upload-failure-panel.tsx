@@ -1,0 +1,213 @@
+import { useEffect, useId, useState } from "react";
+import { AlertTriangle } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import type { UploadFailure } from "@/lib/use-walkthrough-upload";
+
+/**
+ * What the project manager sees when an upload did not get through.
+ *
+ * A PANEL, NOT A TOAST, and the reason is the same one that put the oversized
+ * refusal on a panel: the recovery takes minutes and may take the PM out of the
+ * app. `Toaster` passes no `duration`, so Radix closes a toast after 5000ms and
+ * `TOAST_LIMIT` is 1. An upload that fails four minutes after the tap fails to
+ * a pocketed phone, and by the time anyone looks the toast is gone and the
+ * screen shows no record that anything happened. The test for this renders the
+ * page with NO `Toaster` mounted at all.
+ *
+ * EVERY BRANCH ANSWERS THREE QUESTIONS IN THIS ORDER: what happened, whether
+ * the video is safe, and what to press. Never a status code, never "server",
+ * never "queued".
+ */
+export function UploadFailurePanel({
+  failure,
+  projectLabel,
+  onRetry,
+  onRemove,
+  onCheckJobs,
+}: {
+  failure: UploadFailure;
+  projectLabel: string | null;
+  onRetry: () => void;
+  onRemove: () => void;
+  onCheckJobs: () => void;
+}) {
+  const uncertain = failure.kind === "receipt-unknown";
+  const noteId = useId();
+  // A CONFIRM STEP ON THIS BRANCH ONLY, and it is the only fence there is.
+  // Sending again here may produce a second analysis and a second report into
+  // the general contractor's Dropbox, and the API cannot dismiss a queued job,
+  // so there is no undo. A server-side idempotency key is the real fix and is
+  // its own card; until it lands, the second tap is what stands between a
+  // mistaken thumb and a duplicate the client sees.
+  const [confirming, setConfirming] = useState(false);
+
+  // The uncertain branch tells the PM to check Uploads, so the list
+  // it points at is refreshed as this mounts. The panel below only polls while
+  // something is active and renders nothing when the list is empty, so without
+  // this the sentence can point at a stale list, or at nothing at all.
+  useEffect(() => {
+    if (!uncertain) return;
+    // BOUNDED RE-CHECK, not one refresh. The connection can die after the body
+    // has landed but while the server is still validating it and inserting the
+    // job row, so an immediate look can come back empty. `JobStatusPanel` does
+    // not poll while its list is empty, so nothing would ever look again, and
+    // the panel would be telling the PM to check a list that will fill up after
+    // they have stopped looking. Four looks over fifteen seconds, then stop:
+    // this is a recovery hint, not a subscription.
+    const delays = [0, 3000, 8000, 15000];
+    const timers = delays.map((delay) => setTimeout(onCheckJobs, delay));
+    return () => timers.forEach(clearTimeout);
+  }, [uncertain, onCheckJobs]);
+
+  return (
+    <div
+      data-testid="upload-failure"
+      className="mt-4 border-2 border-destructive bg-destructive/10 p-4 flex items-start gap-3"
+    >
+      <AlertTriangle
+        className="w-5 h-5 mt-0.5 shrink-0 text-destructive"
+        aria-hidden="true"
+      />
+      <div className="min-w-0 space-y-2 w-full">
+        {/*
+          role="alert" covers the MESSAGE only, not the buttons below it. An
+          alert is atomic, so wrapping the controls too makes every announcement
+          recite "Try again, sending again starts from the beginning" after the
+          sentence that matters.
+        */}
+        <div role="alert" className="space-y-2">
+          {failure.kind === "incomplete" && (
+            <>
+              <p className="font-bold text-base">
+                {failure.percent === null
+                  ? "The upload stopped before it finished."
+                  : `The upload stopped at ${failure.percent}%.`}
+              </p>
+              <p className="text-base">
+                Your video is still attached. Check your signal and send it
+                again.
+              </p>
+            </>
+          )}
+
+          {failure.kind === "receipt-unknown" && (
+            <>
+              {/*
+              The dangerous branch. Every byte left the phone, so the server may
+              already have stored the walkthrough and queued the report, and
+              nothing in this app can delete a queued job: the API accepts a
+              dismiss only for a FAILED one. A second upload therefore means a
+              second analysis and a second report into the general contractor's
+              Dropbox.
+
+              It says "may" rather than naming a job, deliberately. Matching a
+              job to this upload is not possible today: a job carries only a
+              project NAME, names are not unique, and its timestamp is a naive
+              server clock being compared against a phone. An honest maybe beats
+              a confident wrong answer about the client's own deliverable.
+            */}
+              <p className="font-bold text-base">
+                The whole video was sent, but we did not hear back.
+              </p>
+              <p className="text-base">
+                It may already have been received. Check Recent Inspections
+                below before sending it again, or the contractor gets two
+                reports.
+              </p>
+            </>
+          )}
+
+          {failure.kind === "refused" && (
+            <>
+              <p className="font-bold text-base">
+                The upload was not accepted.
+              </p>
+              <p className="text-base break-words">{failure.message}</p>
+            </>
+          )}
+
+          {failure.kind === "unauthorized" && (
+            <>
+              {/*
+              No retry offered. The session is gone, so sending 300MB again
+              earns another 401 and costs the PM the whole transfer to find out.
+            */}
+              <p className="font-bold text-base">You were signed out.</p>
+              <p className="text-base">
+                Sign in again, then send the walkthrough. Your video is still
+                attached.
+              </p>
+            </>
+          )}
+
+          {failure.kind === "file-unavailable" && (
+            <>
+              <p className="font-bold text-base">
+                This video could not be read from the phone.
+              </p>
+              <p className="text-base">
+                Choose it from the camera roll again. This can happen when the
+                phone is locked during a long upload.
+              </p>
+            </>
+          )}
+        </div>
+
+        {failure.kind !== "unauthorized" &&
+          failure.kind !== "file-unavailable" && (
+            <>
+              {projectLabel && (
+                <p className="text-sm font-mono break-words">
+                  Sending to: {projectLabel}
+                </p>
+              )}
+              <div className="flex flex-col gap-2 pt-1">
+                <Button
+                  type="button"
+                  variant={uncertain ? "outline" : "default"}
+                  onClick={() => {
+                    if (uncertain && !confirming) {
+                      setConfirming(true);
+                      return;
+                    }
+                    onRetry();
+                  }}
+                  aria-describedby={noteId}
+                  className="w-full rounded-none font-mono text-xs uppercase"
+                >
+                  {uncertain
+                    ? confirming
+                      ? "Yes, Send It Again"
+                      : "Send It Again"
+                    : "Try Again"}
+                </Button>
+                {/*
+                  Said out loud because the panel above it names a percentage,
+                  and "Try again" directly under "stopped at 62%" reads as
+                  "resume from 62%". It does not resume. Discovering that on a
+                  300MB file over a jobsite link is the worst moment in this
+                  flow, and it is a moment the copy would have created.
+                */}
+                <p id={noteId} className="text-sm">
+                  {uncertain && confirming
+                    ? "This may create a second report. Check Recent Inspections first."
+                    : "Sending again starts from the beginning."}
+                </p>
+              </div>
+            </>
+          )}
+
+        {failure.kind === "file-unavailable" && (
+          <Button
+            type="button"
+            variant="default"
+            onClick={onRemove}
+            className="w-full rounded-none font-mono text-xs uppercase mt-1"
+          >
+            Choose Video Again
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}

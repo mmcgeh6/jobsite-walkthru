@@ -21,10 +21,64 @@ const NON_VIDEO_REJECTION_MESSAGE = "Only video files are accepted";
 export function isClientFaultError(err: unknown): boolean {
   return (
     err instanceof MulterError ||
+    err instanceof ClientAbortError ||
     (err instanceof Error && err.message === NON_VIDEO_REJECTION_MESSAGE) ||
     isBodyParserError(err)
   );
 }
+
+/**
+ * The client went away before it finished sending its body.
+ *
+ * WHY THIS IS A CLASS AND NOT A MESSAGE MATCH. multer raises three different
+ * plain `Error`s for a request that ends early: "Request error", "Request
+ * aborted" and "Request closed" (`make-middleware.js`), and which one you get
+ * depends on how the connection died. A direct socket destroy produces
+ * "Request aborted"; a body cut short at a proxy can surface as either of the
+ * others. Matching one string would be inert for the other two, silently, and
+ * the thing it is meant to prevent would come back with nothing to show for it.
+ * The comment at the top of this file already records that a message match on
+ * a third party's string is a defect waiting to happen; this is the same trap
+ * one file over.
+ *
+ * WHY IT EXISTS AT ALL. Until the upload screen gained a Stop control, a
+ * cancelled upload was rare. It is now an ordinary thing a project manager does
+ * on purpose, on the most used write path in the product. Untagged, every one
+ * of them is logged at ERROR level as "Unhandled error" and handed to Sentry as
+ * a 500, which is exactly the alert-flood-and-quota-burn failure this file
+ * already fought once for oversized videos.
+ */
+export class ClientAbortError extends Error {
+  readonly name = "ClientAbortError";
+  constructor(cause: unknown) {
+    super("The client closed the request before it finished sending");
+    Object.setPrototypeOf(this, new.target.prototype);
+    this.cause = cause;
+  }
+}
+
+/**
+ * Tag an error raised while the request body was still arriving and the socket
+ * has gone. Registered BEFORE Sentry's error hand-off so both the capture
+ * decision and the log level below see the typed error rather than the raw one.
+ *
+ * NARROW ON PURPOSE: it requires BOTH that the request was destroyed and that
+ * its body was never fully read. A destroyed-but-complete request is an
+ * ordinary response-side failure and stays loud. Without the second condition
+ * this would be a way for any client to make a class of server error invisible
+ * by hanging up.
+ */
+export const tagClientAbort: ErrorRequestHandler = (err, req, _res, next) => {
+  if (err instanceof ClientAbortError) {
+    next(err);
+    return;
+  }
+  if (req.destroyed && !req.readableEnded) {
+    next(new ClientAbortError(err));
+    return;
+  }
+  next(err);
+};
 
 /**
  * Express 5 error-handling middleware. Converts errors that escape a route's own
@@ -41,13 +95,34 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
   // Log first so a failure is recorded even on the streaming path below, where
   // we can't own the response. Runs at most once per request — the branches
   // below are terminal.
-  req.log.error({ err }, "Unhandled error");
+  //
+  // A cancelled upload is recorded, and deliberately NOT at error level. It is
+  // something a project manager did on purpose, so it belongs in the log as an
+  // event rather than as a fault; leaving it at error means every Stop press
+  // reads like an incident. This is the half `isClientFaultError` cannot do on
+  // its own: that predicate gates only Sentry (see app.ts), while this line
+  // runs for every error either way.
+  if (err instanceof ClientAbortError) {
+    req.log.info({ err }, "Client closed the request before it finished");
+  } else {
+    req.log.error({ err }, "Unhandled error");
+  }
 
   // A streaming response (e.g. a PDF or image piped into res) may already have
   // sent headers; writing a JSON body now would throw. Hand back to Express's
   // default handler, which aborts the connection.
   if (res.headersSent) {
     next(err);
+    return;
+  }
+
+  // Nothing is left to answer: the socket that would carry a response is the
+  // one that went away. Ending here rather than falling through keeps a
+  // cancelled upload out of the generic 500 branch, which would otherwise make
+  // the everyday act of pressing Stop indistinguishable from a server fault in
+  // any downstream count of 500s.
+  if (err instanceof ClientAbortError) {
+    res.end();
     return;
   }
 

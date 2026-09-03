@@ -4,7 +4,11 @@ import cors from "cors";
 import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
-import { errorHandler, isClientFaultError } from "./middlewares/error-handler";
+import {
+  errorHandler,
+  isClientFaultError,
+  tagClientAbort,
+} from "./middlewares/error-handler";
 
 const app: Express = express();
 
@@ -38,6 +42,13 @@ app.use((_req, res, next) => {
 });
 
 app.use("/api", router);
+
+// BEFORE Sentry's hand-off, so both the capture decision below and the log
+// level in errorHandler see a typed ClientAbortError rather than one of the
+// three different plain Errors multer raises for a request that ended early.
+// Ordering is the whole point: registered after Sentry, this would tag an
+// error that had already been reported.
+app.use(tagClientAbort);
 
 // Sentry's error hand-off sits between the routes and errorHandler: it
 // captures then forwards, so errorHandler still owns the response shape

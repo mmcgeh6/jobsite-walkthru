@@ -296,3 +296,179 @@ export function errorResponse(status = 500, detail = "boom"): Response {
 export function pendingForever(): Promise<Response> {
   return new Promise<Response>(() => {});
 }
+
+// ---------------------------------------------------------------------------
+// XMLHttpRequest double
+// ---------------------------------------------------------------------------
+
+type RecordedForm = RecordedCall["form"];
+
+/** One request the component made, and the handles to drive it. */
+export type XhrInstance = {
+  method: string;
+  url: string;
+  withCredentials: boolean;
+  /** Read eagerly at `send`, for the same reason `stubFetch` reads eagerly. */
+  form: RecordedForm;
+  /** True once the product called `abort()`. */
+  aborted: boolean;
+  /** Emit one upload progress sample. `total` null means not computable. */
+  uploadProgress(loaded: number, total?: number | null): void;
+  /** The browser's own "the body is gone" signal, `load` on `xhr.upload`. */
+  uploadComplete(): void;
+  /** The server answered. */
+  respond(status: number, body?: unknown): void;
+  /** The link died: an `error` event, which carries status 0 and no cause. */
+  failTransport(): void;
+};
+
+export type XhrStub = {
+  instances: XhrInstance[];
+  /** The most recent request, or a readable failure if nothing was sent. */
+  last(): XhrInstance;
+};
+
+/**
+ * Replace global `XMLHttpRequest` and record what the component sent.
+ *
+ * WHY THIS EXISTS AT ALL, and why it is here rather than in one test file. The
+ * walkthrough upload is the one request in this product that does not go
+ * through `fetch`, because only XHR reports bytes sent. Every other test on
+ * that screen drives `stubFetch`. Once the upload moved off `fetch`, any test
+ * still asserting the upload through `stubFetch` asserts nothing at all, and
+ * does it while staying green. Putting the double beside `stubFetch` is what
+ * makes that visible to the next person who opens this file.
+ *
+ * IT IS A STATE MACHINE, NOT A BAG OF EMITTERS, and that is deliberate. A fake
+ * that lets a test emit any event in any order can prove a component survives
+ * sequences a real browser never produces, while never exercising the ones it
+ * does. So: `open` then `send` then EXACTLY ONE terminal outcome, and driving
+ * it out of order throws with the sequence it was in. In particular `abort()`
+ * dispatches its own terminal event, because the real one does; a test that had
+ * to call `abort()` and then hand-fire the abort event would be proving the
+ * product handles an event the browser delivers on its own.
+ */
+export function stubXhr(): XhrStub {
+  const instances: XhrInstance[] = [];
+
+  class FakeXhr {
+    status = 0;
+    statusText = "";
+    responseText = "";
+    withCredentials = false;
+    readonly upload = new EventTarget();
+
+    #target = new EventTarget();
+    #method = "";
+    #url = "";
+    #state: "new" | "open" | "sent" | "done" = "new";
+    #instance: XhrInstance | null = null;
+
+    addEventListener(type: string, fn: EventListener) {
+      this.#target.addEventListener(type, fn);
+    }
+    removeEventListener(type: string, fn: EventListener) {
+      this.#target.removeEventListener(type, fn);
+    }
+
+    open(method: string, url: string) {
+      this.#method = method;
+      this.#url = url;
+      this.#state = "open";
+    }
+
+    abort() {
+      if (this.#instance) this.#instance.aborted = true;
+      // The real one dispatches this itself. See the docblock.
+      if (this.#state === "sent") {
+        this.#state = "done";
+        this.#target.dispatchEvent(new Event("abort"));
+      }
+    }
+
+    send(body: unknown) {
+      if (this.#state !== "open") {
+        throw new Error(`stubXhr: send() called while ${this.#state}`);
+      }
+      this.#state = "sent";
+
+      let form: RecordedForm;
+      if (body instanceof FormData) {
+        form = {};
+        for (const [key, value] of body.entries()) {
+          form[key] =
+            typeof value === "string"
+              ? value
+              : { filename: value.name, size: value.size, type: value.type };
+        }
+      }
+
+      const xhr = this;
+      const guard = (what: string) => {
+        if (xhr.#state === "done") {
+          throw new Error(
+            `stubXhr: ${what} after this request already finished`,
+          );
+        }
+      };
+
+      const instance: XhrInstance = {
+        method: this.#method,
+        url: this.#url,
+        withCredentials: this.withCredentials,
+        form,
+        aborted: false,
+        uploadProgress(loaded, total = undefined) {
+          guard("uploadProgress()");
+          const computable = total !== null && total !== undefined;
+          xhr.upload.dispatchEvent(
+            new ProgressEvent("progress", {
+              loaded,
+              total: computable ? total : 0,
+              lengthComputable: computable,
+            }),
+          );
+        },
+        uploadComplete() {
+          guard("uploadComplete()");
+          xhr.upload.dispatchEvent(new ProgressEvent("load"));
+        },
+        respond(status, responseBody) {
+          guard("respond()");
+          xhr.#state = "done";
+          xhr.status = status;
+          xhr.statusText = status === 202 ? "Accepted" : "";
+          xhr.responseText =
+            responseBody === undefined
+              ? ""
+              : typeof responseBody === "string"
+                ? responseBody
+                : JSON.stringify(responseBody);
+          xhr.#target.dispatchEvent(new Event("load"));
+        },
+        failTransport() {
+          guard("failTransport()");
+          xhr.#state = "done";
+          xhr.status = 0;
+          xhr.#target.dispatchEvent(new Event("error"));
+        },
+      };
+
+      this.#instance = instance;
+      instances.push(instance);
+    }
+  }
+
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+
+  return {
+    instances,
+    last() {
+      const found = instances[instances.length - 1];
+      if (!found) {
+        throw new Error("stubXhr: no request was sent");
+      }
+      return found;
+    },
+  };
+}
