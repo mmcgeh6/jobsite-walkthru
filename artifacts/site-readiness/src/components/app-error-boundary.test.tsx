@@ -80,6 +80,38 @@ describe("a failed screen load", () => {
     expect(await screen.findByText("the screen loaded")).toBeInTheDocument();
   });
 
+  it("reaches the terminal state when the SAME load fails twice", async () => {
+    const user = userEvent.setup();
+    const { load, calls } = deferredLoader();
+    const gone = () =>
+      new Error("Failed to fetch dynamically imported module: /assets/x.js");
+
+    render(
+      <AppErrorBoundary>
+        <LazyRoute load={load} label="Loading…" />
+      </AppErrorBoundary>,
+    );
+    calls[0]!.reject(gone());
+    await screen.findByRole("button", { name: "Try again" });
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+
+    // THE CASE THIS TEST EXISTS FOR. Retrying commits the waiting state while
+    // the second request is still in flight, so anything that treats a commit
+    // as recovery has already forgotten the first failure by this line, and a
+    // chunk a deploy has replaced would offer Retry for ever without once
+    // saying to go back or close the tab.
+    calls[1]!.reject(gone());
+
+    expect(
+      await screen.findByText(/trying again did not fix it/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Try again" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("does not re-request on a parent re-render that is not a remount", async () => {
     const { load, calls } = deferredLoader();
     const { rerender } = render(
@@ -170,15 +202,14 @@ describe("a later, unrelated crash", () => {
   it("starts a NEW incident rather than opening in the exhausted state", async () => {
     const user = userEvent.setup();
 
-    /** Throws on the first render of each mount, then behaves. */
-    function ThrowsOncePerMount({ fail }: { fail: boolean }) {
-      if (fail) throw new Error("first failure");
+    function Throws({ fault }: { fault: string | null }) {
+      if (fault) throw new Error(fault);
       return <p>working</p>;
     }
 
     const { rerender } = render(
       <AppErrorBoundary>
-        <ThrowsOncePerMount fail />
+        <Throws fault="the first fault" />
       </AppErrorBoundary>,
     );
 
@@ -188,18 +219,18 @@ describe("a later, unrelated crash", () => {
 
     rerender(
       <AppErrorBoundary>
-        <ThrowsOncePerMount fail={false} />
+        <Throws fault={null} />
       </AppErrorBoundary>,
     );
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("working")).toBeInTheDocument();
 
-    // Second, independent crash. Without a counter that clears on a
-    // successful render, this would be failure number two and would offer
-    // no retry at all for something that had never been retried.
+    // A second, genuinely UNRELATED fault. Counting every error as one run of
+    // failures would open this in the terminal state and offer no retry for
+    // something that had never been retried once.
     rerender(
       <AppErrorBoundary>
-        <ThrowsOncePerMount fail />
+        <Throws fault="an unrelated fault, somewhere else entirely" />
       </AppErrorBoundary>,
     );
 
