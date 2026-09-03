@@ -61,6 +61,25 @@ describe("asking for a reset link", () => {
     expect(screen.queryByText(/on its way/i)).toBeNull();
   });
 
+  it("stops promising a link once it says nothing can send one", async () => {
+    // Regression: found by live QA against production on 2026-09-03.
+    // Both sentences were on screen together, one directly above the other:
+    // "we will send you a link" and "reset is not switched on yet". The
+    // existing tests could not see it, because they checked that the refusal
+    // appears and that the success copy does not, never that the standing
+    // promise survives the refusal.
+    stubFetch(() => errorResponse(503, "not available"));
+    renderWithClient(<ForgotPassword />);
+
+    expect(screen.getByText(/we will send you a link/i)).toBeVisible();
+
+    await userEvent.type(screen.getByLabelText(/email/i), "pm@tmeco.com");
+    await userEvent.click(screen.getByRole("button", { name: /send reset/i }));
+
+    await screen.findByRole("alert");
+    expect(screen.queryByText(/we will send you a link/i)).toBeNull();
+  });
+
   it("distinguishes being throttled from a server fault", async () => {
     stubFetch(() => errorResponse(429, "too many"));
     renderWithClient(<ForgotPassword />);

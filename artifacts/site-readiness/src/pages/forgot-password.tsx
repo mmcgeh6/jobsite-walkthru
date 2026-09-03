@@ -95,10 +95,18 @@ export function ForgotPassword() {
   return (
     <AuthShell title="Reset password" subtitle="Site readiness report tool">
       <form onSubmit={handleSubmit} noValidate className="space-y-5">
-        <p className="font-mono text-sm leading-relaxed">
-          Enter the email you sign in with and we will send you a link to set a
-          new password.
-        </p>
+        {/* Hidden once the deployment has said reset is not switched on. The
+            two sentences are true at different times and were on screen
+            together: a promise to send a link, directly above a message
+            saying nothing can send one. Live QA is what found it, because
+            the tests checked that the refusal appears and that the success
+            copy does not, never that the standing promise survives it. */}
+        {problem !== UNAVAILABLE && (
+          <p className="font-mono text-sm leading-relaxed">
+            Enter the email you sign in with and we will send you a link to set
+            a new password.
+          </p>
+        )}
 
         {problem && (
           <p
