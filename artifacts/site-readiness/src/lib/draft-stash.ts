@@ -197,9 +197,15 @@ export interface StashedDraft<T> {
  * version and it is not backward compatible: the build before this card reads
  * its key with `JSON.parse(raw) as T` and hands the whole wrapper back AS the
  * draft. Every editor then calls `.trim()` or `.map()` on an object during
- * render, throws, and takes the report page down with no error boundary to
- * catch it. sessionStorage survives a refresh, so the white screen sticks until
- * the tab is closed.
+ * render and throws.
+ *
+ * That throw is CAUGHT now, by the app error boundary above the routes, so it
+ * paints the recovery screen instead of a blank page. What has not changed is
+ * the part that makes this shape worth avoiding: sessionStorage survives a
+ * refresh, so reloading walks straight back into the same throw, and the fault
+ * sticks until the tab is closed. That is exactly the advice the recovery
+ * screen gives once retrying has failed, and this is the case it was written
+ * for.
  *
  * That is not hypothetical. Render has a rollback button, this app is deployed
  * by merging to main, and a rollback after this ships is exactly the sequence.

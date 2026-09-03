@@ -1,4 +1,3 @@
-import { Suspense, lazy } from "react";
 import { Switch, Route, Router as WouterRouter } from "wouter";
 import {
   QueryClient,
@@ -17,9 +16,8 @@ import { HowTo } from "@/pages/how-to";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
-
-// Lazy so the encoder plumbing stays out of the main bundle. See the route.
-const CompressionLab = lazy(() => import("@/pages/compression-lab"));
+import { AppErrorBoundary } from "@/components/app-error-boundary";
+import { LazyRoute } from "@/components/lazy-route";
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
 // expired session), so a global handler must ignore them.
@@ -118,12 +116,14 @@ function Router() {
         </RequireAuth>
       </Route>
       {/* The guide, reached from the header on every signed-in screen.
-          EAGER, unlike its neighbour below, and the reason is the failure mode
-          rather than the size: nothing in this app catches a rejected chunk
-          request, so a lazy route on a jobsite link can blank the page with no
-          way back. The page is static prose importing nothing of its own, and
-          it is a fraction of a main chunk already past 500kB, so loading it up
-          front costs a project manager nothing they can measure. */}
+          EAGER, and the reason is now size rather than the failure mode. It
+          was made eager because nothing caught a rejected chunk request, and
+          this file no longer has that problem: the boundary below covers a
+          failed load and offers a way out of it. What remains is that the page
+          is static prose importing nothing of its own, and a fraction of a
+          main chunk already past 500kB, so loading it up front costs a project
+          manager nothing they can measure. Splitting it is a bundle decision
+          now, not a safety one. */}
       <Route path="/how-to">
         <RequireAuth>
           <HowTo />
@@ -136,21 +136,34 @@ function Router() {
         and no machine here can decode this client's HEVC footage.
 
         Lazy, so its encoder plumbing is not in the bundle every project
-        manager downloads on a jobsite. The Suspense fallback is not decoration:
+        manager downloads on a jobsite. The waiting state is not decoration:
         without one, the first thing the tester sees on a slow link is a blank
         screen, and a blank screen is indistinguishable from a broken address.
+
+        `LazyRoute` rather than a bare lazy component, because a rejected load
+        is remembered for the life of the payload and the recovery screen's
+        Retry would otherwise be a control that cannot work.
       */}
       <Route path="/lab/compression">
         <RequireAuth>
-          <Suspense
-            fallback={
-              <p className="p-6 text-sm text-muted-foreground">
-                Loading the compression check…
-              </p>
-            }
-          >
-            <CompressionLab />
-          </Suspense>
+          <LazyRoute
+            load={() => import("@/pages/compression-lab")}
+            label="Loading the compression check…"
+          />
+        </RequireAuth>
+      </Route>
+      {/*
+        The other diagnostic: a deliberate throw, so the recovery screen can be
+        seen working in production, where there is no staging. Unlinked, and
+        split for the same reason as its neighbour above: nobody navigates here
+        on a jobsite, so it does not belong in the bundle everybody downloads.
+      */}
+      <Route path="/lab/crash">
+        <RequireAuth>
+          <LazyRoute
+            load={() => import("@/pages/crash-probe")}
+            label="Loading the crash probe…"
+          />
         </RequireAuth>
       </Route>
       <Route component={NotFound} />
@@ -163,7 +176,16 @@ function App() {
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
-          <Router />
+          {/*
+            INSIDE the router, so the recovery screen is reached with routing
+            available, and ABOVE the switch, so it covers every route rather
+            than one. It does not cover these providers, nor a module that
+            throws while being imported; `app-error-boundary.tsx` names the
+            class it actually catches.
+          */}
+          <AppErrorBoundary>
+            <Router />
+          </AppErrorBoundary>
         </WouterRouter>
         <Toaster />
       </TooltipProvider>
