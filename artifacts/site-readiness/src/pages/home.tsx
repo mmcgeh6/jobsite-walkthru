@@ -195,6 +195,11 @@ export function Home() {
     },
   });
   const isUploading = upload.isBusy;
+  // Pulled out because the hook returns a fresh object every render, so
+  // depending on `upload` itself would rebuild `acceptVideoFile` and the drop
+  // handlers on every render and defeat their memoisation entirely. `reset` is
+  // stable.
+  const resetUpload = upload.reset;
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -236,7 +241,7 @@ export function Home() {
       // refusing. Found by review; the test drives that exact sequence.
       setRefusedForSize(null);
       setLastAccepted(false);
-      upload.reset();
+      resetUpload();
 
       if (
         !isAcceptableVideoUpload({
@@ -298,7 +303,7 @@ export function Home() {
       setFile(candidate);
       return true;
     },
-    [toast, dismiss, upload],
+    [toast, dismiss, resetUpload],
   );
 
   const handleDrop = useCallback(
