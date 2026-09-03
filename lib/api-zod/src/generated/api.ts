@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.24.0
+ * OpenAPI spec version: 0.26.0
  */
 import * as zod from 'zod';
 
@@ -49,6 +49,29 @@ export const LoginResponse = zod.object({
   "email": zod.string(),
   "name": zod.string()
 })
+})
+
+
+/**
+ * Answers identically for an address that has an account and one that does not, so it cannot be used to find out who has an account. A deployment with no delivery configured refuses every address alike, for the same reason.
+ * @summary Ask for a password reset link
+ */
+export const RequestPasswordResetBody = zod.object({
+  "email": zod.string().email()
+})
+
+
+/**
+ * Redeems a one-time token, sets the new password and signs the account out everywhere, in one transaction. A token that is expired, unknown or already used is refused the same way.
+ * @summary Set a new password using a reset link
+ */
+export const resetPasswordBodyPasswordMin = 12;
+
+
+
+export const ResetPasswordBody = zod.object({
+  "token": zod.string(),
+  "password": zod.string().min(resetPasswordBodyPasswordMin)
 })
 
 

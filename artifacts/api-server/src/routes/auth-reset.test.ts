@@ -1,0 +1,449 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import express from "express";
+import request from "supertest";
+
+/**
+ * The two password reset routes.
+ *
+ * What these can show: the answers, and the property that matters most about
+ * them, which is that a disarmed deployment and an armed one both answer a
+ * known and an unknown address IDENTICALLY. An endpoint that refuses only the
+ * addresses it does not recognise is an account oracle, and that is a mistake
+ * you make once and never see, because every response looks reasonable read on
+ * its own.
+ *
+ * What these cannot show: that redeeming a token is single use, which lives in
+ * a WHERE clause. `credential-fence-gate.mjs` executes that against a real
+ * engine.
+ */
+const sent: { to: string; link: string }[] = [];
+const logged: unknown[] = [];
+
+/**
+ * What a logger would actually WRITE for these arguments.
+ *
+ * `JSON.stringify` is not that, and using it here made this file's leak test
+ * vacuous: an Error's `message` and `name` are non-enumerable, so stringifying
+ * one yields `{}` and the assertion passed with the raw error being logged.
+ * pino serialises errors properly, so the test has to as well or it proves
+ * nothing. Verified by reverting the fix: with this, the test goes red.
+ */
+function asWritten(entries: unknown[]): string {
+  return JSON.stringify(entries, (_key, value) =>
+    value instanceof Error
+      ? { name: value.name, message: value.message, cause: value.cause }
+      : value,
+  );
+}
+let knownEmails: string[] = [];
+let redeemedRows: { userId: number }[] = [];
+let accountRows: { id: number }[] = [];
+let updateCalls = 0;
+let deliveryHangs = false;
+let throwWithParams = false;
+const deletedSessionUserIds: number[] = [];
+// Ordered, because the grant clear must happen BEFORE the new grant is written.
+const grantOps: string[] = [];
+
+vi.mock("../lib/reset-delivery", () => ({
+  resolveResetDelivery: () =>
+    process.env.PASSWORD_RESET_DELIVERY
+      ? {
+          describe: "test",
+          send: async (to: string, link: string) => {
+            sent.push({ to, link });
+            if (deliveryHangs) await new Promise(() => {});
+          },
+        }
+      : null,
+  resetLinkBase: () => process.env.PASSWORD_RESET_LINK_BASE ?? null,
+}));
+
+const sessionsTableRef = { userId: "sessions.user_id" };
+
+vi.mock("@workspace/db", () => {
+  const select = {
+    from: () => select,
+    where: () => select,
+    limit: () => select,
+    then: (resolve: (v: unknown) => void) =>
+      resolve(knownEmails.length > 0 ? [{ id: 1 }] : []),
+  };
+  const insert = {
+    values: async () => {
+      grantOps.push("insert");
+    },
+  };
+  // Two updates run in the reset transaction and they must be told apart, or a
+  // test cannot distinguish "the token was refused" from "the account was
+  // gone". First call is the token redemption, second is the password write.
+  const tx = {
+    update: () => {
+      const first = updateCalls === 0;
+      updateCalls += 1;
+      return {
+        set: () => ({
+          where: () => ({
+            returning: async () => {
+              if (!first && throwWithParams) {
+                // Shaped like this ORM's own query error: the bound
+                // parameters, hash included, are inside the MESSAGE.
+                const e = new Error(
+                  "Failed query: update users set password_hash = $1\nparams: $2a$12$AAAAAAAAAAAAAAAAAAAAAA",
+                );
+                e.name = "DrizzleQueryError";
+                (e as Error & { cause?: unknown }).cause = { code: "23503" };
+                throw e;
+              }
+              return first ? redeemedRows : accountRows;
+            },
+          }),
+        }),
+      };
+    },
+    // Both grant statements and the session sweep run through the same
+    // transaction handle now, so this has to branch on the table the way the
+    // real call does. Collapsing them would have recorded a cleared grant as a
+    // revoked session.
+    delete: (table: unknown) => ({
+      where: async (arg: unknown) => {
+        if (table === sessionsTableRef) {
+          deletedSessionUserIds.push(Number((arg as { __v?: number })?.__v));
+        } else {
+          grantOps.push("delete");
+        }
+      },
+    }),
+    insert: () => ({
+      values: async () => {
+        grantOps.push("insert");
+      },
+    }),
+  };
+  return {
+    db: {
+      select: () => select,
+      insert: () => insert,
+      delete: () => ({
+        where: async () => {
+          grantOps.push("delete");
+        },
+      }),
+      transaction: async (fn: (t: unknown) => unknown) => fn(tx),
+      $count: () => ({}),
+    },
+    usersTable: { id: "users.id", email: "users.email" },
+    sessionsTable: sessionsTableRef,
+    passwordResetTokensTable: {},
+  };
+});
+
+vi.mock("drizzle-orm", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("drizzle-orm")>()),
+  eq: (_c: unknown, v: unknown) => ({ __v: v }),
+  and: (...a: unknown[]) => ({ __and: a }),
+  gt: (_c: unknown, v: unknown) => ({ __v: v }),
+  isNull: () => ({ __isNull: true }),
+}));
+
+const hashSpy = vi.fn();
+vi.mock("../lib/auth", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/auth")>();
+  return {
+    ...actual,
+    hashPassword: (plaintext: string) => {
+      hashSpy(plaintext);
+      return actual.hashPassword(plaintext);
+    },
+  };
+});
+
+const authRouter = (await import("./auth")).default;
+
+function app() {
+  const a = express();
+  a.use(express.json());
+  a.use((req, _res, next) => {
+    (req as unknown as { log: unknown }).log = {
+      error: (...args: unknown[]) => {
+        logged.push(args);
+      },
+      warn: () => {},
+      info: () => {},
+    };
+    next();
+  });
+  a.use("/api/auth", authRouter);
+  return a;
+}
+
+const priorDelivery = process.env.PASSWORD_RESET_DELIVERY;
+const priorBase = process.env.PASSWORD_RESET_LINK_BASE;
+
+beforeEach(() => {
+  sent.length = 0;
+  deletedSessionUserIds.length = 0;
+  knownEmails = [];
+  grantOps.length = 0;
+  redeemedRows = [];
+  accountRows = [{ id: 1 }];
+  updateCalls = 0;
+  deliveryHangs = false;
+  throwWithParams = false;
+  hashSpy.mockClear();
+  logged.length = 0;
+  delete process.env.PASSWORD_RESET_DELIVERY;
+  delete process.env.PASSWORD_RESET_LINK_BASE;
+});
+
+afterEach(() => {
+  if (priorDelivery === undefined) delete process.env.PASSWORD_RESET_DELIVERY;
+  else process.env.PASSWORD_RESET_DELIVERY = priorDelivery;
+  if (priorBase === undefined) delete process.env.PASSWORD_RESET_LINK_BASE;
+  else process.env.PASSWORD_RESET_LINK_BASE = priorBase;
+});
+
+function arm() {
+  process.env.PASSWORD_RESET_DELIVERY = "test";
+  process.env.PASSWORD_RESET_LINK_BASE = "https://example.invalid/app";
+}
+
+describe("POST /api/auth/forgot-password, disarmed", () => {
+  it("refuses, and sends nothing", async () => {
+    knownEmails = ["pm@tmeco.com"];
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    expect(res.status).toBe(503);
+    expect(sent).toEqual([]);
+  });
+
+  it("refuses an UNKNOWN address the same way, so it is not an oracle", async () => {
+    knownEmails = ["pm@tmeco.com"];
+    const known = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    knownEmails = [];
+    const unknown = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "nobody@tmeco.com" });
+
+    expect(known.status).toBe(unknown.status);
+    expect(known.body).toEqual(unknown.body);
+  });
+});
+
+describe("POST /api/auth/forgot-password, armed", () => {
+  it("accepts a known address and sends a link to it", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    expect(res.status).toBe(202);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].to).toBe("pm@tmeco.com");
+    expect(sent[0].link).toContain("/reset-password?token=");
+  });
+
+  it("answers an unknown address IDENTICALLY, and sends nothing", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const known = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    sent.length = 0;
+    knownEmails = [];
+    const unknown = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "nobody@tmeco.com" });
+
+    expect(unknown.status).toBe(known.status);
+    expect(unknown.body).toEqual(known.body);
+    expect(sent).toEqual([]);
+  });
+
+  it("clears the account's older grants BEFORE writing the new one", async () => {
+    // Two things ride on the order. A link from an older email stops working,
+    // and the table stays bounded by the accounts with a request outstanding
+    // rather than growing for ever, which is what makes a sweeper unnecessary.
+    // Reversed, the new grant would be the one deleted.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+
+    await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    expect(grantOps).toEqual(["delete", "insert"]);
+  });
+
+  it("never puts the token in the response, only in the link", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    const token = sent[0].link.split("token=")[1];
+    expect(token.length).toBeGreaterThan(20);
+    expect(JSON.stringify(res.body)).not.toContain(token);
+  });
+
+  it("throttles repeated requests for one account", async () => {
+    arm();
+    knownEmails = ["throttle@tmeco.com"];
+    const a = app();
+
+    let last = 0;
+    for (let i = 0; i < 8; i += 1) {
+      const res = await request(a)
+        .post("/api/auth/forgot-password")
+        .send({ email: "throttle@tmeco.com" });
+      last = res.status;
+    }
+
+    expect(last).toBe(429);
+  });
+
+  it("answers without waiting for the send to finish", async () => {
+    // The response used to be sent after the insert and the send resolved, so
+    // an address with an account cost a round trip an address without one did
+    // not. The bodies were always identical; the TIMING answered the question
+    // the body refuses to. A send that never settles proves the wait is gone.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    deliveryHangs = true;
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    expect(res.status).toBe(202);
+  });
+
+  it("rejects a malformed address before doing any work", async () => {
+    arm();
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "not-an-address" });
+
+    expect(res.status).toBe(400);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("POST /api/auth/reset-password", () => {
+  it("refuses a password under the minimum, before touching the token", async () => {
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "a-token", password: "short" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain("12");
+  });
+
+  it("refuses an unusable token WITHOUT spending a password hash on it", async () => {
+    // This route takes no session, is not throttled, and is not behind the
+    // delivery switch, so it answers in production the moment this merges.
+    // A cost-12 hash on every attempt would hand a stranger the instance's
+    // CPU on a box that also generates reports.
+    knownEmails = [];
+
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "garbage", password: "a-long-enough-password" });
+
+    expect(res.status).toBe(400);
+    expect(hashSpy).not.toHaveBeenCalled();
+  });
+
+  it("still hashes when the token looks usable", async () => {
+    // The cheap check is a reject, never an accept: the real gate is the
+    // UPDATE. This pins that the fast path did not swallow the slow one.
+    knownEmails = ["a-candidate"];
+    redeemedRows = [{ userId: 42 }];
+
+    await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "good", password: "a-long-enough-password" });
+
+    expect(hashSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a token the redeeming update did not match", async () => {
+    // The cheap pre-check must PASS here, or this never reaches the update and
+    // the test measures the wrong refusal. Expired, unknown and already used
+    // all arrive at the update as zero rows, and all three are answered the
+    // same way on purpose.
+    knownEmails = ["a-candidate"];
+    redeemedRows = [];
+
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "stale", password: "a-long-enough-password" });
+
+    expect(res.status).toBe(400);
+    expect(deletedSessionUserIds).toEqual([]);
+  });
+
+  it("sets the password and ends every session for that account", async () => {
+    knownEmails = ["a-candidate"];
+    redeemedRows = [{ userId: 42 }];
+
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "good", password: "a-long-enough-password" });
+
+    expect(res.status).toBe(204);
+    expect(deletedSessionUserIds).toEqual([42]);
+  });
+
+  it("never writes the new password's hash into the log", async () => {
+    // The hash is a bound parameter of the update inside the transaction, and
+    // this ORM renders bound parameters into the message of the error it
+    // throws. Logging that error whole would put a password verifier in a log
+    // that outlives the request and is read by more people than the database.
+    knownEmails = ["a-candidate"];
+    redeemedRows = [{ userId: 42 }];
+    accountRows = [];
+    throwWithParams = true;
+
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "good", password: "a-long-enough-password" });
+
+    expect(res.status).toBe(500);
+    expect(logged.length).toBeGreaterThan(0);
+    const written = asWritten(logged);
+    expect(written).not.toContain("$2a$");
+    expect(written).not.toContain("a-long-enough-password");
+    // The diagnostics that do not carry a credential still survive.
+    expect(written).toContain("23503");
+  });
+
+  it("refuses rather than reporting success when the account is gone", async () => {
+    knownEmails = ["a-candidate"];
+    // The grant and the redemption are minutes apart, so the account can be
+    // removed between them. Throwing rolls the whole transaction back; a
+    // return would COMMIT and mark the token spent for a change that never
+    // happened, leaving somebody with a dead link and no way to ask again.
+    redeemedRows = [{ userId: 42 }];
+    accountRows = [];
+
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "good", password: "a-long-enough-password" });
+
+    expect(res.status).toBe(500);
+    expect(deletedSessionUserIds).toEqual([]);
+  });
+});

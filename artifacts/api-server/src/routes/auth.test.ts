@@ -4,7 +4,7 @@ import request from "supertest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { hashPassword } from "../lib/auth";
+import { hashPassword, hashToken } from "../lib/auth";
 
 // Drizzle query results are steered per-test through this variable. The mock
 // builder below is a thenable that resolves to it for every awaited query, which
@@ -314,6 +314,12 @@ describe("authenticated access", () => {
         email: "ryan@tmeco.com",
         name: "Ryan",
         expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        // requireAuth compares the session's fingerprint against the account's
+        // current hash, so a fixture standing in for that join has to carry
+        // BOTH sides. Omit them and the middleware hashes undefined, which
+        // reads as a 500 rather than as a missing fixture.
+        passwordHash,
+        credentialFingerprint: hashToken(passwordHash),
       },
     ];
     const res = await request(app)
@@ -351,6 +357,12 @@ describe("authenticated access", () => {
         email: "ryan@tmeco.com",
         name: "Ryan",
         expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        // requireAuth compares the session's fingerprint against the account's
+        // current hash, so a fixture standing in for that join has to carry
+        // BOTH sides. Omit them and the middleware hashes undefined, which
+        // reads as a 500 rather than as a missing fixture.
+        passwordHash,
+        credentialFingerprint: hashToken(passwordHash),
         screenshotPath: ownFrame,
       },
     ];
@@ -385,6 +397,12 @@ describe("authenticated access", () => {
         email: "ryan@tmeco.com",
         name: "Ryan",
         expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        // requireAuth compares the session's fingerprint against the account's
+        // current hash, so a fixture standing in for that join has to carry
+        // BOTH sides. Omit them and the middleware hashes undefined, which
+        // reads as a 500 rather than as a missing fixture.
+        passwordHash,
+        credentialFingerprint: hashToken(passwordHash),
         screenshotPath: path.join(tempDataDir, "report_2", "frame_9.jpg"),
       },
     ];

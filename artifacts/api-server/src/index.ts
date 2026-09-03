@@ -3,6 +3,7 @@
 import "./instrument";
 import app from "./app";
 import { logger } from "./lib/logger";
+import { resolveResetDelivery, resetLinkBase } from "./lib/reset-delivery";
 import { captureJobError } from "./lib/observability";
 import { checkFfmpegAvailability } from "./lib/frame-extractor";
 import {
@@ -41,6 +42,29 @@ app.listen(port, (err) => {
   }
 
   logger.info({ port }, "Server listening");
+
+  // Password reset ships disarmed. Say which state this deployment is in, once,
+  // because "the link never arrived" and "nothing sends links here" look
+  // identical from the outside and the route cannot tell them apart either: it
+  // answers every address the same way on purpose.
+  {
+    const delivery = resolveResetDelivery(logger);
+    const base = resetLinkBase();
+    if (delivery && base) {
+      logger.info(
+        { delivery: delivery.describe, base },
+        "Password reset is ARMED",
+      );
+    } else {
+      logger.info(
+        {
+          delivery: delivery ? delivery.describe : "none",
+          base: base ?? "unset",
+        },
+        "Password reset is DISARMED, the route will refuse every address",
+      );
+    }
+  }
 
   // Probe the media binaries once, loudly. A missing ffmpeg degrades the product
   // (reports generate with no screenshots) but the rest of the API still works,

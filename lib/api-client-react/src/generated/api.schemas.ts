@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.24.0
+ * OpenAPI spec version: 0.26.0
  */
 export type HealthStatusStatus = typeof HealthStatusStatus[keyof typeof HealthStatusStatus];
 
@@ -185,6 +185,20 @@ export interface ErrorResponse {
 export interface LoginInput {
   email: string;
   password: string;
+}
+
+export interface ForgotPasswordInput {
+  email: string;
+}
+
+export interface ResetPasswordInput {
+  token: string;
+  /** @minLength 12 */
+  password: string;
+}
+
+export interface MessageResponse {
+  message: string;
 }
 
 export interface AuthUser {
