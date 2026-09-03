@@ -66,6 +66,7 @@ required. The dev scripts export their own `PORT` regardless (from `API_PORT` /
 | `pnpm --filter @workspace/scripts run check:migrations`       | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)                                                                                             | no                                                    |
 | `pnpm --filter @workspace/scripts run check:render-config`    | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)                                                                                                        | no                                                    |
 | `pnpm --filter @workspace/scripts run check:docs-hygiene`     | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file                                                                                            | no                                                    |
+| `pnpm --filter @workspace/scripts run check:pr-hygiene`       | The same rules, over commit messages, the PR title and body, and the branch name. Needs `PR_TITLE`/`PR_BODY`/`PR_BRANCH` in the environment to see all four                               | no                                                    |
 | `pnpm --filter @workspace/scripts run check:deploy-workflow`  | The deploy workflow's permission split: the job with the hosting key cannot write to the repo                                                                                             | no                                                    |
 | `pnpm --filter @workspace/scripts run check:env-example`      | Every variable the product's own code reads has a line in `.env.example`                                                                                                                  | no                                                    |
 | `pnpm --filter @workspace/scripts run check:deploy-freshness` | Production serves the tip of `main`, or the gap is one the deploy filter skips. Runs on a schedule in `deploy-watch.yml`, deliberately NOT in `verify` (it asks a live system a question) | no                                                    |
@@ -150,14 +151,15 @@ passes on a file that has drifted from production; whether the two agree is
 answered by reading the Render dashboard.
 
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
-every PR, then six gates for artifacts a compiler cannot check: the committed
+every PR, then seven gates for artifacts a compiler cannot check: the committed
 API clients must match `openapi.yaml`, migrations must be ordered and immutable,
 `render.yaml` must be structurally sound, committed documentation must be
 readable off the machine that wrote it (no path into somebody's home directory,
-no relative link that resolves to nothing tracked), the deploy workflow must
-keep the job holding the hosting key separate from the one that can write to
-this repository, and every environment variable the product reads must have a
-line in `.env.example`.
+no relative link that resolves to nothing tracked), the same must hold for the
+commit messages, pull request title and body, and branch name, the deploy
+workflow must keep the job holding the hosting key separate from the one that
+can write to this repository, and every environment variable the product reads
+must have a line in `.env.example`.
 
 **A single line can opt out of the docs check, and it must say why.** Write an
 HTML comment on that line whose body is the word docs-hygiene-ignore, a colon,
@@ -169,7 +171,11 @@ for the same reason class names are described rather than quoted elsewhere in
 this file: a doc line containing the marker suppresses its own checks. That
 check reads FILES only. Commit messages, PR bodies and branch names are the
 surfaces it cannot reach, and they are the ones that need rewriting history to
-fix, so they stay a reading job before you open a PR.
+fix. They are no longer a reading job: `check:pr-hygiene` runs the same rules
+over them and is in `verify`. It reads the title and body from the EVENT, so a
+re-run cannot see an edited body, and the squash body here comes from the commit
+messages rather than the PR body.
+[Full entry](docs/GOTCHAS.md#the-pr-hygiene-gate-reads-the-event-so-a-re-run-cannot-see-an-edited-body)
 
 All of it is the `verify` check, which is required to merge to `main`. `verify`
 checks out at `fetch-depth: 0` because the migration gate diffs against the base

@@ -2,6 +2,7 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { useSearchParams } from "wouter";
 import {
   isAcceptableVideoUpload,
+  MAX_WALKTHROUGH_LABEL,
   VIDEO_ACCEPT_ATTRIBUTE,
 } from "@workspace/video-upload";
 import { Layout } from "@/components/layout";
@@ -380,11 +381,21 @@ export function Home() {
         {/* Upload Section */}
         <section>
           <div className="mb-6 border-l-4 border-primary pl-4">
-            <h1 className="text-3xl font-bold tracking-tight uppercase">
+            <h1 className="text-3xl font-bold tracking-tight uppercase text-balance">
               New Site Inspection
             </h1>
-            <p className="text-muted-foreground font-mono mt-2 uppercase text-sm">
-              Upload video walkthrough for automated readiness analysis
+            {/*
+              Word for word what `how-to.tsx` leads with, in the same slot with
+              the same classes, and `how-to.test.tsx` pins the two equal. Edit
+              one and you must edit the other; nothing else would notice the
+              product's central instruction being stated two ways.
+
+              Deliberately NOT in the Analysis Protocol box below: that box is
+              the right cell of a `md:grid-cols-2` grid, so on a phone it stacks
+              under the dropzone and the picker, off the first screen.
+            */}
+            <p className="mt-2 text-base font-semibold text-foreground text-balance">
+              Talk while you film. The report is built from what you say.
             </p>
           </div>
 
@@ -492,8 +503,21 @@ export function Home() {
                         <span className="block font-bold text-lg">
                           Choose or drag a video here
                         </span>
+                        {/*
+                          The size derives from the constant the API enforces,
+                          so the hint cannot outlive the ceiling. The two
+                          container names stay hand-written: more are accepted,
+                          and listing them all does not fit a phone, while
+                          listing none is what the rejection toast does. A hint,
+                          not the accepted set.
+
+                          The How To page quotes this whole string, so the
+                          template form is registered in that file's
+                          RENDERED_FROM_TEMPLATE map. Reword here without
+                          rewording there and it goes red.
+                        */}
                         <span className="block text-sm font-mono text-muted-foreground mt-2">
-                          MP4, MOV up to 500MB
+                          {`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`}
                         </span>
                       </span>
                     </span>

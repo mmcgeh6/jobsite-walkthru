@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
 import { Home } from "./home";
 import { Toaster } from "@/components/ui/toaster";
 import {
@@ -489,5 +490,67 @@ describe("the two states never nest one control inside another", () => {
     // is what keeping the input where it used to live would have produced.
     expect(zone.querySelector('input[type="file"]')).toBeNull();
     expect(fileInput()).toBeInTheDocument();
+  });
+});
+
+describe("the screen says what the PM has to do, and what it will take", () => {
+  it("leads with the narration instruction, above the pipeline description", async () => {
+    // The product's primary signal is what the PM says while filming
+    // (`gemini.ts`: "Treat narration as the primary signal"). This screen used
+    // to describe only the pipeline, which is the half a PM has no lever on.
+    //
+    // It cannot help the walkthrough already filmed and is not judged on that:
+    // it is here so the PM sees it on every upload and narrates the next one.
+    stubAll();
+    renderWithClient(<Home />);
+
+    const lede = await screen.findByText(
+      "Talk while you film. The report is built from what you say.",
+    );
+    expect(lede).toBeInTheDocument();
+
+    // OUTSIDE AND ABOVE the whole two-column grid, not merely above the
+    // protocol box. Placement is the decision this card actually made, and
+    // "above the protocol box" is too weak to express it: the bottom of the
+    // left column is also above that box in document order, and on a phone it
+    // sits below a 300px dropzone, which is the outcome being rejected.
+    //
+    // jsdom paints nothing, so this is the strongest form available here. The
+    // pixel claim, that the sentence is on the first screen at 390px, is not
+    // testable in this file and is not claimed by it.
+    const grid = document.querySelector(".grid.md\\:grid-cols-2");
+    expect(grid, "the two-column upload grid is gone").not.toBeNull();
+    // The exact mask, not truthiness: PRECEDING|CONTAINS would also be
+    // truthy, and that is the case where the lede has been moved INSIDE the
+    // grid, which is exactly what this forbids.
+    expect(lede.compareDocumentPosition(grid as Node)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+
+  it("states the size ceiling the API actually enforces", async () => {
+    // Derived, so this cannot be the assertion that pins "500MB": the whole
+    // point is that retuning MAX_WALKTHROUGH_BYTES moves the copy with it.
+    // `video-upload.test.ts` pins the label's own spelling once.
+    stubAll();
+    renderWithClient(<Home />);
+
+    expect(
+      await screen.findByText(`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`),
+    ).toBeInTheDocument();
+  });
+
+  it("no longer describes the pipeline where the instruction belongs", async () => {
+    // The line this replaced. Asserted as an absence because a merge that
+    // restored it would otherwise leave two subtitles and no failure.
+    stubAll();
+    renderWithClient(<Home />);
+    await waitFor(dropzoneButton);
+
+    expect(
+      screen.queryByText(
+        "Upload video walkthrough for automated readiness analysis",
+      ),
+    ).toBeNull();
   });
 });

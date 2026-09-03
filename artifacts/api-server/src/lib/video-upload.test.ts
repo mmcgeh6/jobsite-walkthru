@@ -1,6 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   GENERIC_MIME_TYPES,
+  MAX_WALKTHROUGH_BYTES,
+  MAX_WALKTHROUGH_LABEL,
+  mibLabel,
   VIDEO_ACCEPT_ATTRIBUTE,
   VIDEO_EXTENSION_MIME_TYPES,
   isAcceptableVideoUpload,
@@ -214,5 +217,61 @@ describe("VIDEO_ACCEPT_ATTRIBUTE", () => {
     for (const extension of Object.keys(VIDEO_EXTENSION_MIME_TYPES)) {
       expect(VIDEO_ACCEPT_ATTRIBUTE).toContain(`.${extension}`);
     }
+  });
+});
+
+describe("MAX_WALKTHROUGH_LABEL", () => {
+  it("is exactly the string three screens show today", () => {
+    // The ONE place the current wording is pinned as a literal. Every other
+    // assertion on this label derives it, which is right for them (the point
+    // of the constant is that the ceiling can move and the copy follows) and
+    // is exactly why one of them has to be a literal: a suite that only ever
+    // compares the label to itself passes on "0MB".
+    expect(MAX_WALKTHROUGH_LABEL).toBe("500MB");
+  });
+
+  it("rounds a ceiling that is not a whole number of mebibytes", () => {
+    // Drives the PRODUCT function over an input, which is the only way this
+    // can fail. An earlier version re-derived `Math.round(...)` over a local
+    // value and asserted that Math.round rounds: a mutation run confirmed that
+    // deleting the round from the product left it green, under a docblock
+    // arguing the round was load-bearing.
+    //
+    // The round is invisible at the shipped ceiling, because 500 MiB divides
+    // exactly and both forms give "500MB". It becomes visible the moment a
+    // ceiling does not divide, which is what this drives.
+    expect(mibLabel(786_432_000)).toBe("750MB");
+    expect(mibLabel(750 * 1000 * 1000)).toBe("715MB");
+    // Half rounds up, so the boundary is a decision rather than whatever the
+    // language does with .5 (it rounds toward +Infinity, including for .5).
+    expect(mibLabel(1024 * 1024 * 1.5)).toBe("2MB");
+    expect(mibLabel(1024 * 1024 * 1.4)).toBe("1MB");
+  });
+
+  it("never renders a fraction, whatever the ceiling", () => {
+    // The output bound, over inputs chosen to be awkward rather than
+    // convenient. This is what a dropzone reading "715.2559356689453MB"
+    // would fail.
+    for (const bytes of [1, 999, 750 * 1000 * 1000, 3_221_225_473]) {
+      expect(mibLabel(bytes), `${bytes} bytes`).toMatch(/^\d+MB$/);
+    }
+  });
+
+  it("describes the ceiling it is derived from, not some other number", () => {
+    // Bounds the OUTPUT rather than restating the expression: the label has to
+    // name a whole number of MiB that is within half a MiB of the real ceiling.
+    // A label built from the wrong constant, or in the wrong unit, fails here
+    // without this test knowing how the label is spelled.
+    //
+    // `^\d+MB$` is also the only thing standing between a retuned ceiling and a
+    // dropzone reading "715.2559356689453MB", since no test can see a missing
+    // round while the ceiling divides cleanly. Do not relax it to allow a
+    // decimal point.
+    const mib = Number(MAX_WALKTHROUGH_LABEL.replace(/MB$/, ""));
+    expect(MAX_WALKTHROUGH_LABEL).toMatch(/^\d+MB$/);
+    expect(Number.isInteger(mib)).toBe(true);
+    expect(Math.abs(mib * 1024 * 1024 - MAX_WALKTHROUGH_BYTES)).toBeLessThan(
+      1024 * 1024 * 0.5,
+    );
   });
 });

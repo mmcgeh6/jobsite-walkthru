@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { NextFunction, Request, Response } from "express";
 import { MulterError } from "multer";
+import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
+import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 import { errorHandler, isClientFaultError } from "./error-handler";
 
 function fakeReqRes(headersSent = false) {
@@ -60,11 +62,37 @@ describe("isClientFaultError", () => {
  * and the headersSent hand-off untouched. */
 describe("errorHandler responses", () => {
   it("answers an oversized video with a 400, not a 500", () => {
+    // Derived rather than the literal "500MB", and that is the point of the
+    // change this pins: the ceiling is one constant, and the message a PM
+    // reads at refusal time has to move with it. Pinning the literal here
+    // would fail the day the ceiling is retuned, which is the day the message
+    // is finally correct. What the derivation cannot check is the label's own
+    // spelling, so `video-upload.test.ts` bounds that separately.
     const { req, res, resSpies, next } = fakeReqRes();
     errorHandler(new MulterError("LIMIT_FILE_SIZE", "video"), req, res, next);
     expect(resSpies.status).toHaveBeenCalledWith(400);
     expect(resSpies.json).toHaveBeenCalledWith({
-      error: "Video exceeds the 500MB upload limit",
+      error: `Video exceeds the ${MAX_WALKTHROUGH_LABEL} upload limit`,
+    });
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it("answers an oversized photo with the photo's own limit", () => {
+    // The other arm of the same ternary, and until now nothing drove it. The
+    // branch is on the multipart field name, so both arms have to be exercised
+    // or half of it can be mangled in silence: before that branch existed, a
+    // PM whose photo was refused was told the video limit, which was wrong
+    // about the file, wrong about the number and unactionable.
+    const { req, res, resSpies, next } = fakeReqRes();
+    errorHandler(new MulterError("LIMIT_FILE_SIZE", "photo"), req, res, next);
+    expect(resSpies.status).toHaveBeenCalledWith(400);
+    expect(resSpies.json).toHaveBeenCalledWith({
+      error: `Photo exceeds the ${Math.round(MAX_PHOTO_BYTES / (1024 * 1024))}MB upload limit`,
+    });
+    // Names the photo, not the walkthrough. Derived expectations on both arms
+    // would otherwise be satisfied by a branch that always took one of them.
+    expect(resSpies.json).toHaveBeenCalledWith({
+      error: expect.stringMatching(/^Photo /),
     });
     expect(next).not.toHaveBeenCalled();
   });
