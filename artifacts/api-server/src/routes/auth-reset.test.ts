@@ -17,11 +17,30 @@ import request from "supertest";
  * engine.
  */
 const sent: { to: string; link: string }[] = [];
+const logged: unknown[] = [];
+
+/**
+ * What a logger would actually WRITE for these arguments.
+ *
+ * `JSON.stringify` is not that, and using it here made this file's leak test
+ * vacuous: an Error's `message` and `name` are non-enumerable, so stringifying
+ * one yields `{}` and the assertion passed with the raw error being logged.
+ * pino serialises errors properly, so the test has to as well or it proves
+ * nothing. Verified by reverting the fix: with this, the test goes red.
+ */
+function asWritten(entries: unknown[]): string {
+  return JSON.stringify(entries, (_key, value) =>
+    value instanceof Error
+      ? { name: value.name, message: value.message, cause: value.cause }
+      : value,
+  );
+}
 let knownEmails: string[] = [];
 let redeemedRows: { userId: number }[] = [];
 let accountRows: { id: number }[] = [];
 let updateCalls = 0;
 let deliveryHangs = false;
+let throwWithParams = false;
 const deletedSessionUserIds: number[] = [];
 // Ordered, because the grant clear must happen BEFORE the new grant is written.
 const grantOps: string[] = [];
@@ -63,7 +82,19 @@ vi.mock("@workspace/db", () => {
       return {
         set: () => ({
           where: () => ({
-            returning: async () => (first ? redeemedRows : accountRows),
+            returning: async () => {
+              if (!first && throwWithParams) {
+                // Shaped like this ORM's own query error: the bound
+                // parameters, hash included, are inside the MESSAGE.
+                const e = new Error(
+                  "Failed query: update users set password_hash = $1\nparams: $2a$12$AAAAAAAAAAAAAAAAAAAAAA",
+                );
+                e.name = "DrizzleQueryError";
+                (e as Error & { cause?: unknown }).cause = { code: "23503" };
+                throw e;
+              }
+              return first ? redeemedRows : accountRows;
+            },
           }),
         }),
       };
@@ -119,7 +150,9 @@ function app() {
   a.use(express.json());
   a.use((req, _res, next) => {
     (req as unknown as { log: unknown }).log = {
-      error: () => {},
+      error: (...args: unknown[]) => {
+        logged.push(args);
+      },
       warn: () => {},
       info: () => {},
     };
@@ -141,7 +174,9 @@ beforeEach(() => {
   accountRows = [{ id: 1 }];
   updateCalls = 0;
   deliveryHangs = false;
+  throwWithParams = false;
   hashSpy.mockClear();
+  logged.length = 0;
   delete process.env.PASSWORD_RESET_DELIVERY;
   delete process.env.PASSWORD_RESET_LINK_BASE;
 });
@@ -352,6 +387,29 @@ describe("POST /api/auth/reset-password", () => {
 
     expect(res.status).toBe(204);
     expect(deletedSessionUserIds).toEqual([42]);
+  });
+
+  it("never writes the new password's hash into the log", async () => {
+    // The hash is a bound parameter of the update inside the transaction, and
+    // this ORM renders bound parameters into the message of the error it
+    // throws. Logging that error whole would put a password verifier in a log
+    // that outlives the request and is read by more people than the database.
+    knownEmails = ["a-candidate"];
+    redeemedRows = [{ userId: 42 }];
+    accountRows = [];
+    throwWithParams = true;
+
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "good", password: "a-long-enough-password" });
+
+    expect(res.status).toBe(500);
+    expect(logged.length).toBeGreaterThan(0);
+    const written = asWritten(logged);
+    expect(written).not.toContain("$2a$");
+    expect(written).not.toContain("a-long-enough-password");
+    // The diagnostics that do not carry a credential still survive.
+    expect(written).toContain("23503");
   });
 
   it("refuses rather than reporting success when the account is gone", async () => {

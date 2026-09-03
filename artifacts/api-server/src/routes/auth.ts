@@ -315,6 +315,31 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * What is safe to log when a password change fails.
+ *
+ * NOT the error itself. The new password's hash is a bound parameter of the
+ * update inside that transaction, and drizzle renders bound parameters into
+ * the message of the error it throws, so logging the error whole writes a
+ * password verifier into a log that long outlives the request and is read by
+ * more people than the database is. Verified against the installed version:
+ * its query error builds `params: ${params}` into the message and also keeps
+ * them on the object.
+ *
+ * The diagnostics worth keeping survive: the class of failure, and the
+ * database's own code and constraint, which drizzle puts on the cause rather
+ * than the top level.
+ */
+function safeResetFailure(err: unknown): Record<string, string> {
+  const cause = (err as { cause?: { code?: string; constraint?: string } })
+    ?.cause;
+  return {
+    kind: err instanceof Error ? err.name : typeof err,
+    ...(cause?.code ? { code: cause.code } : {}),
+    ...(cause?.constraint ? { constraint: cause.constraint } : {}),
+  };
+}
+
 // POST /api/auth/reset-password
 router.post("/reset-password", async (req: Request, res: Response) => {
   const parsed = resetSchema.safeParse(req.body);
@@ -411,7 +436,7 @@ router.post("/reset-password", async (req: Request, res: Response) => {
 
     res.status(204).end();
   } catch (err) {
-    req.log.error({ err }, "Password reset failed");
+    req.log.error(safeResetFailure(err), "Password reset failed");
     res.status(500).json({ error: "Password reset failed" });
   }
 });
