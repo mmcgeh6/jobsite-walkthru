@@ -68,9 +68,17 @@ export function AppErrorBoundary({ children }: { children: ReactNode }) {
     <Sentry.ErrorBoundary
       showDialog={false}
       onError={(error) => {
+        // The comparison is made HERE and captured, never read from the ref
+        // inside the updater. React may run an updater later than the handler
+        // that scheduled it, by which point the ref has already been moved on
+        // to this error and every fault would compare equal to itself. It
+        // happens to behave today because React evaluates an updater eagerly
+        // while the queue is empty, which is an optimisation rather than a
+        // promise, and not something a recovery screen should rest on.
         const key = identify(error);
-        setFailures((count) => (key === lastError.current ? count + 1 : 1));
+        const sameFault = key === lastError.current;
         lastError.current = key;
+        setFailures((count) => (sameFault ? count + 1 : 1));
       }}
       fallback={({ resetError }) => (
         <CrashPanel
