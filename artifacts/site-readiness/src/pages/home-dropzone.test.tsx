@@ -864,6 +864,38 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     );
   });
 
+  /**
+   * The panel scrolls itself into view, asserted on the CALL because jsdom
+   * lays nothing out.
+   *
+   * It matters on the device this is used on: the panel renders under a 300px
+   * dropzone, so a PM who had scrolled before tapping the picker can get no
+   * visible change when it returns, which reads as a dead control on the only
+   * path a walkthrough enters the product. `src/test/setup.ts` stubs
+   * scrollIntoView as an empty no-op, so without this spy the call is made and
+   * discarded with nothing watching, and deleting it leaves every other test
+   * here green. The browser gate cannot cover it either: its viewport is
+   * 390x844 with no browser chrome, so the panel already fits without any
+   * scrolling and the check stays green too.
+   *
+   * Asserts the ELEMENT it scrolled to, not merely that something scrolled.
+   */
+  it("scrolls itself into view, because it renders below the control that raised it", async () => {
+    stubAll();
+    const scrollIntoView = vi.fn();
+    vi.spyOn(window.HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      scrollIntoView,
+    );
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
+    const panel = await screen.findByTestId("oversized-refusal");
+
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView.mock.instances[0]).toBe(panel);
+  });
+
   it("is announced, so a PM using a screen reader hears the verdict", async () => {
     stubAll();
     renderWithClient(<Home />);
