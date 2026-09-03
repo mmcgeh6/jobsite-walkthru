@@ -2203,6 +2203,13 @@ await page
     // overflow, so it could not report an overflow under any input: the check
     // passed because it was incapable of failing, on the gate whose own history
     // is a skip being read as ten clean passes.
+    //
+    // What this does NOT prove: the viewport here is 390x844 with no browser
+    // chrome, and Safari on the handset eats 100 to 140px of it. The panel's
+    // bottom lands near the foot of the card, so at a realistic height it can
+    // sit below the fold. What handles that is the scrollIntoView the page
+    // runs on every refusal, which this check cannot see. Read the number
+    // rather than only the PASS.
     check(
       "the refusal is on screen, not below the fold",
       Boolean(panelBox && panelBox.y + panelBox.height <= VIEWPORT.height),
