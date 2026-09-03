@@ -714,6 +714,75 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     );
   });
 
+  /**
+   * The `return false` in the size branch, observed where it actually does
+   * something.
+   *
+   * That boolean has one consumer, `handleFileSelect`, and it drives two
+   * invisible effects: disarming the focus restore and clearing the file
+   * input. Neither shows up in an assertion about the panel, so every other
+   * test here passes just as well with the branch returning true, which would
+   * leave a stale arm standing and make re-picking the same file a dead
+   * control. This is the twin of the wrong-type case above, for the size path.
+   */
+  it("does not carry a stale focus restore across a size refusal", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+    vi.spyOn(fileInput(), "click").mockImplementation(() => {});
+
+    // Arm through the button, then pick something too big. `file` never
+    // changes, so the restore effect never runs and the arm is left standing
+    // unless the false return clears it.
+    await user.click(zone);
+    const input = fileInput();
+    Object.defineProperty(input, "files", {
+      value: [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)],
+      configurable: true,
+    });
+    fireEvent.change(input);
+    await screen.findByTestId("oversized-refusal");
+
+    const search = document.querySelector("#report-search") as HTMLElement;
+    search.focus();
+    search.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    dropFiles(dropzoneButton(), [videoFile()]);
+    await screen.findByText("walkthrough.mp4");
+
+    // A drop never restores focus. A stale arm surviving the refusal would be
+    // spent here and pull focus to the chosen container.
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  /**
+   * The nonce, observed the only way it can be.
+   *
+   * Refusing the SAME file twice writes state that compares equal in every
+   * field a person can see, so with a fixed key React reuses the DOM node,
+   * nothing changes, and role="alert" does not announce again: the PM taps,
+   * picks their video, and the app appears not to have noticed. A new key
+   * remounts the element, which is what a new node identity here proves.
+   */
+  it("announces again when the same oversized file is chosen twice", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES)]);
+    const first = await screen.findByTestId("oversized-refusal");
+
+    dropFiles(dropzoneButton(), [
+      sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("oversized-refusal")).not.toBe(first),
+    );
+  });
+
   it("is announced, so a PM using a screen reader hears the verdict", async () => {
     stubAll();
     renderWithClient(<Home />);

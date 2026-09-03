@@ -262,9 +262,16 @@ describe("the size limit multer actually enforces", () => {
   }
 
   it("refuses a file of EXACTLY the limit, which is why the client uses >=", async () => {
+    const payload = Buffer.alloc(TINY_LIMIT);
+    // The payload is pinned to the limit, and that assertion is the test.
+    // Without it this case says only "a big file fails", which is true of any
+    // size above the limit and cannot tell `>=` from `>`. Paired with the
+    // one-byte-under case below, an exact payload is what places the boundary.
+    expect(payload.length).toBe(TINY_LIMIT);
+
     const res = await request(appAtTinyLimit())
       .post("/probe")
-      .attach("video", Buffer.alloc(TINY_LIMIT), {
+      .attach("video", payload, {
         filename: "exact.mp4",
         contentType: "video/mp4",
       });
@@ -274,9 +281,12 @@ describe("the size limit multer actually enforces", () => {
   });
 
   it("takes a file one byte under the limit", async () => {
+    const underByOne = Buffer.alloc(TINY_LIMIT - 1);
+    expect(underByOne.length).toBe(TINY_LIMIT - 1);
+
     const res = await request(appAtTinyLimit())
       .post("/probe")
-      .attach("video", Buffer.alloc(TINY_LIMIT - 1), {
+      .attach("video", underByOne, {
         filename: "under.mp4",
         contentType: "video/mp4",
       });
