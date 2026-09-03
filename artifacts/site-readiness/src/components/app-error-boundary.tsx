@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import type { ReactNode } from "react";
 import * as Sentry from "@sentry/react";
 import { CrashPanel } from "@/components/crash-panel";
@@ -17,10 +17,22 @@ import { CrashPanel } from "@/components/crash-panel";
  * is diagnostic rather than convenience. A bare capture inside a hand rolled
  * `componentDidCatch` sends the event WITHOUT React's component stack, which
  * is the single most useful field on a crash report. The installed boundary
- * chains that stack onto the event for a real Error. Measured, that export
- * costs 5,037 bytes of the main chunk uncompressed, against a hand written
- * class that passes the same typecheck: roughly two kilobytes over the wire,
- * for the stack on every crash this thing exists to catch.
+ * chains that stack onto the event for a real Error.
+ *
+ * What that costs, measured 2026-09-03 against `@sentry/react` 10.69.0 by
+ * building this branch three ways and diffing the main chunk. The branch adds
+ * 19,361 bytes raw, 6,046 gzipped. These components are 3.04 kB raw and 0.78
+ * gzipped of it; reaching `captureException` at all is 11.58 and 3.55; this
+ * component ON TOP of a hand written class that still reports is 4.67 and
+ * 1.65. So the reporting is most of the bill and is not optional, and the
+ * optional part is 1.65 kB over the wire.
+ *
+ * Treat those as DATED rather than current. The dependency is ranged, so a
+ * bump moves them and nothing here will notice; re-measure the same way before
+ * leaning on them. The trade, if that 1.65 kB is ever worth reclaiming, is
+ * real rather than free: a hand written class gives up the SDK's mechanism
+ * metadata and its cause chaining, and has to pass the component stack
+ * explicitly to get the stack back at all.
  *
  * ADDING A BOUNDARY REDUCES OBSERVABILITY UNLESS IT REPORTS. An uncaught error
  * reaches Sentry through the global handler on its own; a CAUGHT one does not.
@@ -38,13 +50,9 @@ import { CrashPanel } from "@/components/crash-panel";
  * it unmounts the children to render the fallback, so clearing the error
  * mounts them fresh and `lazy-route.tsx` builds a new payload.
  *
- * An earlier version carried an attempt counter and a keyed fragment to force
- * that remount. A mutation run deleted both and every test still passed,
- * including the one asserting a second request actually goes out, which is
- * what proved the machinery was doing nothing. It is gone rather than kept as
- * insurance: unused machinery under a docblock claiming it is load bearing is
- * worse than neither. What protects the behaviour is the test, which fails if
- * this boundary ever starts restoring children in place.
+ * The invariant that follows: if this boundary ever starts restoring children
+ * in place, the retry silently stops working. The test asserting a second
+ * request goes out is what fails when it does.
  *
  * WHAT A REMOUNT CANNOT FIX, and this is not a defect to file: a chunk whose
  * asset a deploy has replaced. Re-importing requests the same hashed URL,
@@ -67,27 +75,26 @@ import { CrashPanel } from "@/components/crash-panel";
  * survived one retry will survive another.
  */
 export function AppErrorBoundary({ children }: { children: ReactNode }) {
-  const [failures, setFailures] = useState(0);
-  const lastError = useRef<string | null>(null);
+  const [incident, setIncident] = useState({ key: "", count: 0 });
 
   return (
     <Sentry.ErrorBoundary
       showDialog={false}
       onError={(error) => {
-        // The comparison is made HERE and captured, never read from the ref
-        // inside the updater. React may run an updater later than the handler
-        // that scheduled it, by which point the ref has already been moved on
-        // to this error and every fault would compare equal to itself. It
-        // happens to behave today because React evaluates an updater eagerly
-        // while the queue is empty, which is an optimisation rather than a
-        // promise, and not something a recovery screen should rest on.
+        // THE PREVIOUS FAULT IS READ FROM `prev`, INSIDE THE UPDATER, and that
+        // placement is the whole guard. Holding it outside state means
+        // comparing against a value the handler has already moved on to,
+        // whenever React runs the updater later than the handler that
+        // scheduled it, and then every fault compares equal to itself and a
+        // first crash paints the second state. Reading `prev` cannot be wrong
+        // about the order, because the order is what `prev` means.
         const key = identify(error);
-        const sameFault = key === lastError.current;
-        lastError.current = key;
-        setFailures((count) => (sameFault ? count + 1 : 1));
+        setIncident((prev) =>
+          prev.key === key ? { key, count: prev.count + 1 } : { key, count: 1 },
+        );
       }}
       fallback={({ resetError }) => (
-        <CrashPanel failures={failures} onRetry={resetError} />
+        <CrashPanel failures={incident.count} onRetry={resetError} />
       )}
     >
       {children}

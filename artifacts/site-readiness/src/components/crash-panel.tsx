@@ -15,6 +15,16 @@ import { Button } from "@/components/ui/button";
  * made the same call for the same reason and its docblock says so; that file
  * is the precedent for this one, not an argument for reuse.
  *
+ * IT IS A NEAR TWIN OF THAT PANEL, and saying so is the point rather than an
+ * admission. The tinted box, the hidden icon, the focused heading and the mono
+ * message are the same, because they are this product's shape for "a whole
+ * screen could not be shown". What differs is everything a shared component
+ * would have to take as a prop: which failure the count is over, what the
+ * controls are, and whether the way out is a navigation or a document load.
+ * Extracting the shell those two agree on is a real option and a separate
+ * card, the way `error-panel.tsx` itself was extracted from two drifted
+ * copies. What is NOT an option is quietly assuming they will stay in step.
+ *
  * THE WAY OUT IS A REAL DOCUMENT LOAD. A fresh document discards the module
  * state, the query cache and the render tree that crashed, which is the only
  * recovery that holds for every failure class below.
@@ -34,6 +44,21 @@ import { Button } from "@/components/ui/button";
  * Retry controls behaved that way and readers concluded the button was dead.
  * So the second consecutive failure REMOVES the control rather than disabling
  * it, promotes the way out, and changes the sentence.
+ *
+ * THE REMOVED CONTROL LEAVES ITS SPACE BEHIND, which looks like a bug and is
+ * the opposite. Collapsing it would slide the way out up into the pixels the
+ * reader's finger has just pressed, and `retry-button.tsx` documents that
+ * these readers press again when nothing appears to change. The second press
+ * of that double tap would then land on a full page load nobody asked for.
+ * The reserved slot is what keeps the two controls from trading places under
+ * a thumb.
+ *
+ * THE SECOND SENTENCE NAMES WHAT ITS OWN ADVICE COSTS. Closing the tab is the
+ * only recovery for a poisoned draft, because session storage survives a
+ * reload and dies with the tab. That is also precisely what it discards, so a
+ * screen that says "your saved work is safe" and then says "close this tab"
+ * without connecting the two has told a reader to destroy the thing it just
+ * reassured them about.
  *
  * IT IS A PLAIN BUTTON, NOT `RetryButton`, and that is deliberate rather than
  * an oversight. Every one of that component's call sites passes a live
@@ -57,6 +82,13 @@ import { Button } from "@/components/ui/button";
  * throw again; the test pins that with an `isConnected` assertion so a change
  * in either direction is loud. Keying on the count is correct under both.
  *
+ * THE HEADING DESCRIBES ITSELF WITH THE PARAGRAPH, and without that the
+ * announcement would be worthless in the state that needs it most. The heading
+ * is deliberately the same words in both states, so a reader who is listening
+ * rather than looking would hear the identical three words a second time and
+ * learn nothing, while every part that changed (the retry is gone, the advice
+ * is now to leave) sits in the paragraph a focus move does not read.
+ *
  * Focus rather than a live region, for the reason `error-panel.tsx` and
  * `lib/auth.tsx` both already argue: a region that is already populated when
  * it is inserted is announced inconsistently, and iOS VoiceOver is the known
@@ -77,8 +109,15 @@ export function CrashPanel({
   onRetry,
 }: {
   /**
-   * Consecutive failures in THIS incident, reset once the subtree renders.
-   * One means the first crash; two or more means the retry did not help.
+   * Consecutive failures of the SAME fault. One means the first crash; two or
+   * more means retrying did not help.
+   *
+   * A successful render does NOT reset this, and an earlier version of this
+   * line said it did. That was the first design, and `app-error-boundary.tsx`
+   * documents at length why it was replaced: the count is cleared by a
+   * DIFFERENT fault arriving, never by anything rendering. The consequence a
+   * reader needs is that the same fault recurring after a recovery lands
+   * straight in the second state.
    */
   failures: number;
   onRetry: () => void;
@@ -102,16 +141,22 @@ export function CrashPanel({
         <h1
           ref={headingRef}
           tabIndex={-1}
+          aria-describedby="crash-panel-message"
           className="text-xl font-bold uppercase tracking-wider text-balance break-words mb-2"
         >
           This screen stopped working
         </h1>
-        <p className="font-mono text-sm break-words">
+        <p id="crash-panel-message" className="font-mono text-sm break-words">
           {exhausted
-            ? "Trying again did not fix it. Go back to the dashboard, or close this tab and open the tool again."
+            ? "Trying again did not fix it. Go back to the dashboard. If the tool still will not work, close this tab and open it again, which discards any notes you have not saved."
             : "Your saved work is safe. Try again, or go back to the dashboard."}
         </p>
-        {!exhausted && (
+        {exhausted ? (
+          // The retry's slot, kept rather than collapsed, so the way out does
+          // not move up under a finger that has just pressed here. See the
+          // docblock.
+          <div aria-hidden="true" className="mt-6 min-h-11" />
+        ) : (
           <Button
             type="button"
             onClick={onRetry}
@@ -129,9 +174,11 @@ export function CrashPanel({
           {/*
             A real anchor, so the browser performs a document load. The base
             comes from Vite rather than a literal root path; see the docblock.
+            The label matches `error-panel.tsx` word for word: the mechanism
+            differs from that screen's on purpose, the words have no reason to.
           */}
           <a href={import.meta.env.BASE_URL} data-crash-panel="back">
-            Back to dashboard
+            Return to Dashboard
           </a>
         </Button>
       </div>

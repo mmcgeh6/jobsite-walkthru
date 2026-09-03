@@ -1,4 +1,4 @@
-import { Suspense, lazy, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import type { ComponentType, ReactNode } from "react";
 
 /**
@@ -27,6 +27,16 @@ import type { ComponentType, ReactNode } from "react";
  * already loaded is served from the browser's registry, so a remount of a
  * working screen costs no request.
  *
+ * IT DOES COST A FLASH, THOUGH, and that is the part "no request" does not
+ * cover. The router unmounts a route it is not showing, so leaving one of
+ * these screens and coming back builds a fresh payload, which React suspends
+ * on for a tick and commits this full page waiting state for, even though the
+ * module is already in memory. Both routes using this today are unlinked
+ * diagnostics nobody navigates between, so the flash costs nothing. BEFORE
+ * putting this on a screen a project manager moves between, keep a module
+ * scope payload for the success path and rebuild only when the boundary
+ * resets, or accept the flash deliberately rather than inheriting it.
+ *
  * THE FALLBACK IS FULL PAGE ON PURPOSE. This replaces the entire routed
  * output, and a retry reached from the crash panel goes straight from a loud
  * panel to this. A line of small grey text in the corner of an otherwise empty
@@ -48,12 +58,29 @@ export function LazyRoute({
   );
 }
 
+/**
+ * FOCUS RATHER THAN A LIVE REGION, for the reason three other files in this
+ * package already argue: a region inserted with its text already in it is
+ * announced inconsistently, and iOS VoiceOver is the known silent case on the
+ * platform this tool runs on. An earlier version of this used a status role
+ * here, which contradicted the docblock two files away.
+ *
+ * It matters most immediately after a retry from the recovery panel: that
+ * panel unmounts, focus would otherwise drop to the document body, and this is
+ * the only thing on screen that could say anything at all.
+ */
 function LazyRouteFallback({ label }: { label: string }): ReactNode {
+  const waiting = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    waiting.current?.focus();
+  }, []);
+
   return (
     <div className="min-h-screen flex items-center justify-center bg-background px-4 py-10">
       <p
-        data-lazy-route="loading"
-        role="status"
+        ref={waiting}
+        tabIndex={-1}
         className="font-mono text-sm text-muted-foreground text-center text-balance"
       >
         {label}

@@ -9,7 +9,7 @@ describe("the way out of the crash panel", () => {
 
   it("is a real anchor, so the browser performs a document load", () => {
     render(<CrashPanel failures={1} onRetry={() => {}} />);
-    const back = screen.getByRole("link", { name: /back to dashboard/i });
+    const back = screen.getByRole("link", { name: /return to dashboard/i });
 
     // A client-side link would keep the module state, the query cache and the
     // tree that just crashed. The tag is the mechanism, so the tag is the
@@ -28,7 +28,7 @@ describe("the way out of the crash panel", () => {
     render(<CrashPanel failures={1} onRetry={() => {}} />);
 
     expect(
-      screen.getByRole("link", { name: /back to dashboard/i }),
+      screen.getByRole("link", { name: /return to dashboard/i }),
     ).toHaveAttribute("href", "/field/");
   });
 });
@@ -68,7 +68,7 @@ describe("the crash panel's two states", () => {
 
   it("announces the change when the same panel moves to the second state", () => {
     const { rerender } = render(<CrashPanel failures={1} onRetry={() => {}} />);
-    screen.getByRole("link", { name: /back to dashboard/i }).focus();
+    screen.getByRole("link", { name: /return to dashboard/i }).focus();
 
     rerender(<CrashPanel failures={2} onRetry={() => {}} />);
 
@@ -83,7 +83,7 @@ describe("the crash panel's two states", () => {
 
   it("paints both controls on their own surface", () => {
     render(<CrashPanel failures={1} onRetry={() => {}} />);
-    const back = screen.getByRole("link", { name: /back to dashboard/i });
+    const back = screen.getByRole("link", { name: /return to dashboard/i });
     const retry = screen.getByRole("button", { name: "Try again" });
 
     // error-panel.tsx measured a transparent control on this tinted ground at

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import * as Sentry from "@sentry/react";
 import type { ComponentType } from "react";
 import { AppErrorBoundary } from "./app-error-boundary";
 import { LazyRoute } from "./lazy-route";
@@ -74,7 +75,10 @@ describe("a failed screen load", () => {
 
     // And the screen must not regress to nothing while that request is in
     // flight: the second attempt is pending here, deliberately unsettled.
-    expect(screen.getByRole("status")).toHaveTextContent("Loading…");
+    // Queried by its words rather than a status role, because the waiting
+    // state announces itself by taking focus, for the reason lazy-route.tsx
+    // and its three neighbours all argue.
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
 
     calls[1]!.resolve({ default: Recovered });
     expect(await screen.findByText("the screen loaded")).toBeInTheDocument();
@@ -134,6 +138,66 @@ describe("a failed screen load", () => {
   });
 });
 
+/**
+ * Whether a caught crash actually leaves the browser.
+ *
+ * THROUGH A REAL CLIENT, not a spy. `vi.spyOn` cannot touch an ES module
+ * namespace, and mocking the module outright would replace the very code under
+ * test. Instead a client is initialised with a `beforeSend` that records the
+ * event and returns null, which drops it before any transport: the whole
+ * pipeline runs, nothing is sent anywhere.
+ *
+ * THE DIALOG IS NOT TESTED HERE, deliberately. `showDialog` is passed false
+ * explicitly, and the only assertion available is that some element did not
+ * appear, which would pass just as happily against a dialog that was enabled
+ * and broken. A vacuous assertion under a confident name is worse than the
+ * prop and this sentence.
+ */
+describe("what the boundary reports", () => {
+  it("captures the crash, with the component stack that makes it useful", async () => {
+    // An uncaught error reaches the monitoring pipeline through the global
+    // handler on its own; a CAUGHT one does not. A boundary that does not
+    // report converts crashes somebody sees today into crashes nobody sees,
+    // and every other test in this file stays green while it happens.
+    const events: Sentry.ErrorEvent[] = [];
+    const client = new Sentry.BrowserClient({
+      dsn: "https://examplePublicKey@o0.ingest.invalid/0",
+      transport: Sentry.makeFetchTransport,
+      stackParser: Sentry.defaultStackParser,
+      integrations: Sentry.getDefaultIntegrations({}),
+      beforeSend: (event) => {
+        events.push(event);
+        return null;
+      },
+    });
+    const scope = new Sentry.Scope();
+    scope.setClient(client);
+    client.init();
+
+    await Sentry.withScope(async () => {
+      Sentry.setCurrentClient(client);
+      render(
+        <AppErrorBoundary>
+          <ThrowsAlways />
+        </AppErrorBoundary>,
+      );
+      await screen.findByRole("heading", { name: /stopped working/i });
+    });
+
+    await waitFor(() => expect(events.length).toBeGreaterThan(0));
+    const values = events[0]!.exception?.values ?? [];
+    expect(values.map((v) => v.value)).toContain(
+      "deterministic render failure",
+    );
+    // The component stack rides as a linked cause, which is the single reason
+    // this file uses the SDK's boundary rather than a hand written class. One
+    // exception value would mean the stack never arrived.
+    expect(values.length).toBeGreaterThan(1);
+
+    await client.close();
+  });
+});
+
 describe("a retry that fails again", () => {
   it("removes the control rather than leaving one that does nothing", async () => {
     const user = userEvent.setup();
@@ -159,7 +223,7 @@ describe("a retry that fails again", () => {
       screen.queryByRole("button", { name: "Try again" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("link", { name: /back to dashboard/i }),
+      screen.getByRole("link", { name: /return to dashboard/i }),
     ).toBeInTheDocument();
   });
 
@@ -179,7 +243,7 @@ describe("a retry that fails again", () => {
     // Take focus away, then fail again. Without an announcement at this
     // moment a screen reader user is told nothing while the sentence and the
     // controls both change under them.
-    screen.getByRole("link", { name: /back to dashboard/i }).focus();
+    screen.getByRole("link", { name: /return to dashboard/i }).focus();
     await user.click(screen.getByRole("button", { name: "Try again" }));
 
     await screen.findByText(/trying again did not fix it/i);
@@ -239,6 +303,29 @@ describe("a later, unrelated crash", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Try again" }),
+    ).toBeInTheDocument();
+  });
+
+  it("identifies a thrown string, which is legal and reaches the same code", async () => {
+    const user = userEvent.setup();
+    function ThrowsString(): never {
+      throw "a bare string fault";
+    }
+
+    render(
+      <AppErrorBoundary>
+        <ThrowsString />
+      </AppErrorBoundary>,
+    );
+    await screen.findByRole("heading", { name: /stopped working/i });
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+
+    // The non-Error branch of the identity is otherwise never executed, so a
+    // key it could not build would read as two unrelated incidents and offer
+    // a retry for ever on a fault that has already failed twice.
+    expect(
+      await screen.findByText(/trying again did not fix it/i),
     ).toBeInTheDocument();
   });
 

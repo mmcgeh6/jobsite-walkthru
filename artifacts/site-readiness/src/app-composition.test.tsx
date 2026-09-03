@@ -4,6 +4,16 @@ import userEvent from "@testing-library/user-event";
 import App, { queryClient } from "@/App";
 import { jsonResponse, stubFetch, TEST_USER } from "@/test/utils";
 
+// A PRODUCT route made to throw. The probe route cannot prove what this file
+// claims: a boundary written inside the probe's own Route would catch the
+// probe and nothing else, leaving every screen a project manager actually
+// opens uncovered, with this file still green.
+vi.mock("@/pages/how-to", () => ({
+  HowTo: () => {
+    throw new Error("a product route threw");
+  },
+}));
+
 /**
  * Proof that the boundary is ABOVE the routes, in the composition that ships.
  *
@@ -48,7 +58,25 @@ describe("the app's own composition", () => {
       await screen.findByRole("heading", { name: /stopped working/i }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("link", { name: /back to dashboard/i }),
+      screen.getByRole("link", { name: /return to dashboard/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("covers a product route, not only the probe", async () => {
+    stubFetch((url) =>
+      url.endsWith("/api/auth/me")
+        ? jsonResponse({ user: TEST_USER })
+        : jsonResponse({ detail: "not needed" }, { status: 404 }),
+    );
+
+    // The guide, which a project manager reaches from the header on every
+    // signed-in screen. A boundary scoped to the probe's own route cannot
+    // reach this one, which is the regression the probe case cannot see.
+    window.history.pushState({}, "", "/how-to");
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: /stopped working/i }),
     ).toBeInTheDocument();
   });
 });

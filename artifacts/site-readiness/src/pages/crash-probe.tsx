@@ -6,11 +6,14 @@ import { Button } from "@/components/ui/button";
  * working on the machine it has to work on.
  *
  * WHY THIS SHIPS TO PRODUCTION. There is no staging environment here, and a
- * crash screen is invisible until something crashes. Sentry has recorded no
- * real front end error at all, so waiting for a natural one is waiting for an
- * event that may be months away, on the release nobody is watching. Without a
- * trigger the honest status of this work is "there is a boundary, and nobody
- * has ever seen it catch".
+ * crash screen is invisible until something crashes, so without a trigger the
+ * honest status of the recovery screen is "there is a boundary, and nobody has
+ * ever seen it catch". That reasoning does not expire.
+ *
+ * What made it urgent rather than tidy was a reading that does: as of
+ * 2026-09-03, error monitoring had recorded no real front end error at all,
+ * so waiting for a natural crash meant waiting for something that might be
+ * months away, on whichever release nobody happened to be watching.
  *
  * IT IS ITS OWN FILE. The compression diagnostic next to it argues, in its own
  * header, that it touches no product path and that this is what makes shipping

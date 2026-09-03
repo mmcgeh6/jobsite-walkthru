@@ -13,7 +13,6 @@ import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
 import { HowTo } from "@/pages/how-to";
-import CrashProbe from "@/pages/crash-probe";
 import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
 import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
@@ -102,12 +101,7 @@ export const queryClient = new QueryClient({
   }),
 });
 
-/**
- * Exported so a test can drive the REAL composition rather than read this file
- * as text. A source scan can only see token order, which is not nesting, and
- * nesting is the whole claim about where the boundary sits.
- */
-export function Router() {
+function Router() {
   return (
     <Switch>
       <Route path="/login" component={Login} />
@@ -122,12 +116,14 @@ export function Router() {
         </RequireAuth>
       </Route>
       {/* The guide, reached from the header on every signed-in screen.
-          EAGER, unlike its neighbour below, and the reason is the failure mode
-          rather than the size: nothing in this app catches a rejected chunk
-          request, so a lazy route on a jobsite link can blank the page with no
-          way back. The page is static prose importing nothing of its own, and
-          it is a fraction of a main chunk already past 500kB, so loading it up
-          front costs a project manager nothing they can measure. */}
+          EAGER, and the reason is now size rather than the failure mode. It
+          was made eager because nothing caught a rejected chunk request, and
+          this file no longer has that problem: the boundary below covers a
+          failed load and offers a way out of it. What remains is that the page
+          is static prose importing nothing of its own, and a fraction of a
+          main chunk already past 500kB, so loading it up front costs a project
+          manager nothing they can measure. Splitting it is a bundle decision
+          now, not a safety one. */}
       <Route path="/how-to">
         <RequireAuth>
           <HowTo />
@@ -158,12 +154,16 @@ export function Router() {
       </Route>
       {/*
         The other diagnostic: a deliberate throw, so the recovery screen can be
-        seen working in production, where there is no staging and nothing has
-        ever crashed on its own. Unlinked, and eager because it is nine lines.
+        seen working in production, where there is no staging. Unlinked, and
+        split for the same reason as its neighbour above: nobody navigates here
+        on a jobsite, so it does not belong in the bundle everybody downloads.
       */}
       <Route path="/lab/crash">
         <RequireAuth>
-          <CrashProbe />
+          <LazyRoute
+            load={() => import("@/pages/crash-probe")}
+            label="Loading the crash probe…"
+          />
         </RequireAuth>
       </Route>
       <Route component={NotFound} />

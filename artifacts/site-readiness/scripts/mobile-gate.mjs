@@ -3842,7 +3842,7 @@ check(
   const controlBoxes = [];
   for (const [label, locator] of [
     ["Try again", crashRetry],
-    ["Back to dashboard", crashBack],
+    ["Return to Dashboard", crashBack],
   ]) {
     const box = await locator.boundingBox();
     controlBoxes.push(box);
@@ -3898,7 +3898,7 @@ check(
   // press overlay is what closed an outline control to 4.00 once already.
   for (const [label, selector] of [
     ["Try again", '[data-crash-panel="retry"]'],
-    ["Back to dashboard", '[data-crash-panel="back"]'],
+    ["Return to Dashboard", '[data-crash-panel="back"]'],
   ]) {
     const pressed = await measurePressedWayBack(crashPage, selector);
     check(
