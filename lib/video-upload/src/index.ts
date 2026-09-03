@@ -169,6 +169,80 @@ export function mibLabel(bytes: number): string {
  */
 export const MAX_WALKTHROUGH_LABEL = mibLabel(MAX_WALKTHROUGH_BYTES);
 
+/**
+ * A byte count rounded UP to whole mebibytes, for a file that was REFUSED.
+ *
+ * Not a duplicate of `mibLabel`, and the difference is the point. `mibLabel`
+ * rounds, which is right for a ceiling: 500MB is what the product calls the
+ * limit everywhere. Applied to the offending file it lies in the one band
+ * where the recovery is easiest. Any refused file under 500.5 MiB rounds to
+ * "500MB", so the refusal reads "exceeds the 500MB upload limit. This one is
+ * 500MB", which tells a project manager their file is both over the limit and
+ * exactly at it.
+ *
+ * Rounding up, every refused file above the boundary reports a number strictly
+ * greater than the limit's label. The literal boundary byte still reports 500
+ * against 500 and is left alone: no camera produces a file of exactly
+ * MAX_WALKTHROUGH_BYTES, and rewording the API's refusal for one unreachable
+ * byte is churn.
+ *
+ * MEBIbytes, like `mibLabel`, so the two numbers in one sentence share a unit.
+ * That is about 5% below what a phone's own file browser reports for the same
+ * file, and it is the right trade here: the number exists to be compared
+ * against this product's ceiling, not against iOS Files.
+ */
+export function ceilMibLabel(bytes: number): string {
+  return `${Math.ceil(bytes / (1024 * 1024))}MB`;
+}
+
+/**
+ * What a project manager is told when their walkthrough is too big, written
+ * once because two packages have to say it.
+ *
+ * The API returns this from `error-handler.ts` when multer raises
+ * LIMIT_FILE_SIZE, and the upload screen shows it when it refuses a file
+ * before sending. They were the same sentence typed twice until this constant
+ * existed, which held only until the ceiling was next retuned or the wording
+ * softened, with nothing going red in between.
+ *
+ * NO TRAILING PERIOD, deliberately, and `video-upload.test.ts` fails if one
+ * appears. The screen writes a second sentence after this one and supplies the
+ * separator itself; a period added here would render as two.
+ *
+ * Rejected: sharing a structured code and the number instead, letting each
+ * surface write its own prose. That is the right shape for a product with more
+ * than one language or a per-account limit. This one has neither, and the
+ * seam would cost the property the shared string exists to give.
+ */
+export const OVERSIZED_WALKTHROUGH_MESSAGE = `Video exceeds the ${MAX_WALKTHROUGH_LABEL} upload limit`;
+
+/**
+ * Whether an upload is too big to send, asked the way the SERVER asks it.
+ *
+ * `>=`, not `>`, and that is the whole reason this is a named function rather
+ * than an inline comparison. busboy counts a part's bytes and emits `limit`
+ * when `fileSize === fileSizeLimit` (busboy 1.6.0,
+ * `lib/types/multipart.js:476`), which multer turns into LIMIT_FILE_SIZE
+ * (multer 2.2.0, `lib/make-middleware.js:219`). A file whose length is exactly
+ * the ceiling is therefore REFUSED by the server.
+ *
+ * A client check written `>` is the obvious spelling and is wrong by one file
+ * size: that file would pass the browser, upload in full over jobsite
+ * cellular, and be refused, which is the exact failure the client-side check
+ * exists to remove. `reports-video-upload-gate.test.ts` drives a real multer
+ * at a tiny limit and is the only instrument that goes red if a dependency
+ * bump flips that comparison.
+ *
+ * Deliberately NOT part of `isAcceptableVideoUpload`. That predicate answers
+ * "is this a video", it is shared with the API's fileFilter, and
+ * `compression-lab.tsx` calls it to accept exactly the oversized walkthroughs
+ * it exists to measure. Folding size in there looks like tidying and would
+ * disable the instrument.
+ */
+export function isOversizedWalkthrough(bytes: number): boolean {
+  return bytes >= MAX_WALKTHROUGH_BYTES;
+}
+
 /** The lowercased extension of a filename, or null when it has none we accept. */
 export function videoExtensionOf(filename: string): string | null {
   const match = EXTENSION_PATTERN.exec(filename.trim());

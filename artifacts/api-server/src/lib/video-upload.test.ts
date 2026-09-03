@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   GENERIC_MIME_TYPES,
   MAX_WALKTHROUGH_BYTES,
@@ -10,6 +11,9 @@ import {
   normalizeMimeType,
   videoExtensionOf,
   videoMimeTypeForFilename,
+  ceilMibLabel,
+  isOversizedWalkthrough,
+  OVERSIZED_WALKTHROUGH_MESSAGE,
 } from "@workspace/video-upload";
 import {
   EXPECTED_ACCEPT_ATTRIBUTE,
@@ -273,5 +277,112 @@ describe("MAX_WALKTHROUGH_LABEL", () => {
     expect(Math.abs(mib * 1024 * 1024 - MAX_WALKTHROUGH_BYTES)).toBeLessThan(
       1024 * 1024 * 0.5,
     );
+  });
+});
+
+describe("ceilMibLabel, the size of the file that was refused", () => {
+  /**
+   * The whole reason this is not `mibLabel`.
+   *
+   * `mibLabel` rounds, which is right for the ceiling and wrong for the
+   * offender: every refused file under 500.5 MiB would render as the ceiling
+   * itself, so the refusal would read "exceeds the 500MB upload limit. This
+   * one is 500MB." That is the band where trimming a few seconds is enough,
+   * which is the band the second number exists for.
+   *
+   * Driven with inputs rather than asserted on a constant, because a module
+   * constant cannot test its own rounding: at today's ceiling the division is
+   * exact and round, ceil and floor all produce the same string.
+   */
+  it("rounds UP, where mibLabel rounds to nearest", () => {
+    expect(ceilMibLabel(MAX_WALKTHROUGH_BYTES + 1)).toBe("501MB");
+    expect(mibLabel(MAX_WALKTHROUGH_BYTES + 1)).toBe("500MB");
+  });
+
+  it("never renders a refused file as the ceiling's own label", () => {
+    // Every size that mibLabel would round DOWN to the ceiling: one byte over,
+    // and just under half a mebibyte over.
+    for (const over of [1, 1024, 512 * 1024 - 1]) {
+      const bytes = MAX_WALKTHROUGH_BYTES + over;
+      expect(isOversizedWalkthrough(bytes)).toBe(true);
+      expect(ceilMibLabel(bytes), `${bytes} bytes`).not.toBe(
+        MAX_WALKTHROUGH_LABEL,
+      );
+    }
+  });
+
+  it("emits whole mebibytes, like every other size this product prints", () => {
+    for (const bytes of [1, 999, 750 * 1000 * 1000, 3_221_225_473]) {
+      expect(ceilMibLabel(bytes), `${bytes} bytes`).toMatch(/^\d+MB$/);
+    }
+  });
+});
+
+describe("isOversizedWalkthrough", () => {
+  /**
+   * `>=`, and the boundary case is the entire point.
+   *
+   * busboy emits `limit` when the accumulated part size EQUALS the configured
+   * limit, so a file of exactly the ceiling is refused by the server.
+   * reports-video-upload-gate.test.ts proves that against a real multer; this
+   * pins the client to the same answer. Written `>`, a file of exactly
+   * MAX_WALKTHROUGH_BYTES would pass the browser, upload in full over jobsite
+   * cellular, and be refused on arrival.
+   */
+  it("refuses a file of exactly the ceiling", () => {
+    expect(isOversizedWalkthrough(MAX_WALKTHROUGH_BYTES)).toBe(true);
+  });
+
+  it("accepts one byte under, so the guard is not off by a whole file", () => {
+    expect(isOversizedWalkthrough(MAX_WALKTHROUGH_BYTES - 1)).toBe(false);
+  });
+
+  it("accepts an ordinary walkthrough", () => {
+    // The largest walkthrough this product has actually archived.
+    expect(isOversizedWalkthrough(165_041_638)).toBe(false);
+  });
+});
+
+describe("OVERSIZED_WALKTHROUGH_MESSAGE", () => {
+  it("states the ceiling this product enforces", () => {
+    expect(OVERSIZED_WALKTHROUGH_MESSAGE).toContain(MAX_WALKTHROUGH_LABEL);
+  });
+
+  /**
+   * No trailing period, and this is not style.
+   *
+   * The upload screen writes a second sentence after this one and supplies the
+   * separator itself. A period added here renders as two, in the copy a
+   * project manager reads at the moment their upload was refused.
+   */
+  it("carries no terminal punctuation, because the screen adds its own", () => {
+    expect(OVERSIZED_WALKTHROUGH_MESSAGE).not.toMatch(/[.!]$/);
+  });
+});
+
+describe("the refusal sentence is written once, not retyped", () => {
+  /**
+   * The property the shared constant exists for, and the only thing that pins
+   * it.
+   *
+   * Every assertion elsewhere compares TEXT: the error handler's test retypes
+   * the sentence, and so does the upload screen's. All of them stay green if
+   * somebody inlines the template back into either consumer, and the API's
+   * refusal and the screen's refusal can then drift apart in silence the next
+   * time the ceiling is retuned.
+   *
+   * A source rule is the instrument, so it reads the file and says so: the
+   * positive control below fails if the read returned nothing, which is how a
+   * scan like this otherwise passes by scanning air.
+   */
+  it("error-handler.ts imports the constant rather than building the sentence", () => {
+    const src = readFileSync(
+      new URL("../middlewares/error-handler.ts", import.meta.url),
+      "utf8",
+    );
+    // Positive control: prove the scan is reading the file it thinks it is.
+    expect(src).toContain("LIMIT_FILE_SIZE");
+    expect(src).toContain("OVERSIZED_WALKTHROUGH_MESSAGE");
+    expect(src).not.toMatch(/Video exceeds the \$\{/);
   });
 });

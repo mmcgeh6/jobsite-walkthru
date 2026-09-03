@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
+import {
+  MAX_WALKTHROUGH_BYTES,
+  MAX_WALKTHROUGH_LABEL,
+} from "@workspace/video-upload";
 import { Home } from "./home";
 import { Toaster } from "@/components/ui/toaster";
 import {
@@ -552,5 +557,374 @@ describe("the screen says what the PM has to do, and what it will take", () => {
         "Upload video walkthrough for automated readiness analysis",
       ),
     ).toBeNull();
+  });
+});
+
+/** A File reporting `bytes` without allocating them. See the note in
+ * home-video-upload-gate.test.tsx: two real half-gigabyte Files would allocate
+ * about a gigabyte inside jsdom. */
+const sizedVideo = (name: string, bytes: number): File => {
+  const f = new File(["x"], name, { type: "video/mp4" });
+  Object.defineProperty(f, "size", { value: bytes, configurable: true });
+  return f;
+};
+
+const oversizedRefusal = () => screen.getByTestId("oversized-refusal");
+
+describe("the refusal a PM has to act on after leaving the app", () => {
+  /**
+   * WHY THIS IS NOT A TOAST, asserted rather than commented.
+   *
+   * The recovery for an oversized walkthrough is to leave the application,
+   * trim in the phone's camera roll and come back. `Toaster` renders
+   * `<ToastProvider>` with no `duration`, so Radix's 5000ms default applies,
+   * and TOAST_LIMIT is 1 so any later toast evicts it: the instruction would
+   * be gone before the PM reached Photos.
+   *
+   * Rendering Home with NO Toaster at all is the instrument. If someone
+   * converts this refusal back to a toast, nothing paints and this goes red,
+   * without the test having to sit through a five second timer.
+   */
+  it("is rendered by the page itself, not by the toast system", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("site-3.mov", MAX_WALKTHROUGH_BYTES * 2)]);
+
+    // The assertion is that it painted with no Toaster mounted at all.
+    expect(await screen.findByTestId("oversized-refusal")).toBeInTheDocument();
+  });
+
+  it("names the file, the ceiling and the size of the file itself", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    // 612 MiB, comfortably above the ceiling and not on any rounding edge.
+    dropFiles(zone, [sizedVideo("site-3.mov", 612 * 1024 * 1024)]);
+
+    const panel = await screen.findByTestId("oversized-refusal");
+    expect(panel).toHaveTextContent("site-3.mov");
+    expect(panel).toHaveTextContent(
+      `Video exceeds the ${MAX_WALKTHROUGH_LABEL} upload limit`,
+    );
+    expect(panel).toHaveTextContent("This one is 612MB");
+  });
+
+  /**
+   * The rounding trap, and the reason `ceilMibLabel` exists at all.
+   *
+   * `mibLabel` rounds, so every refused file below 500.5 MiB renders as
+   * "500MB" and the panel would read "exceeds the 500MB upload limit. This one
+   * is 500MB." That is the band where trimming ten seconds is enough, which is
+   * exactly the case the second number was added for. A 612MB fixture alone
+   * would let a ceil-to-round mutation survive.
+   */
+  it("never reports a refused file AS the ceiling", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("just-over.mov", MAX_WALKTHROUGH_BYTES + 1)]);
+
+    const panel = await screen.findByTestId("oversized-refusal");
+    expect(panel).toHaveTextContent("This one is 501MB");
+    expect(panel).not.toHaveTextContent(`This one is ${MAX_WALKTHROUGH_LABEL}`);
+  });
+
+  it("says that trimming costs findings, because the report is the narration", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("site-3.mov", MAX_WALKTHROUGH_BYTES * 2)]);
+
+    const panel = await screen.findByTestId("oversized-refusal");
+    expect(panel).toHaveTextContent(/trim it in your camera roll/i);
+    expect(panel).toHaveTextContent(/not in the report/i);
+  });
+
+  it("keeps a walkthrough that was already chosen", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [videoFile()]);
+    const chosen = await screen.findByText("walkthrough.mp4");
+
+    dropFiles(chosen.closest("[data-dropzone='chosen']")!, [
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+
+    // The refusal appears and the good file is still selected. Naming the
+    // refused file in the panel is what keeps those two readable side by side.
+    expect(await screen.findByTestId("oversized-refusal")).toHaveTextContent(
+      "too-big.mov",
+    );
+    expect(screen.getByText("walkthrough.mp4")).toBeInTheDocument();
+  });
+
+  /**
+   * Two refusals about two different files must never be on screen together.
+   * The clear at the top of acceptVideoFile is what prevents it, and deleting
+   * that line is invisible to every other test in this file.
+   */
+  it("is replaced by a later wrong-type refusal, not left beside it", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
+    await screen.findByTestId("oversized-refusal");
+
+    dropFiles(dropzoneButton(), [textFile()]);
+
+    expect(await screen.findByText(/invalid file type/i)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByTestId("oversized-refusal")).not.toBeInTheDocument(),
+    );
+  });
+
+  /**
+   * clearSelectedFile is shared by Remove File and by the form clear that runs
+   * on a successful upload, so without its line here a finished report leaves
+   * a stale panel describing a file the PM dealt with minutes ago.
+   */
+  it("is cleared when the chosen file is removed", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [videoFile()]);
+    const chosen = await screen.findByText("walkthrough.mp4");
+    dropFiles(chosen.closest("[data-dropzone='chosen']")!, [
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+    await screen.findByTestId("oversized-refusal");
+
+    await user.click(screen.getByRole("button", { name: /remove file/i }));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("oversized-refusal")).not.toBeInTheDocument(),
+    );
+  });
+
+  /**
+   * The `return false` in the size branch, observed where it actually does
+   * something.
+   *
+   * That boolean has one consumer, `handleFileSelect`, and it drives two
+   * invisible effects: disarming the focus restore and clearing the file
+   * input. Neither shows up in an assertion about the panel, so every other
+   * test here passes just as well with the branch returning true, which would
+   * leave a stale arm standing and make re-picking the same file a dead
+   * control. This is the twin of the wrong-type case above, for the size path.
+   */
+  it("does not carry a stale focus restore across a size refusal", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+    vi.spyOn(fileInput(), "click").mockImplementation(() => {});
+
+    // Arm through the button, then pick something too big. `file` never
+    // changes, so the restore effect never runs and the arm is left standing
+    // unless the false return clears it.
+    await user.click(zone);
+    const input = fileInput();
+    Object.defineProperty(input, "files", {
+      value: [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)],
+      configurable: true,
+    });
+    fireEvent.change(input);
+    await screen.findByTestId("oversized-refusal");
+
+    const search = document.querySelector("#report-search") as HTMLElement;
+    search.focus();
+    search.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    dropFiles(dropzoneButton(), [videoFile()]);
+    await screen.findByText("walkthrough.mp4");
+
+    // A drop never restores focus. A stale arm surviving the refusal would be
+    // spent here and pull focus to the chosen container.
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  /**
+   * The nonce, observed the only way it can be.
+   *
+   * Refusing the SAME file twice writes state that compares equal in every
+   * field a person can see, so with a fixed key React reuses the DOM node,
+   * nothing changes, and role="alert" does not announce again: the PM taps,
+   * picks their video, and the app appears not to have noticed. A new key
+   * remounts the element, which is what a new node identity here proves.
+   */
+  it("announces again when the same oversized file is chosen twice", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES)]);
+    const first = await screen.findByTestId("oversized-refusal");
+
+    dropFiles(dropzoneButton(), [
+      sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("oversized-refusal")).not.toBe(first),
+    );
+  });
+
+  /**
+   * The mirror of the case above, and the direction that was NOT guarded.
+   *
+   * The clear at the top of acceptVideoFile stops a size panel outliving a
+   * later type refusal. Nothing stopped the reverse: the type refusal is a
+   * toast with Radix's 5000ms default, so a .mkv refused four seconds ago is
+   * still on screen when the panel mounts, and the PM reads two refusals about
+   * two different files at once. That is the same failure, and it needed its
+   * own dismiss and its own test.
+   */
+  it("does not leave a wrong-type toast beside a later size refusal", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [textFile()]);
+    expect(await screen.findByText(/invalid file type/i)).toBeInTheDocument();
+
+    dropFiles(dropzoneButton(), [
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+    await screen.findByTestId("oversized-refusal");
+
+    await waitFor(() =>
+      expect(screen.queryByText(/invalid file type/i)).not.toBeInTheDocument(),
+    );
+  });
+
+  /**
+   * The OTHER half of clearSelectedFile, which its docblock claimed and no
+   * test drove.
+   *
+   * That function is shared by Remove File and by the form clear a finished
+   * upload runs. Only the first was exercised, so replacing the shared call in
+   * the success path with an inline setFile(null) would leave a stale panel
+   * beside an empty dropzone with nothing red. A docblock naming a defect is
+   * not a test for it.
+   */
+  it("is cleared by the form reset that a finished upload runs", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [videoFile()]);
+    const chosen = await screen.findByText("walkthrough.mp4");
+    dropFiles(chosen.closest("[data-dropzone='chosen']")!, [
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+    ]);
+    await screen.findByTestId("oversized-refusal");
+
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(
+      await screen.findByRole("option", { name: /Cypress Wood/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /generate report/i }));
+
+    // The form clears itself on success, and the panel has to go with it.
+    await waitFor(
+      () =>
+        expect(
+          screen.queryByTestId("oversized-refusal"),
+        ).not.toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+  });
+
+  /**
+   * The panel scrolls itself into view, asserted on the CALL because jsdom
+   * lays nothing out.
+   *
+   * It matters on the device this is used on: the panel renders under a 300px
+   * dropzone, so a PM who had scrolled before tapping the picker can get no
+   * visible change when it returns, which reads as a dead control on the only
+   * path a walkthrough enters the product. `src/test/setup.ts` stubs
+   * scrollIntoView as an empty no-op, so without this spy the call is made and
+   * discarded with nothing watching, and deleting it leaves every other test
+   * here green. The browser gate cannot cover it either: its viewport is
+   * 390x844 with no browser chrome, so the panel already fits without any
+   * scrolling and the check stays green too.
+   *
+   * Asserts the ELEMENT it scrolled to, not merely that something scrolled.
+   */
+  it("scrolls itself into view, because it renders below the control that raised it", async () => {
+    stubAll();
+    const scrollIntoView = vi.fn();
+    vi.spyOn(window.HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      scrollIntoView,
+    );
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
+    const panel = await screen.findByTestId("oversized-refusal");
+
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView.mock.instances[0]).toBe(panel);
+  });
+
+  it("is announced, so a PM using a screen reader hears the verdict", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
+
+    expect(await screen.findByRole("alert")).toBe(oversizedRefusal());
+  });
+});
+
+describe("the upload screen does not retype the API's refusal", () => {
+  /**
+   * The frontend half of the same property. Every other assertion in this file
+   * compares rendered text, which stays green if the sentence is inlined here
+   * and drifts from what the API returns.
+   */
+  it("home.tsx imports the shared sentence", () => {
+    // Resolved from the package root rather than from import.meta.url: under
+    // the jsdom environment this file runs in, that URL carries no file
+    // scheme and new URL() throws. The existence assertion below is what
+    // stops a wrong path passing as an empty scan.
+    const src = readFileSync(
+      path.resolve(process.cwd(), "src/pages/home.tsx"),
+      "utf8",
+    );
+    // Positive control: this is the file, and it is the refusal path.
+    expect(src).toContain("oversized-refusal");
+    expect(src).toContain("OVERSIZED_WALKTHROUGH_MESSAGE");
+    expect(src).not.toMatch(/Video exceeds the \$\{/);
   });
 });

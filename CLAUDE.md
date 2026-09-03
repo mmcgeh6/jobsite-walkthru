@@ -484,6 +484,8 @@ the long entries were 65% of it when the split was made.
   `video-upload.test.ts` fails if it drifts, and that closure is what keeps
   `.mkv` out rather than mapped to a container it is not.
 
+  **Size is judged separately from that rule, and the comparison is `>=`.** [Full entry](docs/GOTCHAS.md#size-is-judged-separately-from-type)
+
   **The `accept` attribute half is UNVERIFIED on Android** and is written up in
   that module: the wildcard is first so the attribute can never be narrower than
   before, but whether the extension tokens make an unlabelled file selectable in

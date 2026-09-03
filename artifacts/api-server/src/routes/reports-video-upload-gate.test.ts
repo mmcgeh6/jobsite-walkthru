@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import express from "express";
+import multer from "multer";
 import request from "supertest";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
+import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { errorHandler } from "../middlewares/error-handler";
 
 /**
@@ -211,5 +213,101 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
         contentType: "application/octet-stream",
       });
     expect(listing().length).toBe(beforeRefusal.length + 1);
+  });
+});
+
+/**
+ * The boundary the CLIENT copies, proved against the real parser.
+ *
+ * `isOversizedWalkthrough` refuses at `>=`, and the only justification for
+ * that is what busboy does: it counts a part's bytes and emits `limit` when
+ * the running total EQUALS the configured limit, so a file whose length is
+ * exactly the ceiling is refused rather than accepted. That reading lives in a
+ * docblock, over a transitive dependency of a caret-ranged `multer`, and a
+ * docblock naming a behaviour is not a test for it.
+ *
+ * A minor bump flipping that comparison to `>` would make the browser refuse a
+ * file the server would have taken: silent, and in the direction that costs a
+ * project manager an upload they cannot repeat. This is the only instrument
+ * that goes red for it.
+ *
+ * The limit is eight bytes rather than five hundred megabytes. The shape is
+ * what is being measured, not the number, and the number is asserted against
+ * MAX_WALKTHROUGH_BYTES where the client reads it.
+ */
+describe("the size limit multer actually enforces", () => {
+  const TINY_LIMIT = 8;
+  // One directory for the block, removed after it. Creating one per call is
+  // what the rest of this file already avoids: the accepted case makes multer
+  // write its upload into dest, so a per-call temp dir leaves a directory and
+  // a file behind on every run, local and CI alike.
+  let sizeGateDir = "";
+  beforeAll(() => {
+    sizeGateDir = fs.mkdtempSync(path.join(os.tmpdir(), "tme-size-gate-"));
+  });
+  afterAll(() => {
+    fs.rmSync(sizeGateDir, { recursive: true, force: true });
+  });
+
+  function appAtTinyLimit() {
+    const upload = multer({
+      dest: sizeGateDir,
+      limits: { fileSize: TINY_LIMIT },
+    });
+    const app = express();
+    // errorHandler logs before it classifies, so a request with no logger
+    // throws inside the handler and every assertion below reads 500.
+    app.use((req, _res, next) => {
+      (req as unknown as { log: Record<string, () => void> }).log = {
+        error: () => {},
+        warn: () => {},
+        info: () => {},
+        debug: () => {},
+      };
+      next();
+    });
+    app.post("/probe", upload.single("video"), (_req, res) => {
+      res.status(200).json({ taken: true });
+    });
+    app.use(errorHandler);
+    return app;
+  }
+
+  it("refuses a file of EXACTLY the limit, which is why the client uses >=", async () => {
+    const payload = Buffer.alloc(TINY_LIMIT);
+    // The payload is pinned to the limit, and that assertion is the test.
+    // Without it this case says only "a big file fails", which is true of any
+    // size above the limit and cannot tell `>=` from `>`. Paired with the
+    // one-byte-under case below, an exact payload is what places the boundary.
+    expect(payload.length).toBe(TINY_LIMIT);
+
+    const res = await request(appAtTinyLimit())
+      .post("/probe")
+      .attach("video", payload, {
+        filename: "exact.mp4",
+        contentType: "video/mp4",
+      });
+
+    expect(res.status).toBe(400);
+    // Identity with the shared constant, not a shape match. `/upload limit$/`
+    // is satisfied by the PHOTO refusal too, so it would pass against a handler
+    // that answered the wrong one, and it would pass against a retyped copy
+    // that had drifted from what the upload screen shows.
+    expect(res.body.error).toBe(OVERSIZED_WALKTHROUGH_MESSAGE);
+  });
+
+  it("takes a file one byte under the limit", async () => {
+    const underByOne = Buffer.alloc(TINY_LIMIT - 1);
+    expect(underByOne.length).toBe(TINY_LIMIT - 1);
+
+    const res = await request(appAtTinyLimit())
+      .post("/probe")
+      .attach("video", underByOne, {
+        filename: "under.mp4",
+        contentType: "video/mp4",
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ taken: true });
   });
 });

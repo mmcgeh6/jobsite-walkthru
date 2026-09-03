@@ -1,6 +1,6 @@
 import type { ErrorRequestHandler } from "express";
 import { MulterError } from "multer";
-import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
+import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 
 // The fileFilter rejects non-video uploads with this exact message, defined at
@@ -68,7 +68,7 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
         error:
           err.field === "photo"
             ? `Photo exceeds the ${Math.round(MAX_PHOTO_BYTES / (1024 * 1024))}MB upload limit`
-            : `Video exceeds the ${MAX_WALKTHROUGH_LABEL} upload limit`,
+            : OVERSIZED_WALKTHROUGH_MESSAGE,
       });
       return;
     }

@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { screen, fireEvent, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import { Toaster } from "@/components/ui/toaster";
 import {
+  MAX_WALKTHROUGH_BYTES,
   VIDEO_ACCEPT_ATTRIBUTE,
   VIDEO_EXTENSION_MIME_TYPES,
 } from "@workspace/video-upload";
@@ -165,5 +167,139 @@ describe("the refusal says what is actually wrong", () => {
     // No extension is named, so the message cannot be wrong about the nine
     // accepted extensions it would otherwise have left out.
     expect(body).not.toMatch(/\.mp4|\.mov/);
+  });
+});
+
+/**
+ * A File whose reported size is set without allocating the bytes.
+ *
+ * `size` is a read-only accessor on File, so it is redefined. Two real
+ * half-gigabyte Files across the cases below would allocate about a gigabyte
+ * inside jsdom, in a package whose test timeouts already document
+ * cross-package CPU contention as a live source of flakes.
+ */
+const sizedFile = (name: string, bytes: number): File => {
+  const f = new File(["x"], name, { type: "video/mp4" });
+  Object.defineProperty(f, "size", { value: bytes, configurable: true });
+  return f;
+};
+
+const dropOn = (el: Element, files: File[]) =>
+  fireEvent.drop(el, { dataTransfer: { files, types: ["Files"] } });
+
+describe("a walkthrough too big to upload is refused before it is sent", () => {
+  /**
+   * The boundary is `>=`, and the assertions on both sides of it are the point
+   * of this block rather than decoration.
+   *
+   * busboy emits `limit` when the accumulated part size EQUALS the configured
+   * limit, so the server refuses a file whose length is exactly the ceiling. A
+   * client written `>` would let that one file through, upload it in full over
+   * jobsite cellular, and have it refused, which is the failure this whole
+   * card removes. reports-video-upload-gate.test.ts drives a real multer and
+   * is what proves the server half of that claim.
+   */
+  it("refuses a file of exactly the ceiling, because the server does too", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    await waitFor(dropzoneButton);
+
+    chooseInPicker([
+      sizedFile("exactly-at-the-limit.mp4", MAX_WALKTHROUGH_BYTES),
+    ]);
+
+    expect(await screen.findByTestId("oversized-refusal")).toBeInTheDocument();
+    // The dropzone staying EMPTY is what proves the file was not selected.
+    // Asserting the filename is absent would be wrong now, and wrong in the
+    // direction that hides a bug: the refusal panel names the file on purpose.
+    expect(document.querySelector('[data-dropzone="chosen"]')).toBeNull();
+  });
+
+  it("takes a file one byte under the ceiling", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    await waitFor(dropzoneButton);
+
+    chooseInPicker([
+      sizedFile("one-byte-under.mp4", MAX_WALKTHROUGH_BYTES - 1),
+    ]);
+
+    // The filename rendering IS the acceptance: it means setFile ran.
+    expect(await screen.findByText("one-byte-under.mp4")).toBeInTheDocument();
+    expect(screen.queryByTestId("oversized-refusal")).not.toBeInTheDocument();
+  });
+
+  it("refuses an oversized file dropped on the dropzone, not only picked", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    const zone = await waitFor(dropzoneButton);
+
+    dropOn(zone, [sizedFile("dropped-too-big.mp4", MAX_WALKTHROUGH_BYTES * 2)]);
+
+    expect(await screen.findByTestId("oversized-refusal")).toBeInTheDocument();
+    expect(document.querySelector('[data-dropzone="chosen"]')).toBeNull();
+  });
+
+  /**
+   * The absence half and its POSITIVE CONTROL, in one test on purpose.
+   *
+   * "No request was made" resolves at t=0 and would pass just as happily
+   * against a page that can never upload anything at all, against a broken
+   * stub, or against a render that threw before the form existed. The control
+   * is what makes the absence mean something: the same harness, the same
+   * project, a good file, and a request that really does arrive.
+   */
+  it("sends nothing for a refused file, and does send for an accepted one", async () => {
+    const stub = stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    await waitFor(dropzoneButton);
+
+    const uploads = () =>
+      stub.calls.filter(
+        (c) => c.url.startsWith("/api/reports") && c.method === "POST",
+      );
+
+    chooseInPicker([sizedFile("way-too-big.mp4", MAX_WALKTHROUGH_BYTES + 1)]);
+    await screen.findByTestId("oversized-refusal");
+    expect(uploads()).toHaveLength(0);
+
+    // Positive control: the same page, a file under the ceiling, and the
+    // upload the assertion above claims did not happen.
+    chooseInPicker([sizedFile("small-enough.mp4", 1024)]);
+    await screen.findByText("small-enough.mp4");
+
+    // Located by id, not by role: the filter bar renders three more
+    // comboboxes, so getByRole("combobox") throws on multiple matches and the
+    // failure reads as a missing control. Same note as generate-in-flight.
+    const user = userEvent.setup();
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(
+      await screen.findByRole("option", { name: /Cypress Wood/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /generate report/i }));
+
+    await waitFor(() => expect(uploads().length).toBeGreaterThan(0));
   });
 });

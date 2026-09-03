@@ -2141,6 +2141,161 @@ await page
   .locator('[data-dropzone="empty"]')
   .waitFor({ state: "visible", timeout: 5000 });
 
+// ─── The oversized-walkthrough refusal (card 86bbu3f5w) ────────────────────
+//
+// WHY IT IS HERE AND NOT IN VITEST. jsdom proves the panel renders the right
+// words, and cannot prove they fit a 390px column or that a project manager
+// standing in the sun can read them. This is also the ONLY refusal on this
+// screen a PM has to act on after leaving the app, so it is the one whose
+// legibility actually decides whether the walkthrough gets uploaded at all.
+//
+// The file is SPARSE. `truncate` sets the length without writing the bytes, so
+// creating something over the ceiling costs no disk and no time, and nothing
+// ever reads it: the page refuses the file before any upload starts, which is
+// the behaviour under test. A real oversized file would make this gate slow
+// for no extra proof.
+//
+// Its size is DERIVED from the ceiling the page is painting, never typed. A
+// literal would keep passing until somebody raised the ceiling, at which point
+// the fixture would be ACCEPTED, the panel would never appear, and this gate
+// would fail saying the refusal is broken when the refusal is fine and only
+// the constant is stale. That is the drift the frame-strip gate refuses to run
+// under, for the same reason.
+{
+  const hintText = await page.locator('[data-dropzone="empty"]').innerText();
+  const ceilingMib = Number(/up to (\d+)MB/.exec(hintText)?.[1]);
+  check(
+    "the gate can read the ceiling the page states",
+    Number.isInteger(ceilingMib) && ceilingMib > 0,
+    `parsed ${ceilingMib} from ${JSON.stringify(hintText.replace(/\s+/g, " "))}`,
+  );
+
+  const oversizedDir = fs.mkdtempSync(path.join(os.tmpdir(), "tme-oversized-"));
+  try {
+    const oversizedPath = path.join(oversizedDir, "site-3-walkthrough.mov");
+    fs.closeSync(fs.openSync(oversizedPath, "w"));
+    fs.truncateSync(oversizedPath, (ceilingMib + 1) * 1024 * 1024);
+
+    await page.locator('input[type="file"]').setInputFiles(oversizedPath);
+
+    const panel = page.locator('[data-testid="oversized-refusal"]');
+    await panel.waitFor({ state: "visible", timeout: 5000 });
+
+    const panelBox = await panel.boundingBox();
+    check(
+      "the oversized-video refusal fits the phone column",
+      Boolean(
+        panelBox &&
+        panelBox.x >= 0 &&
+        panelBox.x + panelBox.width <= VIEWPORT.width,
+      ),
+      panelBox
+        ? `(${panelBox.width.toFixed(0)}px at x=${panelBox.x.toFixed(0)}, viewport ${VIEWPORT.width})`
+        : "(not found)",
+    );
+
+    // VERTICAL containment, the dimension actually at risk: the panel sits under
+    // a 300px dropzone, and a PM who sees no change when the picker returns
+    // reads the control as dead.
+    //
+    // This replaced a check that compared scrollHeight against clientHeight on
+    // the panel root. That root is an auto-height flex container with visible
+    // overflow, so it could not report an overflow under any input: the check
+    // passed because it was incapable of failing, on the gate whose own history
+    // is a skip being read as ten clean passes.
+    //
+    // What this does NOT prove: the viewport here is 390x844 with no browser
+    // chrome, and Safari on the handset eats 100 to 140px of it. The panel's
+    // bottom lands near the foot of the card, so at a realistic height it can
+    // sit below the fold. What handles that is the scrollIntoView the page
+    // runs on every refusal, which this check cannot see. Read the number
+    // rather than only the PASS.
+    check(
+      "the refusal is on screen, not below the fold",
+      Boolean(panelBox && panelBox.y + panelBox.height <= VIEWPORT.height),
+      panelBox
+        ? `(bottom at y=${(panelBox.y + panelBox.height).toFixed(0)} of ${VIEWPORT.height})`
+        : "(not found)",
+    );
+
+    // The two lines that are INSTRUCTIONS must not be truncated. The filename
+    // line is `truncate` on purpose and is excluded: it is reference, and the
+    // verdict was split away from it precisely so a long name cannot eat it.
+    const instructionClipped = await panel.evaluate((el) => {
+      const lines = [
+        el.querySelector("p"),
+        el.querySelector('[data-testid="oversized-refusal-recovery"]'),
+      ];
+      return lines.some((n) => !n || n.scrollWidth > n.clientWidth + 1);
+    });
+    check(
+      "neither instruction line is truncated",
+      instructionClipped === false,
+    );
+
+    const panelText = await panel.innerText();
+    check(
+      "the refusal names the file, the ceiling and the file's own size",
+      panelText.includes("site-3-walkthrough.mov") &&
+        /upload limit/.test(panelText) &&
+        /This one is \d+MB/.test(panelText),
+      panelText.replace(/\s+/g, " ").slice(0, 90),
+    );
+
+    // Selected by its own hook rather than by position. A fifth line in this
+    // panel would move a positional selector onto different text and the check
+    // would still report a pass. Painted contrast under-reports short strings,
+    // so it measures the recovery sentence, the text that has to survive
+    // daylight, rather than the heading.
+    const refusalContrast = await paintedTextContrast(
+      page,
+      '[data-testid="oversized-refusal-recovery"]',
+    ).catch(() => null);
+    check(
+      "the refusal's recovery sentence is legible",
+      refusalContrast !== null && refusalContrast >= LABEL_FLOOR,
+      refusalContrast === null
+        ? "(not measured)"
+        : `contrast ${refusalContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+    );
+
+    // The refusal must not have taken the file: the dropzone stays empty, which
+    // is what proves nothing was queued for upload.
+    check(
+      "a refused walkthrough is not selected",
+      await page.locator('[data-dropzone="empty"]').isVisible(),
+    );
+
+    // Put the page back the way the sections after this one expect it, through
+    // the product's own path rather than by resetting the input: choosing a
+    // small file clears the refusal, and Remove File clears the choice. That
+    // also measures the clear in a real browser, which is where it matters,
+    // since a stale panel beside an empty dropzone is the failure mode.
+    const smallPath = path.join(oversizedDir, "small.mp4");
+    fs.writeFileSync(smallPath, Buffer.alloc(1024));
+    await page.locator('input[type="file"]').setInputFiles(smallPath);
+    const removeAfterRefusal = page.getByRole("button", {
+      name: /remove file/i,
+    });
+    await removeAfterRefusal.waitFor({ state: "visible", timeout: 5000 });
+    check(
+      "choosing a good video clears the refusal",
+      (await panel.count()) === 0,
+    );
+    await removeAfterRefusal.click();
+    await page
+      .locator('[data-dropzone="empty"]')
+      .waitFor({ state: "visible", timeout: 5000 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+  } finally {
+    // In the finally, because every waitFor above throws on failure, so the one
+    // path where this gate reports a problem was also the path that left the
+    // directory behind. Sparse, so this is tidiness rather than disk, but the
+    // gate is documented as one people run ten times in a row.
+    fs.rmSync(oversizedDir, { recursive: true, force: true });
+  }
+}
+
 // ─── Manage jobsites (card 86bb0vkqd) ──────────────────────────────────────
 //
 // PLACEMENT IS LOAD-BEARING, in both directions. This component is mounted
