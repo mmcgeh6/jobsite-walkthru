@@ -130,6 +130,11 @@ router.post("/login", async (req: Request, res: Response) => {
       tokenHash: hashToken(token),
       userId: user.id,
       expiresAt: new Date(Date.now() + SESSION_TTL_MS),
+      // `user.passwordHash` is the hash verifyPassword actually compared
+      // against, deliberately NOT a fresh read. A re-read here would pick up a
+      // password change that committed during the compare and mint a session
+      // that looks current while the password it was typed against is gone.
+      credentialFingerprint: hashToken(user.passwordHash),
     });
 
     res.cookie(SESSION_COOKIE, token, sessionCookieOptions());

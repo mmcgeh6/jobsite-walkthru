@@ -50,6 +50,11 @@ export async function requireAuth(
         email: usersTable.email,
         name: usersTable.name,
         expiresAt: sessionsTable.expiresAt,
+        // Read for the credential fence below and then discarded. It must
+        // never reach req.user, whose shape is the projection this file's
+        // header promises; require-auth-fence.test.ts pins that key set.
+        passwordHash: usersTable.passwordHash,
+        credentialFingerprint: sessionsTable.credentialFingerprint,
       })
       .from(sessionsTable)
       .innerJoin(usersTable, eq(sessionsTable.userId, usersTable.id))
@@ -63,6 +68,22 @@ export async function requireAuth(
 
     if (row.expiresAt.getTime() <= Date.now()) {
       // Expired: drop the stale row so it does not accumulate, then reject.
+      await db
+        .delete(sessionsTable)
+        .where(eq(sessionsTable.tokenHash, tokenHashValue));
+      res.status(401).json({ error: "Authentication required" });
+      return;
+    }
+
+    // A session is valid only under the credential it was minted with. A
+    // stale fingerprint can never become current again, so drop the row for
+    // the same reason the expiry branch above does. NULL predates the column
+    // and is accepted; see the schema for why those drain rather than
+    // needing a backfill.
+    if (
+      row.credentialFingerprint !== null &&
+      row.credentialFingerprint !== hashToken(row.passwordHash)
+    ) {
       await db
         .delete(sessionsTable)
         .where(eq(sessionsTable.tokenHash, tokenHashValue));

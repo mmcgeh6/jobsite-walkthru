@@ -1,0 +1,155 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import express from "express";
+import request from "supertest";
+import { hashToken, SESSION_COOKIE } from "../lib/auth";
+
+/**
+ * The credential fence in requireAuth: a session is valid only under the
+ * password hash it was minted with.
+ *
+ * These drive the middleware directly rather than through the router, because
+ * the subject is the gate itself and mounting the router drags in every other
+ * route's module-load work for nothing.
+ *
+ * The row this fake returns IS the join requireAuth performs, so a test can put
+ * a session and an account into disagreement, which is the whole point. What it
+ * CANNOT show is that the query really renders that join against a real engine.
+ * `credential-fence-gate.mjs` executes it against Postgres for that.
+ */
+let joinResult: unknown[] = [];
+const deletedTokenHashes: string[] = [];
+
+vi.mock("@workspace/db", () => {
+  const chain: Record<string, unknown> = {};
+  const c = chain as {
+    [k: string]: (...args: unknown[]) => unknown;
+    then: (resolve: (v: unknown) => void) => void;
+  };
+  for (const m of ["select", "from", "where", "innerJoin", "limit"]) {
+    c[m] = () => c;
+  }
+  c.then = (resolve) => resolve(joinResult);
+
+  // The delete branch records rather than returning the join, so "the stale row
+  // was dropped" is observable instead of assumed.
+  const del = {
+    where: (arg: unknown) => {
+      deletedTokenHashes.push(String((arg as { __token?: string })?.__token));
+      return Promise.resolve({ rowCount: 1 });
+    },
+  };
+  return {
+    db: { select: () => c, delete: () => del },
+    usersTable: {},
+    sessionsTable: {},
+  };
+});
+
+// eq() is stubbed to hand the compared value through, so the delete fake can
+// report WHICH row was dropped rather than merely that one was.
+vi.mock("drizzle-orm", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("drizzle-orm")>()),
+  eq: (_col: unknown, value: unknown) => ({ __token: value }),
+}));
+
+const { requireAuth } = await import("./require-auth");
+
+const TOKEN = "a-session-token";
+const TOKEN_HASH = hashToken(TOKEN);
+const CURRENT_HASH =
+  "$2a$12$currentcurrentcurrentcurrentcurrentcurrentcurrentcurrent";
+const OLD_HASH = "$2a$12$oldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldold";
+
+function appWithProbe() {
+  const app = express();
+  app.get("/probe", requireAuth, (req, res) => {
+    res.json({ userKeys: Object.keys(req.user ?? {}).sort(), user: req.user });
+  });
+  return app;
+}
+
+function sessionRow(fingerprint: string | null) {
+  return {
+    id: 7,
+    email: "pm@tmeco.com",
+    name: "A Project Manager",
+    expiresAt: new Date(Date.now() + 60_000),
+    passwordHash: CURRENT_HASH,
+    credentialFingerprint: fingerprint,
+  };
+}
+
+function get() {
+  return request(appWithProbe())
+    .get("/probe")
+    .set("Cookie", `${SESSION_COOKIE}=${TOKEN}`);
+}
+
+beforeEach(() => {
+  joinResult = [];
+  deletedTokenHashes.length = 0;
+});
+
+describe("requireAuth credential fence", () => {
+  it("accepts a session minted under the account's current credential", async () => {
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await get();
+
+    expect(res.status).toBe(200);
+    expect(deletedTokenHashes).toEqual([]);
+  });
+
+  it("REFUSES a session minted under a credential that has since changed", async () => {
+    // The racing case. This session was inserted AFTER the password change
+    // committed, so nothing about its timing marks it stale. Only what it was
+    // minted under does, which is why this is a fingerprint and not a clock.
+    joinResult = [sessionRow(hashToken(OLD_HASH))];
+
+    const res = await get();
+
+    expect(res.status).toBe(401);
+  });
+
+  it("drops the refused row, so a stale session cannot accumulate", async () => {
+    joinResult = [sessionRow(hashToken(OLD_HASH))];
+
+    await get();
+
+    expect(deletedTokenHashes).toEqual([TOKEN_HASH]);
+  });
+
+  it("accepts a session with no fingerprint, which predates the column", async () => {
+    // Sessions minted before this shipped carry NULL. Refusing them would sign
+    // every project manager out on deploy day; they drain within the TTL.
+    joinResult = [sessionRow(null)];
+
+    const res = await get();
+
+    expect(res.status).toBe(200);
+    expect(deletedTokenHashes).toEqual([]);
+  });
+
+  it("refuses with the SAME body as an unknown token, revealing nothing", async () => {
+    joinResult = [sessionRow(hashToken(OLD_HASH))];
+    const stale = await get();
+
+    joinResult = [];
+    const unknown = await get();
+
+    expect(stale.status).toBe(unknown.status);
+    expect(stale.body).toEqual(unknown.body);
+  });
+
+  it("never lets the password hash reach req.user", async () => {
+    // The fence reads password_hash in order to compare it. This pins that it
+    // stays a local: req.user is the projection this middleware's header
+    // promises, and spreading the row into it would ship the account's hash.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await get();
+
+    expect(res.body.userKeys).toEqual(["email", "id", "name"]);
+    expect(JSON.stringify(res.body)).not.toContain(CURRENT_HASH);
+  });
+});
