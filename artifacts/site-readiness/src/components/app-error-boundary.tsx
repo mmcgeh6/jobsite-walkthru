@@ -69,10 +69,32 @@ import { CrashPanel } from "@/components/crash-panel";
  * the error instead needs no beacon, no commit detection and no coupling to
  * whether anything below is suspended.
  *
- * The consequence worth stating: the same fault recurring after a successful
- * recovery counts as the same incident and reaches the terminal state. That is
- * the right answer rather than a tolerated one, since a fault that has already
- * survived one retry will survive another.
+ * WHAT THE COUNT DOES NOT KNOW, and an earlier version of this paragraph
+ * argued its way around instead of admitting: whether a retry was pressed
+ * between two faults, or whether one worked. A fault that crashes, is fixed by
+ * Retry, and returns later advances the count exactly like one that never
+ * recovered. That is why the panel's second sentence says the fault keeps
+ * happening rather than that retrying failed. Knowing the difference would
+ * need a signal for a successful render, which is the design the paragraph
+ * above records as already tried and broken.
+ *
+ * THE EVENTS SHIP AS UNHANDLED ON PURPOSE. The SDK derives that flag from
+ * whether a fallback was passed, so simply catching these would reclassify
+ * every render crash the day this merges: they reached the pipeline as
+ * unhandled before, and any alert or saved search keyed on that would have
+ * quietly stopped matching while the crashes carried on. The screen is still
+ * gone from the reader's point of view, so unhandled is also the honest
+ * description.
+ *
+ * ONE EXPOSURE WORTH NAMING, because `lib/observability.ts` promises the
+ * opposite: it states that monitoring must never block the render and
+ * degrades to unmonitored rather than a white screen. That holds for start
+ * up, not here. The capture runs inside this boundary's own catch, before it
+ * sets fallback state, so if the SDK ever threw there the error would pass
+ * the only boundary in the tree and take the whole app down instead of one
+ * screen. The scrub steps are each defended and the odds are low; the fix, if
+ * it ever fires, is a plain class wrapping this one whose only job is to
+ * render the panel when the SDK cannot.
  */
 export function AppErrorBoundary({ children }: { children: ReactNode }) {
   const [incident, setIncident] = useState({ key: "", count: 0 });
@@ -80,6 +102,7 @@ export function AppErrorBoundary({ children }: { children: ReactNode }) {
   return (
     <Sentry.ErrorBoundary
       showDialog={false}
+      handled={false}
       onError={(error) => {
         // THE PREVIOUS FAULT IS READ FROM `prev`, INSIDE THE UPDATER, and that
         // placement is the whole guard. Holding it outside state means

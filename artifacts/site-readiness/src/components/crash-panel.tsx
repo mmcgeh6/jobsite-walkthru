@@ -45,6 +45,21 @@ import { Button } from "@/components/ui/button";
  * So the second consecutive failure REMOVES the control rather than disabling
  * it, promotes the way out, and changes the sentence.
  *
+ * THE SECOND SENTENCE SAYS "THIS KEEPS HAPPENING", NOT "TRYING AGAIN DID NOT
+ * WORK", and the difference is the difference between a true sentence and a
+ * false one. The count behind it advances on the same fault happening twice.
+ * It does NOT know whether a retry was pressed in between, or whether one
+ * worked: a fault that crashes, is recovered by Retry, and comes back later
+ * reaches this state too, and there the stronger sentence would be a flat lie
+ * about something the reader had just watched succeed. The browser gate walks
+ * exactly that path, so the claim was disprovable by this repository's own
+ * checks.
+ *
+ * Removing the control on that path is still the right action, because the
+ * common faults here are deterministic (a poisoned draft, a chunk a deploy
+ * replaced) and for those the retry cannot work. Saying only what the count
+ * actually knows is what makes it honest.
+ *
  * THE REMOVED CONTROL LEAVES ITS SPACE BEHIND, which looks like a bug and is
  * the opposite. Collapsing it would slide the way out up into the pixels the
  * reader's finger has just pressed, and `retry-button.tsx` documents that
@@ -148,7 +163,7 @@ export function CrashPanel({
         </h1>
         <p id="crash-panel-message" className="font-mono text-sm break-words">
           {exhausted
-            ? "Trying again did not fix it. Go back to the dashboard. If the tool still will not work, close this tab and open it again, which discards any notes you have not saved."
+            ? "This keeps happening. Go back to the dashboard. If the tool still will not work, close this tab and open it again, which discards any notes you have not saved."
             : "Your saved work is safe. Try again, or go back to the dashboard."}
         </p>
         {exhausted ? (

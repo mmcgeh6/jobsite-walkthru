@@ -3944,6 +3944,23 @@ check(
       ? `(${exhaustedBack.width.toFixed(2)}x${exhaustedBack.height.toFixed(2)} at x=${exhaustedBack.x.toFixed(0)}, bottom y=${(exhaustedBack.y + exhaustedBack.height).toFixed(0)} of ${VIEWPORT.height})`
       : "(not found)",
   );
+  // THE INVARIANT THE RESERVED SLOT EXISTS TO HOLD, and nothing else measures
+  // it. The retry is removed in this state, and if its space went with it the
+  // way out would rise into the pixels a finger has just pressed, where the
+  // second press of a double tap lands on a full page load nobody asked for.
+  // Both numbers were already taken above; only the comparison was missing,
+  // and deleting the empty slot passes every other check in both packages.
+  check(
+    "the way out never rises into where the retry was",
+    Boolean(
+      exhaustedBack &&
+      backBox &&
+      exhaustedBack.y >= backBox.y - SUBPIXEL_TOLERANCE_PX,
+    ),
+    exhaustedBack && backBox
+      ? `(y ${backBox.y.toFixed(0)} then ${exhaustedBack.y.toFixed(0)})`
+      : "(no box)",
+  );
   // MEASURED AGAIN, not carried over from above. The way out changes its
   // variant in this state, so it is a different fill under the same press, and
   // the earlier number says nothing about it.

@@ -109,7 +109,7 @@ describe("a failed screen load", () => {
     calls[1]!.reject(gone());
 
     expect(
-      await screen.findByText(/trying again did not fix it/i),
+      await screen.findByText(/this keeps happening/i),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Try again" }),
@@ -217,7 +217,7 @@ describe("a retry that fails again", () => {
     // A synchronous throw re-throws inside the same tick, so nothing about
     // the first state would have changed on its own. The panel has to say so.
     expect(
-      await screen.findByText(/trying again did not fix it/i),
+      await screen.findByText(/this keeps happening/i),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Try again" }),
@@ -246,7 +246,7 @@ describe("a retry that fails again", () => {
     screen.getByRole("link", { name: /return to dashboard/i }).focus();
     await user.click(screen.getByRole("button", { name: "Try again" }));
 
-    await screen.findByText(/trying again did not fix it/i);
+    await screen.findByText(/this keeps happening/i);
 
     // RE-QUERIED, not reused. Resetting the boundary renders the children
     // before they throw again, so the panel is rebuilt rather than updated in
@@ -325,7 +325,7 @@ describe("a later, unrelated crash", () => {
     // key it could not build would read as two unrelated incidents and offer
     // a retry for ever on a fault that has already failed twice.
     expect(
-      await screen.findByText(/trying again did not fix it/i),
+      await screen.findByText(/this keeps happening/i),
     ).toBeInTheDocument();
   });
 
