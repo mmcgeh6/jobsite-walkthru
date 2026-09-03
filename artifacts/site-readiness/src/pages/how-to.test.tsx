@@ -161,12 +161,18 @@ describe("the how to page", () => {
 const RENDERED_FROM_TEMPLATE: Record<string, string[]> = {
   // The dropzone hint states the upload ceiling, and that number is now derived
   // from MAX_WALKTHROUGH_BYTES rather than typed, so no literal of the whole
-  // sentence is painted anywhere. Fragment matching alone would be a real
-  // downgrade here: it proves the template still exists, and would stay green
-  // if the ceiling were retuned while this page kept saying 500MB. The
-  // assertion below closes that, by comparing the guide's own quote against the
-  // same constant the screen renders.
-  "MP4, MOV up to 500MB": ["`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`"],
+  // sentence is painted anywhere and only the template form can be matched.
+  //
+  // The KEY is derived too, and that is the half that matters. Left as a
+  // literal, retuning the ceiling would leave this entry keyed on the old
+  // string, the guide's own stale quote would still find it, the fragment would
+  // still be present, and the scan would stay green over a page telling a PM
+  // the wrong limit. Derived, the guide's quote no longer matches any key, so
+  // it falls through to the equality check against what screens paint, and
+  // fails there until the guide is corrected.
+  [`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`]: [
+    "`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`",
+  ],
   "Save summary": ["`Save ${label}`", 'label="summary"'],
   "Save action items": ["`Save ${label}`", 'label="action items"'],
   "Save details": ["`Save ${label}`", 'label="details"'],
@@ -260,11 +266,24 @@ const NARRATION_LEDE =
   "Talk while you film. The report is built from what you say.";
 
 describe("the narration lede is the same sentence on both screens", () => {
-  const dashboard = readFileSync(path.join(SRC, "pages", "home.tsx"), "utf8");
-  const guide = readFileSync(PAGE, "utf8");
+  // PARSED, never a substring of the raw file, and that is the whole strength
+  // of this block. `home.tsx` carries a long comment about this very sentence
+  // directly above the element that paints it, so a naive
+  // `source.includes(NARRATION_LEDE)` is one careless quotation away from being
+  // satisfied by prose about the sentence rather than the sentence. Same trap
+  // the `<Ui>` scan below already fell into once and fixed the same way: only
+  // JSX text and string literals count as painted, identifiers and comments are
+  // nodes this never collects.
+  const dashboard = renderedStrings(
+    readFileSync(path.join(SRC, "pages", "home.tsx"), "utf8"),
+    "home.tsx",
+  );
+  const guide = renderedStrings(readFileSync(PAGE, "utf8"), "how-to.tsx");
+  const paints = (file: { painted: string[] }, sentence: string) =>
+    file.painted.includes(sentence);
 
   it("is the sentence this test believes it is", () => {
-    // The positive control. Every assertion below asks whether a file CONTAINS
+    // The positive control. Every assertion below asks whether a file PAINTS
     // this string, so a typo in the constant would make all of them vacuous in
     // the same direction and the suite would stay green over two screens that
     // no longer agree.
@@ -272,38 +291,60 @@ describe("the narration lede is the same sentence on both screens", () => {
     expect(NARRATION_LEDE).toMatch(/built from what you say\.$/);
   });
 
+  it("is not satisfied by a comment that merely quotes it", () => {
+    // The vacuity check, run against a file built for the purpose rather than
+    // asserted in prose. If this ever passes, every assertion below is
+    // meaningless and the two screens can drift in silence.
+    const commentOnly = `// ${NARRATION_LEDE}\nexport const x = 1;\n`;
+    expect(
+      paints(renderedStrings(commentOnly, "probe.tsx"), NARRATION_LEDE),
+    ).toBe(false);
+    // The control for the control: the same sentence as real JSX text IS seen,
+    // so a `renderedStrings` that returned nothing at all would not read as a
+    // clean pass here.
+    const jsxOnly = `export const y = <p>${NARRATION_LEDE}</p>;\n`;
+    expect(paints(renderedStrings(jsxOnly, "probe.tsx"), NARRATION_LEDE)).toBe(
+      true,
+    );
+  });
+
   it("is painted by the dashboard", () => {
     expect(
-      dashboard.includes(NARRATION_LEDE),
+      paints(dashboard, NARRATION_LEDE),
       "home.tsx no longer paints the narration lede; the upload screen and the guide have drifted",
     ).toBe(true);
   });
 
   it("is painted by the guide", () => {
-    // Exact, and that is what makes this specific. The guide says the sentence
-    // TWICE: the lede, and a longer variant in the Film and narrate section
-    // that continues ", confirmed by what the camera sees". A substring test
-    // for "Talk while you film" would be satisfied by the long one alone, so
-    // deleting the lede would leave this green. The trailing full stop is the
-    // whole difference between the two.
+    // EQUALITY, not containment, and that is what makes this specific. The
+    // guide says the sentence TWICE: the lede, and a longer variant in the Film
+    // and narrate section continuing ", confirmed by what the camera sees". A
+    // containment test for "Talk while you film" is satisfied by the long one
+    // alone, so deleting the lede would leave this green.
     expect(
-      guide.includes(NARRATION_LEDE),
+      paints(guide, NARRATION_LEDE),
       "how-to.tsx no longer paints the narration lede as its own sentence",
     ).toBe(true);
   });
 
   it("is not satisfied by the longer variant alone", () => {
-    // Proves the claim above rather than asserting it in a comment: strip the
-    // lede and the file still contains the long form, and the check above must
-    // fail on what is left.
-    const withoutLede = guide.replace(NARRATION_LEDE, "");
-    expect(withoutLede).toContain("Talk while you film. The report is built");
-    expect(withoutLede.includes(NARRATION_LEDE)).toBe(false);
+    // Proves the claim above rather than asserting it in a comment: the long
+    // form is painted too, and it is not equal to the lede, so equality is
+    // load-bearing here rather than incidental.
+    const longForm = guide.painted.find(
+      (text) =>
+        text.startsWith("Talk while you film.") && text !== NARRATION_LEDE,
+    );
+    expect(
+      longForm,
+      "the long narration variant is gone from the guide",
+    ).toBeDefined();
+    expect(longForm).not.toBe(NARRATION_LEDE);
   });
 
   it("is rendered by the guide, not merely present in its source", () => {
-    // The source checks above cannot tell a painted sentence from one sitting
-    // in a comment or a dead branch. This one goes through the DOM.
+    // Source parsing still cannot tell a painted sentence from one sitting in
+    // a dead branch or an unrendered component. This one goes through the DOM.
     renderSignedIn(<HowTo />);
     return screen.findByText(NARRATION_LEDE).then((node) => {
       expect(node).toBeInTheDocument();
@@ -315,10 +356,20 @@ describe("the narration lede is the same sentence on both screens", () => {
     // and it is the one a reader notices before they notice a reworded
     // sentence. The class string is asserted rather than described because
     // "not muted, not mono" is not checkable.
+    //
+    // Matched against sourceForms, which is where a JSX attribute lands, so a
+    // comment quoting the class string cannot satisfy it either.
     const treatment =
       'className="mt-2 text-base font-semibold text-foreground text-balance"';
-    expect(dashboard).toContain(treatment);
-    expect(guide).toContain(treatment);
+    for (const [name, file] of [
+      ["home.tsx", dashboard],
+      ["how-to.tsx", guide],
+    ] as const) {
+      expect(
+        file.sourceForms.some((form) => form === treatment),
+        `${name} no longer gives the narration lede the shared treatment`,
+      ).toBe(true);
+    }
   });
 });
 
