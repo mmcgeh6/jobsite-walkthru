@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { NextFunction, Request, Response } from "express";
 import { MulterError } from "multer";
+import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
 import { errorHandler, isClientFaultError } from "./error-handler";
 
 function fakeReqRes(headersSent = false) {
@@ -60,11 +61,22 @@ describe("isClientFaultError", () => {
  * and the headersSent hand-off untouched. */
 describe("errorHandler responses", () => {
   it("answers an oversized video with a 400, not a 500", () => {
+    // Derived rather than the literal "500MB", and that is the point of the
+    // change this pins: the ceiling is one constant, and the message a PM
+    // reads at refusal time has to move with it. Pinning the literal here
+    // would fail the day the ceiling is retuned, which is the day the message
+    // is finally correct. What the derivation cannot check is the label's own
+    // spelling, so `video-upload.test.ts` bounds that separately.
     const { req, res, resSpies, next } = fakeReqRes();
     errorHandler(new MulterError("LIMIT_FILE_SIZE", "video"), req, res, next);
     expect(resSpies.status).toHaveBeenCalledWith(400);
     expect(resSpies.json).toHaveBeenCalledWith({
-      error: "Video exceeds the 500MB upload limit",
+      error: `Video exceeds the ${MAX_WALKTHROUGH_LABEL} upload limit`,
+    });
+    // The branch is on the multipart field name, so a derived expectation that
+    // happened to match the PHOTO arm would pass while the branch was broken.
+    expect(resSpies.json).not.toHaveBeenCalledWith({
+      error: expect.stringContaining("Photo"),
     });
     expect(next).not.toHaveBeenCalled();
   });

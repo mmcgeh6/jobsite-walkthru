@@ -53,7 +53,14 @@ export function HowTo() {
           <h1 className="text-3xl font-bold tracking-tight uppercase text-balance">
             How To
           </h1>
-          <p className="text-muted-foreground font-mono mt-2 uppercase text-sm">
+          {/*
+            The dashboard now leads with this same sentence, in the same slot,
+            and `how-to.test.tsx` pins the two equal. The classes match for the
+            same reason the words do: the same instruction painted two ways on
+            two screens is a softer version of the drift that assertion exists
+            to stop. Changing one without the other is what to avoid.
+          */}
+          <p className="mt-2 text-base font-semibold text-foreground text-balance">
             Talk while you film. The report is built from what you say.
           </p>
         </div>

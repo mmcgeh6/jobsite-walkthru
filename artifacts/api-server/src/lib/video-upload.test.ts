@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   GENERIC_MIME_TYPES,
+  MAX_WALKTHROUGH_BYTES,
+  MAX_WALKTHROUGH_LABEL,
   VIDEO_ACCEPT_ATTRIBUTE,
   VIDEO_EXTENSION_MIME_TYPES,
   isAcceptableVideoUpload,
@@ -214,5 +216,40 @@ describe("VIDEO_ACCEPT_ATTRIBUTE", () => {
     for (const extension of Object.keys(VIDEO_EXTENSION_MIME_TYPES)) {
       expect(VIDEO_ACCEPT_ATTRIBUTE).toContain(`.${extension}`);
     }
+  });
+});
+
+describe("MAX_WALKTHROUGH_LABEL", () => {
+  it("is exactly the string three screens show today", () => {
+    // The ONE place the current wording is pinned as a literal. Every other
+    // assertion on this label derives it, which is right for them (the point
+    // of the constant is that the ceiling can move and the copy follows) and
+    // is exactly why one of them has to be a literal: a suite that only ever
+    // compares the label to itself passes on "0MB".
+    expect(MAX_WALKTHROUGH_LABEL).toBe("500MB");
+  });
+
+  it("rounds, so a ceiling that is not a whole number of MiB still reads", () => {
+    // The defect this guards is invisible at today's value, because 500 MiB
+    // divides cleanly and the rounded and unrounded forms are identical. The
+    // arithmetic is re-derived here over a ceiling that does NOT divide, which
+    // is the only way to see the difference: 750000000 bytes is
+    // 715.2559356689453 MiB, and a dropzone hint saying that is the failure.
+    const awkward = 750 * 1000 * 1000;
+    expect(`${Math.round(awkward / (1024 * 1024))}MB`).toBe("715MB");
+    expect(`${awkward / (1024 * 1024)}MB`).not.toBe("715MB");
+  });
+
+  it("describes the ceiling it is derived from, not some other number", () => {
+    // Bounds the OUTPUT rather than restating the expression: the label has to
+    // name a whole number of MiB that is within half a MiB of the real ceiling.
+    // A label built from the wrong constant, or in the wrong unit, fails here
+    // without this test knowing how the label is spelled.
+    const mib = Number(MAX_WALKTHROUGH_LABEL.replace(/MB$/, ""));
+    expect(MAX_WALKTHROUGH_LABEL).toMatch(/^\d+MB$/);
+    expect(Number.isInteger(mib)).toBe(true);
+    expect(Math.abs(mib * 1024 * 1024 - MAX_WALKTHROUGH_BYTES)).toBeLessThan(
+      1024 * 1024 * 0.5,
+    );
   });
 });

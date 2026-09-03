@@ -2,6 +2,7 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { useSearchParams } from "wouter";
 import {
   isAcceptableVideoUpload,
+  MAX_WALKTHROUGH_LABEL,
   VIDEO_ACCEPT_ATTRIBUTE,
 } from "@workspace/video-upload";
 import { Layout } from "@/components/layout";
@@ -383,8 +384,39 @@ export function Home() {
             <h1 className="text-3xl font-bold tracking-tight uppercase">
               New Site Inspection
             </h1>
-            <p className="text-muted-foreground font-mono mt-2 uppercase text-sm">
-              Upload video walkthrough for automated readiness analysis
+            {/*
+              THE ONE SENTENCE ON THIS SCREEN ADDRESSED TO THE PM, and it is
+              here rather than in the Analysis Protocol box for a reason that is
+              only visible on a phone. That box is the right cell of a
+              `md:grid-cols-2` grid, so below the md breakpoint it stacks under
+              the 300px dropzone and the project picker, roughly 720px down a
+              viewport that is about 660px tall. It is also the block on this
+              screen that has never rewarded reading: four unchanging lines of
+              pipeline the PM cannot influence. A standing instruction put there
+              is one a PM learns to scroll past.
+
+              The line it replaces said "Upload video walkthrough for automated
+              readiness analysis", which restated the heading and named the half
+              of the system the reader has no lever on.
+
+              Word for word what `how-to.tsx` leads with, in the same slot under
+              the same heading block, with the same classes. `how-to.test.tsx`
+              asserts that equality, because two surfaces stating the product's
+              central instruction differently is the defect this whole change
+              exists to remove, and nothing else would notice one of them being
+              reworded.
+
+              Not uppercase, not mono, not muted, unlike every neighbour. Caps
+              cost word shape, which is the cue used for scanning; mono is this
+              app's machine voice, used for sizes and timestamps and the very
+              pipeline list this sentence must outrank; and muted is 5.13
+              contrast where foreground is 19.4. On a sunlit jobsite phone
+              ambient light adds a constant to both terms of a contrast ratio,
+              so the gap between those two is much wider outdoors than the
+              numbers suggest.
+            */}
+            <p className="mt-2 text-base font-semibold text-foreground text-balance">
+              Talk while you film. The report is built from what you say.
             </p>
           </div>
 
@@ -492,8 +524,23 @@ export function Home() {
                         <span className="block font-bold text-lg">
                           Choose or drag a video here
                         </span>
+                        {/*
+                          The size comes from the constant the API actually
+                          enforces, so the hint cannot outlive the ceiling. The
+                          two container names stay written: eleven extensions
+                          are accepted, and naming all of them does not fit a
+                          390px screen, while naming none is what the rejection
+                          toast does deliberately. Two is a hint, not the
+                          accepted set.
+
+                          The How To page quotes this whole string inside `<Ui>`
+                          and `how-to.test.tsx` matches it, so the template form
+                          is listed in that file's RENDERED_FROM_TEMPLATE map.
+                          Changing the wording here without changing it there
+                          goes red.
+                        */}
                         <span className="block text-sm font-mono text-muted-foreground mt-2">
-                          MP4, MOV up to 500MB
+                          {`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`}
                         </span>
                       </span>
                     </span>

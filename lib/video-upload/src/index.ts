@@ -132,6 +132,25 @@ const EXTENSION_PATTERN = /^.+\.([A-Za-z0-9]+)$/;
  */
 export const MAX_WALKTHROUGH_BYTES = 500 * 1024 * 1024;
 
+/**
+ * The same ceiling as a person reads it, so a screen cannot disagree with the
+ * gate that enforces it.
+ *
+ * Three surfaces state this number to a project manager: the dropzone hint, the
+ * How To page, and the refusal message the API returns when multer rejects the
+ * upload. All three typed "500MB" by hand, which means the ceiling could be
+ * retuned and every one of them would keep saying the old number, in the copy a
+ * PM reads at the exact moment the upload was refused.
+ *
+ * `Math.round` is not cosmetic. The division is exact only because 500 MiB
+ * divides cleanly; a ceiling of `750 * 1000 * 1000` renders as
+ * "715.2559356689453MB" without it. `error-handler.ts` already rounds the photo
+ * ceiling for this reason, and this is that pattern rather than a new one.
+ */
+export const MAX_WALKTHROUGH_LABEL = `${Math.round(
+  MAX_WALKTHROUGH_BYTES / (1024 * 1024),
+)}MB`;
+
 /** The lowercased extension of a filename, or null when it has none we accept. */
 export function videoExtensionOf(filename: string): string | null {
   const match = EXTENSION_PATTERN.exec(filename.trim());

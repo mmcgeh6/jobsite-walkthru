@@ -3,6 +3,7 @@ import { screen, within } from "@testing-library/react";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
 import { HowTo } from "./how-to";
 import { jsonResponse, renderSignedIn, stubFetch } from "@/test/utils";
 
@@ -90,7 +91,12 @@ describe("the how to page", () => {
     });
     expect(film).toHaveTextContent(/talk while you film/i);
     expect(film).toHaveTextContent(/built from what you say/i);
-    expect(film).toHaveTextContent(/MP4, MOV up to 500MB/);
+    // Against the constant, not the literal. The guide is the page a PM reads
+    // BEFORE filming, so the ceiling is pre-flight information and stays here:
+    // a 1:20 walkthrough measured 174MB, which makes 500MB roughly four
+    // minutes, and a PM filming fifteen would blow it. Deriving it is what
+    // stops the guide saying one number while the API enforces another.
+    expect(film).toHaveTextContent(`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`);
   });
 
   it("lands a forwarded link on the section it names", async () => {
@@ -153,6 +159,14 @@ describe("the how to page", () => {
  * the template still goes red.
  */
 const RENDERED_FROM_TEMPLATE: Record<string, string[]> = {
+  // The dropzone hint states the upload ceiling, and that number is now derived
+  // from MAX_WALKTHROUGH_BYTES rather than typed, so no literal of the whole
+  // sentence is painted anywhere. Fragment matching alone would be a real
+  // downgrade here: it proves the template still exists, and would stay green
+  // if the ceiling were retuned while this page kept saying 500MB. The
+  // assertion below closes that, by comparing the guide's own quote against the
+  // same constant the screen renders.
+  "MP4, MOV up to 500MB": ["`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`"],
   "Save summary": ["`Save ${label}`", 'label="summary"'],
   "Save action items": ["`Save ${label}`", 'label="action items"'],
   "Save details": ["`Save ${label}`", 'label="details"'],
@@ -228,6 +242,85 @@ function readable(source: string): string {
     .replace(/&rsquo;|&#39;|&apos;/g, "’")
     .replace(/\s+/g, " ");
 }
+
+/**
+ * The guide's LEDE sentence, which the dashboard now leads with too.
+ *
+ * This is the sentence the whole product turns on: `gemini.ts` treats narration
+ * as the primary signal, so a walkthrough filmed in silence comes back sparse.
+ * It is painted in two files, and nothing else in the package would notice one
+ * of them being reworded. The `<Ui>` scan cannot cover it, because that
+ * mechanism means "a control name a screen shows" and this is a sentence of
+ * prose; wrapping it in `<Ui>` to satisfy the guard would be abusing the guard.
+ *
+ * Pinned as a literal here rather than read from either file, so a rename on
+ * BOTH sides still goes red and has to be a decision rather than a diff.
+ */
+const NARRATION_LEDE =
+  "Talk while you film. The report is built from what you say.";
+
+describe("the narration lede is the same sentence on both screens", () => {
+  const dashboard = readFileSync(path.join(SRC, "pages", "home.tsx"), "utf8");
+  const guide = readFileSync(PAGE, "utf8");
+
+  it("is the sentence this test believes it is", () => {
+    // The positive control. Every assertion below asks whether a file CONTAINS
+    // this string, so a typo in the constant would make all of them vacuous in
+    // the same direction and the suite would stay green over two screens that
+    // no longer agree.
+    expect(NARRATION_LEDE).toMatch(/^Talk while you film\./);
+    expect(NARRATION_LEDE).toMatch(/built from what you say\.$/);
+  });
+
+  it("is painted by the dashboard", () => {
+    expect(
+      dashboard.includes(NARRATION_LEDE),
+      "home.tsx no longer paints the narration lede; the upload screen and the guide have drifted",
+    ).toBe(true);
+  });
+
+  it("is painted by the guide", () => {
+    // Exact, and that is what makes this specific. The guide says the sentence
+    // TWICE: the lede, and a longer variant in the Film and narrate section
+    // that continues ", confirmed by what the camera sees". A substring test
+    // for "Talk while you film" would be satisfied by the long one alone, so
+    // deleting the lede would leave this green. The trailing full stop is the
+    // whole difference between the two.
+    expect(
+      guide.includes(NARRATION_LEDE),
+      "how-to.tsx no longer paints the narration lede as its own sentence",
+    ).toBe(true);
+  });
+
+  it("is not satisfied by the longer variant alone", () => {
+    // Proves the claim above rather than asserting it in a comment: strip the
+    // lede and the file still contains the long form, and the check above must
+    // fail on what is left.
+    const withoutLede = guide.replace(NARRATION_LEDE, "");
+    expect(withoutLede).toContain("Talk while you film. The report is built");
+    expect(withoutLede.includes(NARRATION_LEDE)).toBe(false);
+  });
+
+  it("is rendered by the guide, not merely present in its source", () => {
+    // The source checks above cannot tell a painted sentence from one sitting
+    // in a comment or a dead branch. This one goes through the DOM.
+    renderSignedIn(<HowTo />);
+    return screen.findByText(NARRATION_LEDE).then((node) => {
+      expect(node).toBeInTheDocument();
+    });
+  });
+
+  it("carries the same treatment on both screens", () => {
+    // Same words in two type treatments is the same drift in a weaker form,
+    // and it is the one a reader notices before they notice a reworded
+    // sentence. The class string is asserted rather than described because
+    // "not muted, not mono" is not checkable.
+    const treatment =
+      'className="mt-2 text-base font-semibold text-foreground text-balance"';
+    expect(dashboard).toContain(treatment);
+    expect(guide).toContain(treatment);
+  });
+});
 
 describe("every name the guide quotes is a name a screen shows", () => {
   // Comments stripped first: the page's own docblock talks about `<Ui>`, and
