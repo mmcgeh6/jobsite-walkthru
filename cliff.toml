@@ -42,9 +42,11 @@ trimmed: a record that quietly drops commits is worth less than no record.
 # change. Taking the first line is what keeps that boundary, and
 # `scripts/src/changelog-gate.test.ts` fails if this filter is ever removed.
 
-# The released heading is UNREACHABLE today and will need a decision when it is
-# not. There are no tags in this repository, so `version` is never set and only
-# the Unreleased branch ever renders. When tagging lands, note that this line
+# The released heading is REACHABLE now, and the decision it was waiting for has
+# been made by the tagging job existing: releases are dated tags, so `version` is
+# set and the released branch renders. This paragraph said the opposite until
+# 2026-09-03, which is how a comment outlives the thing it describes. Note that
+# the heading below prints the date TWICE, once inside the tag name and once
 # prints the date TWICE from two different sources: once inside the tag name,
 # which is the date the release was cut, and once from `timestamp`, which
 # git-cliff takes from the last commit in the release. A deploy that runs just
@@ -105,6 +107,25 @@ commit_preprocessors = [
   # place that can. The replacement describes what the commit did without
   # naming a vendor, which is what the entry was for.
   { pattern = 'local gstack working directory', replace = "a local agent tooling directory" },
+  # These two subjects name a review tool that this repository actually carries
+  # as a committed configuration file, so the credit rule's negative lookahead
+  # does not reach them and the gate is right to ask. The decision itself was
+  # already taken, in that rule's own comment: they take a per-line ignore,
+  # because there the reason is a property of the line.
+  #
+  # Emitting the marker HERE is what makes it survive. Added by hand it lives
+  # until the next regeneration deletes it, which is exactly what happened: the
+  # markers were in the committed file, a regeneration removed them, and the
+  # gate went red on a document nobody had edited.
+  # Written against the RAW subject, which is lower case behind a conventional
+  # type and scope; the capital letter in the rendered entry is added downstream
+  # by the template. A pattern written against what the changelog SHOWS matches
+  # nothing, which is how the first attempt at this line silently did nothing.
+  #
+  # No inline case flag either. These patterns are compiled a second time, as
+  # JavaScript, by the test that checks they still strip what they claim to, and
+  # a Rust-only inline flag is a syntax error there. Match the literal input.
+  { pattern = '((?:configure|tune) CodeRabbit[^\n]*)', replace = "$1 <!-- docs-hygiene-ignore: names the committed .coderabbit.yaml this repo carries, not a finding -->" },
 ]
 
 # The `<!-- N -->` prefixes are not decoration. `group_by` sorts groups

@@ -13,7 +13,543 @@ The six entries under "Other", from May and June 2026, are the prototype this
 application grew out of, before the current work began. They are kept rather than
 trimmed: a record that quietly drops commits is worth less than no record.
 
-## [Unreleased]
+## [2026.09.03.5] - 2026-09-03
+
+
+### Fixed
+
+- Stop promising a link on a screen that says it cannot send one (#174)
+
+## [2026.09.03.4] - 2026-09-03
+
+
+### Added
+
+- Reset a forgotten password, and refuse a session the old one minted (#173)
+
+## [2026.09.03.3] - 2026-09-03
+
+
+### Added
+
+- Catch a failed screen and offer a way back, instead of a blank page (#172)
+
+## [2026.09.03.2] - 2026-09-03
+
+
+### Added
+
+- Say on the upload screen that the report is built from narration (#171)
+
+## [2026.09.03] - 2026-09-03
+
+
+### Fixed
+
+- Correct five sentences the live app disagreed with
+
+## [2026.09.02.6] - 2026-09-02
+
+
+### Added
+
+- A How To page for project managers, one tap from every screen
+
+## [2026.09.02.5] - 2026-09-02
+
+
+### Fixed
+
+- Benchmark the shape the encode targets, not a square (#168)
+
+## [2026.09.02.4] - 2026-09-02
+
+
+### Fixed
+
+- Let a slow decode cost the file numbers, not the whole answer (#167)
+
+## [2026.09.02.3] - 2026-09-02
+
+
+### Added
+
+- Measure whether a phone can usefully compress a walkthrough (#166)
+
+## [2026.09.02.2] - 2026-09-02
+
+
+### Fixed
+
+- Send a PM back to the report their session ended on (#165)
+
+## [2026.09.02] - 2026-09-02
+
+
+### Fixed
+
+- Let a draft on a deleted finding become a new finding (#164)
+
+## [2026.09.01.4] - 2026-09-01
+
+
+### Added
+
+- File the walkthrough in the same jobsite folder as its report (#163)
+
+## [2026.09.01.3] - 2026-09-01
+
+
+### Fixed
+
+- Stop a save on the page reporting a failed reload elsewhere (#162)
+
+## [2026.09.01.2] - 2026-09-01
+
+
+### Fixed
+
+- Bound how long the preDeploy migration waits for its lock (#161)
+
+## [2026.09.01] - 2026-09-01
+
+
+### Fixed
+
+- Write the database clock one way, so delivery reads what edits wrote (#160)
+
+## [2026.08.31.5] - 2026-08-31
+
+
+### Fixed
+
+- Say at boot whether retention is running and what it will do (#158)
+
+## [2026.08.31.4] - 2026-08-31
+
+
+### Added
+
+- Remove an archived walkthrough once its retention is up (#156)
+
+## [2026.08.31.3] - 2026-08-31
+
+
+### Added
+
+- Keep the walkthrough by filing it in the client's Dropbox (#155)
+
+## [2026.08.31.2] - 2026-08-31
+
+
+### Fixed
+
+- Stop an open editor being refused after the PM's own write (#154)
+
+## [2026.08.31] - 2026-08-31
+
+
+### Added
+
+- Re-file a report Dropbox already has, and name the copy left behind (#153)
+
+## [2026.08.30.5] - 2026-08-30
+
+
+### Added
+
+- Let a PM re-file a walkthrough under the right jobsite (#152)
+
+
+### Internal
+
+- Runtime diagrams, verified-revision stamp, interactive map (#151)
+
+## [2026.08.30.4] - 2026-08-30
+
+
+### Fixed
+
+- Tell the folder link's controls apart, and say the failure out loud (#150)
+
+## [2026.08.30.3] - 2026-08-30
+
+
+### Fixed
+
+- Read a delivery record only the writer of that delivery wrote (#149)
+
+## [2026.08.30.2] - 2026-08-30
+
+
+### Fixed
+
+- Bound the delivery read where it allocates, not a lookup earlier (#148)
+
+## [2026.08.30] - 2026-08-30
+
+
+### Fixed
+
+- Refuse a stored report PDF that is not a plain file in its own directory (#147)
+
+## [2026.08.29.7] - 2026-08-29
+
+
+### Added
+
+- Let a PM retry a failed report instead of filming the site again (#146)
+
+## [2026.08.29.6] - 2026-08-29
+
+
+### Fixed
+
+- Reap a silently dead connection instead of hanging the report queue (#145)
+
+## [2026.08.29.5] - 2026-08-29
+
+
+### Fixed
+
+- Deliver a renderer improvement without waiting for a download (#144)
+
+
+### Internal
+
+- Keep the generated summary off the pull request description (#143)
+
+## [2026.08.29.4] - 2026-08-29
+
+
+### Fixed
+
+- Watch whether the delivery queue is draining (#142)
+
+## [2026.08.29.3] - 2026-08-29
+
+
+### Internal
+
+- Gate effort sizing and reviewer counts (#141)
+
+## [2026.08.29.2] - 2026-08-29
+
+
+### Fixed
+
+- Accept a walkthrough whose phone did not label it as video (#140)
+
+## [2026.08.29] - 2026-08-29
+
+
+### Fixed
+
+- Let the health check fail when this instance cannot reach the database (#139)
+
+## [2026.08.28.6] - 2026-08-28
+
+
+### Fixed
+
+- Let the database refuse a report job recorded as failed while it holds a report (#138)
+
+## [2026.08.28.5] - 2026-08-28
+
+
+### Fixed
+
+- Say when a report's delivery has stopped recovering (#137)
+
+## [2026.08.28.4] - 2026-08-28
+
+
+### Fixed
+
+- Keep a report's screenshots when its save outcome is unknown (#136)
+
+## [2026.08.28.3] - 2026-08-28
+
+
+### Fixed
+
+- Make a temporary password typable, and close four silent credential failures (#135)
+
+## [2026.08.28.2] - 2026-08-28
+
+
+### Fixed
+
+- Deliver a report to Dropbox while somebody is downloading PDFs (#134)
+
+## [2026.08.28] - 2026-08-28
+
+
+### Internal
+
+- Notice from outside the push event when production is not the tip (#133)
+
+## [2026.08.27.7] - 2026-08-27
+
+
+### Internal
+
+- Move the long gotchas out of the file every session reads (#132)
+
+## [2026.08.27.6] - 2026-08-27
+
+
+### Internal
+
+- Close the Windows path hole, and five more rules that cost nothing (#130)
+- Gate the review credit, and keep it out of the renderer digest (#131)
+
+## [2026.08.27.5] - 2026-08-27
+
+
+### Internal
+
+- Read the surfaces the file scan says it cannot (#129)
+
+## [2026.08.27.4] - 2026-08-27
+
+
+### Fixed
+
+- Record a run that committed its report as succeeded, not failed (#128)
+
+## [2026.08.27.3] - 2026-08-27
+
+
+### Fixed
+
+- Settle a report for five minutes before Dropbox, not two (#127)
+
+## [2026.08.27.2] - 2026-08-27
+
+
+### Internal
+
+- Pin the retry clamp's direction, not just its range (#126)
+
+## [2026.08.27] - 2026-08-27
+
+
+### Fixed
+
+- Give a retried report a window that outlives a short outage (#125)
+
+## [2026.08.26.6] - 2026-08-26
+
+
+### Fixed
+
+- Retry a failure we cannot name, and bound the file it keeps (#124)
+
+## [2026.08.26.5] - 2026-08-26
+
+
+### Fixed
+
+- Bound every statement, so a stalled run cannot hold the queue (#123)
+
+## [2026.08.26.4] - 2026-08-26
+
+
+### Added
+
+- Reclaim the screenshots, PDFs and staged photos no row can reach (#122)
+
+## [2026.08.26.3] - 2026-08-26
+
+
+### Fixed
+
+- Reclaim a report job whose run stopped reporting in (#121)
+
+## [2026.08.26.2] - 2026-08-26
+
+
+### Fixed
+
+- Bound how long a retried report waits behind new uploads (#120)
+
+## [2026.08.26] - 2026-08-26
+
+
+### Fixed
+
+- One inert report no longer costs a whole Dropbox tick (#119)
+
+## [2026.08.25.4] - 2026-08-25
+
+
+### Fixed
+
+- Typecheck the front end's test files, and keep them checked (#118)
+
+## [2026.08.25.3] - 2026-08-25
+
+
+### Fixed
+
+- Carry a jobsite rename into the copy already in the client's Dropbox (#117)
+
+## [2026.08.25.2] - 2026-08-25
+
+
+### Fixed
+
+- Deliver a report when its file was redrawn, not only when the content moved (#116)
+
+## [2026.08.25] - 2026-08-25
+
+
+### Fixed
+
+- Refuse a half-written screenshot, and decide a rebuild on the render (#115)
+
+## [2026.08.24.5] - 2026-08-24
+
+
+### Fixed
+
+- Bound a turned preview in container units, not per cent (#114)
+
+## [2026.08.24.4] - 2026-08-24
+
+
+### Fixed
+
+- Carry a finding's turn through the frame picker (#113)
+
+## [2026.08.24.3] - 2026-08-24
+
+
+### Fixed
+
+- Size a finding's picture by its shape, not by one box (#112)
+
+## [2026.08.24.2] - 2026-08-24
+
+
+### Added
+
+- Let a project manager turn a sideways screenshot the right way up (#111)
+
+## [2026.08.24] - 2026-08-24
+
+
+### Fixed
+
+- Bound the Gemini upload and analysis call on one shared budget (#110)
+
+## [2026.08.23.5] - 2026-08-23
+
+
+### Internal
+
+- Say which ffmpeg the thumbnail figures were measured with (#109)
+
+## [2026.08.23.4] - 2026-08-23
+
+
+### Changed
+
+- Cap a strip thumbnail on its longer edge, not on its height (#108)
+
+## [2026.08.23.3] - 2026-08-23
+
+
+### Internal
+
+- Record what five real walkthroughs measured about the frame windows (#107)
+
+## [2026.08.23.2] - 2026-08-23
+
+
+### Fixed
+
+- Bind the ten minute video budget to the request, not the loop (#106)
+
+## [2026.08.23] - 2026-08-23
+
+
+### Fixed
+
+- Keep a finding's editor on screen while somebody is typing in it
+
+## [2026.08.22.4] - 2026-08-22
+
+
+### Fixed
+
+- Delete the Gemini upload on every exit, not just the successful one (#104)
+
+## [2026.08.22.3] - 2026-08-22
+
+
+### Changed
+
+- Size the strip thumbnails to the tile that displays them (#103)
+
+## [2026.08.22.2] - 2026-08-22
+
+
+### Added
+
+- Let a PM swap a finding's screenshot for a better moment (#102)
+
+## [2026.08.22] - 2026-08-22
+
+
+### Added
+
+- Capture and keep the alternate frames a picker will need (#101)
+
+## [2026.08.21.2] - 2026-08-21
+
+
+### Internal
+
+- Measure the browser check against a local typeface snapshot (#100)
+
+## [2026.08.21] - 2026-08-21
+
+
+### Fixed
+
+- Refuse to deploy a commit the branch no longer contains (#99)
+
+## [2026.08.20.4] - 2026-08-20
+
+
+### Fixed
+
+- Stop a stashed draft outliving the session that wrote it (#98)
+
+## [2026.08.20.3] - 2026-08-20
+
+
+### Internal
+
+- Name the two variables the build refuses to start without (#97)
+
+## [2026.08.20.2] - 2026-08-20
+
+
+### Fixed
+
+- Keep the recovery control out of the place the push button just left (#96)
+
+## [2026.08.20] - 2026-08-20
+
+
+### Added
+
+- Let a PM open the Dropbox folder the contractor reads (#95)
+
+## [2026.08.19] - 2026-08-19
 
 
 ### Added
@@ -46,7 +582,8 @@ trimmed: a record that quietly drops commits is worth less than no record.
 - Let a PM remove a report, and take its files with it (#74)
 - Let a PM correct a jobsite name, and remove one nothing is filed under (#75)
 - Tell a PM who really was signed out why, and nobody else (#83)
-- Say what build is running, and what has shipped
+- Say what build is running, and what has shipped (#93)
+- Name every production release, and keep the deploy key away from write access (#94)
 
 
 ### Fixed
@@ -92,9 +629,6 @@ trimmed: a record that quietly drops commits is worth less than no record.
 - Say so when their edit was somewhere else, instead of showing a PM their own words (#90)
 - Stop a save from silently overwriting somebody else's edit (#91)
 - Stop a restored draft overwriting an edit, and stop a refused findin... (#92)
-- Make the build-stamp guards fail when they should
-- Make the version guards falsifiable, and stop claiming a tag that does not exist
-- Keep our tooling out of the deliverable, and make the security group reachable
 
 
 ### Internal
