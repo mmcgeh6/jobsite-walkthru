@@ -83,6 +83,7 @@ only in the gotchas below.
 | `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`     | The Dropbox sweeper's SQL, the retention purge's SQL, the schema's delete rules and check constraints, and the frame picker's claim execute | `PGLITE_PATH`                                       | `2`                     |
 | `node artifacts/api-server/scripts/projects-live-harness.mjs`     | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below**                                                        | `PGLITE_PATH` + `PGLITE_SOCKET_PATH`                | `2`                     |
 | `node artifacts/api-server/scripts/frame-strip-ffmpeg-gate.mjs`   | The alternate-frame extraction against a REAL ffmpeg, counting the files it wrote                                                           | a runnable ffmpeg, see below                        | `2`                     |
+| `node artifacts/api-server/scripts/credential-fence-gate.mjs`     | That a session stops working the moment the password it was minted under changes, against a real engine with every migration applied | `PGLITE_PATH`                                        | `2`                     |
 
 **The projects harness is DIAGNOSTIC, not a gate, and it is flaky on purpose
 rather than by accident.** Ten consecutive runs on an idle machine: seven
@@ -132,7 +133,7 @@ that test believes they produce. It also refuses to run at all when its copy of
 the argv has drifted from `frame-strip.ts`, because a gate measuring something
 the product no longer does reports green about code that is not running.
 
-\*\*All four gates exit `2` for "nothing was checked", so a skip is never
+\*\*All five gates exit `2` for "nothing was checked", so a skip is never
 readable as a pass. The mobile gate exited `0` until 2026-08-16 and this section
 recorded that as a defect to avoid copying rather than to fix. It is fixed now,
 and what forced it is worth keeping: the gate was run ten times in a row against
