@@ -167,8 +167,9 @@ export function Home() {
   const isRowsStale = isFetchingReports && !isLoadingReports;
 
   const upload = useWalkthroughUpload({
-    onAccepted: (job) => {
-      void job;
+    // The job id is deliberately unused: there is no report to navigate to yet,
+    // and the uploads panel below already tracks what was queued.
+    onAccepted: () => {
       // The upload is stored and queued; the report does not exist yet. Say
       // that, rather than "analysis complete", and say the part that is the
       // whole point: they can leave.
