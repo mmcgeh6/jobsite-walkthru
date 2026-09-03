@@ -468,39 +468,7 @@ the long entries were 65% of it when the split was made.
 
 - **A renderer improvement reaches Dropbox through a fence, and the fence is a database row.** [Full entry](docs/GOTCHAS.md#a-renderer-improvement-reaches-dropbox-through-a-fence-and-the-fence-is-a-database-row)
 
-- **The retention purge is the only code in the product that DELETES from the
-  client's Dropbox, and it addresses files by id rather than by path.** A
-  recorded path is up to a year old, `render.yaml` says in as many words that
-  these folders are the client's to reorganise, and the archive's filenames are
-  deterministic in the report and project ids, so a jobsite folder renamed aside
-  and recreated puts a different file at the same name. `files/delete_v2` is
-  also recursive on a folder. `walkthrough_archives` therefore records
-  `dropbox_id`, `dropbox_rev` and `dropbox_path_root` at upload time, and the
-  purge refuses any row missing one.
-
-  Four things about it are load-bearing. **The namespace is recorded, not just
-  the id:** an `id:` delete against the wrong root of a team account answers
-  `path_lookup/not_found`, which is what a deleted file answers, and the pass
-  heals not_found by marking the row purged, so without the recorded root one
-  bad resolution marks the whole population purged with every file untouched.
-  **`parent_rev` is required, and refused when empty**, because every other
-  guard tests it for null and an empty `parent_rev` is the same request as none.
-  **Every refusal that can be known from a row lives in the SQL `WHERE`**, since
-  the window is ordered and limited and a row refused after it is drawn returns
-  at the head of that window on every tick for ever; what cannot be expressed in
-  SQL (path containment, which needs NFC and case folding) is why the READ limit
-  is far wider than the DELETE limit. And **a row's own failure continues the
-  pass while an account-wide one stops it**, which is why `deleteFile`
-  classifies rather than reusing `classifyDropboxFailure`: that returns
-  `transient` on every branch, so one `path_lookup/not_folder` would otherwise
-  wedge the pass at its oldest row for ever.
-
-  It ships disarmed, like `ORPHAN_SWEEP_DELETE`: without
-  `WALKTHROUGH_PURGE_DELETE` set to exactly `true` it names what it would remove
-  and removes nothing. An armed pass also refuses a retention below 30 days,
-  while a disarmed one accepts any value, which is what makes the rehearsal
-  exercisable without waiting a year.
-
+- **The retention purge is the only code in the product that DELETES from the client's Dropbox, and it addresses files by id rather than by path.** [Full entry](docs/GOTCHAS.md#the-retention-purge-addresses-files-by-id-never-by-path)
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 
