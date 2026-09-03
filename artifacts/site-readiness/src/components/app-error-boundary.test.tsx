@@ -194,6 +194,21 @@ describe("what the boundary reports", () => {
     // exception value would mean the stack never arrived.
     expect(values.length).toBeGreaterThan(1);
 
+    // AND THEY STAY UNHANDLED. The library derives that flag from whether a
+    // fallback was passed, so catching these silently moves every render crash
+    // into a different bucket, and anything watching for unhandled front-end
+    // errors stops matching while the crashes carry on. Deleting the prop that
+    // holds this passes every other check in both packages, which is why the
+    // flag is read off a real event here rather than trusted.
+    // The BOUNDARY's own mechanism, not every mechanism on the event: the
+    // linked cause carrying the component stack has one of its own and it is
+    // handled, so a loop over all of them fails against correct code.
+    const boundary = values
+      .map((v) => v.mechanism)
+      .find((m) => m?.type?.includes("error_boundary"));
+    expect(boundary).toBeDefined();
+    expect(boundary!.handled).toBe(false);
+
     await client.close();
   });
 });
