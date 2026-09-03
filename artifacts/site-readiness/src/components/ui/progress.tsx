@@ -29,7 +29,11 @@ const Progress = React.forwardRef<
     {...props}
   >
     <ProgressPrimitive.Indicator
-      className="h-full w-full flex-1 bg-primary transition-all"
+      // `transition-transform`, not `transition-all`: the transform is the only
+      // thing that animates here, and `all` also transitions flex, width and
+      // background-color. `motion-reduce` matches every other animated element
+      // in this product, and this one steps on every whole percent.
+      className="h-full w-full flex-1 bg-primary transition-transform motion-reduce:transition-none"
       style={{ transform: `translateX(-${100 - (value || 0)}%)` }}
     />
   </ProgressPrimitive.Root>

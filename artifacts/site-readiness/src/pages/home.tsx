@@ -95,6 +95,7 @@ export function Home() {
     nonce: number;
   } | null>(null);
   const refusalPanelRef = useRef<HTMLDivElement>(null);
+  const generateButtonRef = useRef<HTMLButtonElement>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -362,6 +363,15 @@ export function Home() {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
+  // After a failure where the whole body was sent, the walkthrough may already
+  // be queued. The panel makes resending take two taps for that reason, and
+  // this button sits three inches away with the file and project still
+  // selected: without this it re-sends in ONE tap and the confirmation guards
+  // nothing. Raised by cross-model review against the confirmation itself.
+  const receiptUncertain =
+    upload.state.status === "failed" &&
+    upload.state.failure.kind === "receipt-unknown";
+
   // The single reason the generate button is disabled, or null when it is
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
   // button with no explanation is the most common way a PM gets stuck on a
@@ -370,7 +380,9 @@ export function Home() {
     ? "Add a video to continue."
     : !project
       ? "Pick a project, or create one, to continue."
-      : null;
+      : receiptUncertain
+        ? "Check Uploads below first. That walkthrough may already be building."
+        : null;
 
   // The dropzone renders as a real <button> when it is empty and a plain <div>
   // once a file is chosen, rather than as one <div> with an onClick in both
@@ -464,6 +476,46 @@ export function Home() {
     const target = file ? chosenStateRef.current : dropzoneButtonRef.current;
     target?.focus({ preventScroll: true });
   }, [file]);
+
+  /**
+   * Stop, and hand focus on before the control disappears.
+   *
+   * Pressing Stop unmounts the button that was pressed, and the browser's
+   * fallback for that is `document.body`: a keyboard or screen-reader PM ends
+   * up at the top of the document, mid page, having just used a control. Same
+   * defect the Generate button and the dropzone both already guard against.
+   */
+  // `invalidateQueries` with `refetchType: "all"`, not `refetchQueries`. The
+  // jobs query has no active observer while the panel below is rendering
+  // nothing, and a refetch of a query nobody is watching resolves immediately
+  // without asking the server. That would answer the one question this call
+  // exists to ask, from a stale cache, on the branch where being wrong costs
+  // the client a duplicate report.
+  const refreshJobs = useCallback(() => {
+    queryClient.invalidateQueries({
+      queryKey: getListReportJobsQueryKey(),
+      refetchType: "all",
+    });
+  }, [queryClient]);
+
+  /**
+   * The recovery for a file the browser could not read.
+   *
+   * `clearSelectedFile` alone left the failure panel up, with the same button
+   * on it, and the PM still had to find and activate the dropzone that had just
+   * reappeared. A button whose label is an instruction has to carry it out.
+   */
+  const chooseAnotherVideo = () => {
+    clearSelectedFile();
+    resetUpload();
+    restoreFocusRef.current = true;
+    fileInputRef.current?.click();
+  };
+
+  const handleStop = () => {
+    upload.stop();
+    generateButtonRef.current?.focus({ preventScroll: true });
+  };
 
   const handleGenerate = () => {
     if (!file || !project) return;
@@ -780,6 +832,7 @@ export function Home() {
 
                   <div className="mt-8">
                     <Button
+                      ref={generateButtonRef}
                       className={cn(
                         "w-full h-14 text-base font-bold tracking-widest uppercase rounded-none",
                         (blockedReason !== null || isUploading) &&
@@ -874,11 +927,20 @@ export function Home() {
                       the most important status on the screen the least readable
                       thing on it in daylight.
                     */}
-                    <div
-                      data-testid="upload-status"
-                      className="mt-4 space-y-2"
-                      aria-live="polite"
-                    >
+                    {/*
+                      Announced separately and sparingly. This block holds the
+                      percentage, which changes up to a hundred times, so it
+                      must NOT be a live region: inside one a screen reader
+                      reads every change, and a project manager who uses
+                      VoiceOver would get a hundred interruptions over a four
+                      minute upload. The progressbar exposes aria-valuenow for
+                      anyone who asks; the region below announces only the four
+                      quarter marks and the phase changes.
+                    */}
+                    <p aria-live="polite" className="sr-only">
+                      {upload.announcement}
+                    </p>
+                    <div data-testid="upload-status" className="mt-4 space-y-2">
                       {upload.state.status === "starting" && (
                         <p className="text-base font-semibold">
                           Starting the upload…
@@ -940,7 +1002,7 @@ export function Home() {
                         <Button
                           type="button"
                           variant="outline"
-                          onClick={upload.stop}
+                          onClick={handleStop}
                           className="w-full rounded-none font-mono text-xs uppercase"
                         >
                           Stop upload
@@ -968,8 +1030,8 @@ export function Home() {
                           data-testid="upload-accepted"
                           className="text-base font-semibold"
                         >
-                          Upload received. The report is building, see Recent
-                          Inspections below.
+                          Upload received. The report is building, see Uploads
+                          below.
                         </p>
                       )}
                     </div>
@@ -979,7 +1041,8 @@ export function Home() {
                         failure={upload.state.failure}
                         projectLabel={project ? project.name : null}
                         onRetry={handleGenerate}
-                        onRemove={clearSelectedFile}
+                        onRemove={chooseAnotherVideo}
+                        onCheckJobs={refreshJobs}
                       />
                     )}
                   </div>

@@ -98,11 +98,33 @@ function classify(error: unknown, bodyFullySent: boolean): UploadFailure {
     : { kind: "incomplete", percent: null };
 }
 
+/**
+ * Which announcement band a percentage falls in, or null when there is nothing
+ * to announce.
+ *
+ * QUARTERS, not every percent and not every tenth. A screen reader inside a
+ * live region reads every change, so the percentage itself must never sit in
+ * one: on a long upload that is a hundred interruptions. Ten was the other
+ * candidate and is wrong at the short end, because the only upload ever
+ * measured end to end took 24 seconds, and ten announcements in 24 seconds is
+ * the same problem in a smaller box. Four plus the phase changes is defensible
+ * at both ends of the only evidence there is.
+ */
+export function announcementBand(percent: number | null): number | null {
+  if (percent === null) return null;
+  const band = Math.floor(percent / 25);
+  return band <= 0 ? null : Math.min(band, 4);
+}
+
 export function useWalkthroughUpload(options: {
   onAccepted: (job: ReportJobAccepted) => void;
 }) {
   const { onAccepted } = options;
   const [state, setState] = useState<UploadState>({ status: "idle" });
+  // What assistive tech is told, separate from what is painted. The painted
+  // percentage changes up to a hundred times and must not be in a live region.
+  const [announcement, setAnnouncement] = useState("");
+  const bandRef = useRef<number | null>(null);
 
   const controllerRef = useRef<AbortController | null>(null);
   // Fences EVERY async continuation, not just the transport's handlers: a
@@ -129,7 +151,13 @@ export function useWalkthroughUpload(options: {
           if (progress.phase === "finishing") {
             bodyFullySentRef.current = true;
             setState({ status: "finishing" });
+            setAnnouncement("Upload sent. Confirming receipt.");
             return;
+          }
+          const band = announcementBand(progress.percent);
+          if (band !== null && band !== bandRef.current) {
+            bandRef.current = band;
+            setAnnouncement(`Upload ${band * 25} percent complete.`);
           }
           setState((previous) => {
             // Throttled to whole percent: `onprogress` fires many times a
@@ -169,19 +197,25 @@ export function useWalkthroughUpload(options: {
       // `new DOMException("Aborted", "AbortError")`.
       if ((error as { name?: string })?.name === "AbortError") {
         setState({ status: "stopped" });
+        setAnnouncement("Upload stopped. Your video is still attached.");
         return;
       }
       setState({
         status: "failed",
         failure: classify(error, bodyFullySentRef.current),
       });
+      // The panel itself carries role="alert", so this stays polite rather
+      // than announcing the same thing twice with two different urgencies.
+      setAnnouncement("The upload did not finish.");
     },
   });
 
   const start = useCallback(
     (input: WalkthroughUploadInput) => {
       attemptRef.current += 1;
+      bandRef.current = null;
       setState({ status: "starting" });
+      setAnnouncement("Upload starting.");
       mutation.mutate(input);
     },
     [mutation],
@@ -196,7 +230,16 @@ export function useWalkthroughUpload(options: {
 
   const reset = useCallback(() => {
     attemptRef.current += 1;
+    bandRef.current = null;
+    // ABORTS, rather than only forgetting. Picking a new file during an upload
+    // reaches here, and clearing the state while leaving the controller alive
+    // hides a request that is still running: Generate goes live again, a second
+    // upload starts beside the first, and the first one's success still fires
+    // and clears the form under the second. Raised by cross-model review.
+    controllerRef.current?.abort();
+    controllerRef.current = null;
     setState({ status: "idle" });
+    setAnnouncement("");
   }, []);
 
   const isBusy =
@@ -204,5 +247,5 @@ export function useWalkthroughUpload(options: {
     state.status === "sending" ||
     state.status === "finishing";
 
-  return { state, start, stop, reset, isBusy };
+  return { state, announcement, start, stop, reset, isBusy };
 }

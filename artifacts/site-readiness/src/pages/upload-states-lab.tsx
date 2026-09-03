@@ -67,8 +67,8 @@ export default function UploadStatesLab() {
 
   return (
     <Layout>
-      <main className="p-4 space-y-8 max-w-xl mx-auto">
-        <h1 className="text-2xl font-bold uppercase tracking-tight">
+      <div className="p-4 space-y-8 max-w-xl mx-auto">
+        <h1 className="text-2xl font-bold uppercase tracking-tight text-balance">
           Upload states
         </h1>
 
@@ -95,6 +95,7 @@ export default function UploadStatesLab() {
                 type="button"
                 variant="secondary"
                 className="rounded-none font-mono text-xs"
+                aria-label={`Set progress to ${value} percent`}
                 onClick={() => setPercent(value)}
               >
                 {value}%
@@ -139,13 +140,14 @@ export default function UploadStatesLab() {
             </h2>
             <UploadFailurePanel
               failure={failure}
-              projectLabel="Perry's - Cypress Wood"
+              projectLabel="Perry’s - Cypress Wood"
               onRetry={() => {}}
               onRemove={() => {}}
+              onCheckJobs={() => {}}
             />
           </section>
         ))}
-      </main>
+      </div>
     </Layout>
   );
 }

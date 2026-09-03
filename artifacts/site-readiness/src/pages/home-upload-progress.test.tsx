@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import { Toaster } from "@/components/ui/toaster";
@@ -145,7 +145,12 @@ describe("while the walkthrough is going up", () => {
     expect(screen.getByRole("button", { name: /stop upload/i })).toBeTruthy();
 
     request.uploadComplete();
-    expect(await screen.findByText(/confirming receipt/i)).toBeTruthy();
+    // Scoped to the painted block: the polite live region carries the same
+    // sentence, which is the point of it existing separately.
+    const status = await screen.findByTestId("upload-status");
+    await waitFor(() =>
+      expect(within(status).getByText(/confirming receipt/i)).toBeTruthy(),
+    );
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: /stop upload/i })).toBeNull(),
     );
@@ -401,5 +406,162 @@ describe("only one panel at a time", () => {
     expect(await screen.findByTestId("upload-accepted")).toBeTruthy();
     expect(screen.queryByTestId("upload-failure")).toBeNull();
     expect(screen.queryByTestId("oversized-refusal")).toBeNull();
+  });
+});
+
+describe("what a screen reader is told", () => {
+  it("announces quarters and phases, never every percent", async () => {
+    // A live region reads every change. The percentage changes up to a hundred
+    // times, so it must not be in one: that is a hundred interruptions over a
+    // four minute upload, on a jobsite.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+
+    const live = document.querySelector('[aria-live="polite"].sr-only');
+    if (!live) throw new Error("no polite region rendered");
+
+    request.uploadProgress(2600, 10000);
+    await waitFor(() => expect(live.textContent).toMatch(/25 percent/i));
+
+    // A step inside the same quarter must not re-announce.
+    request.uploadProgress(4900, 10000);
+    expect(live.textContent).toMatch(/25 percent/i);
+
+    request.uploadProgress(5100, 10000);
+    await waitFor(() => expect(live.textContent).toMatch(/50 percent/i));
+
+    request.uploadComplete();
+    await waitFor(() =>
+      expect(live.textContent).toMatch(/confirming receipt/i),
+    );
+  });
+
+  it("keeps the percentage out of the live region", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    (await firstRequest(xhr)).uploadProgress(6300, 10000);
+
+    const painted = await screen.findByTestId("upload-status");
+    expect(within(painted).getByText(/63%/)).toBeTruthy();
+    // The painted block is not itself a live region, so 63% is never announced.
+    expect(painted.closest("[aria-live]")).toBeNull();
+    expect(painted.getAttribute("aria-live")).toBeNull();
+  });
+});
+
+describe("the one action that cannot be undone", () => {
+  it("makes a resend after a fully sent body take two taps", async () => {
+    // There is no idempotency key yet and the API cannot dismiss a queued job,
+    // so a mistaken thumb here reaches the general contractor. The second tap
+    // is the only fence there is until that card lands.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(10000, 10000);
+    request.uploadComplete();
+    request.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    await user.click(screen.getByRole("button", { name: /send it again/i }));
+    // Still one request: the first tap only asked.
+    expect(xhr.instances).toHaveLength(1);
+    expect(await screen.findByText(/may create a second report/i)).toBeTruthy();
+
+    await user.click(
+      screen.getByRole("button", { name: /yes, send it again/i }),
+    );
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+  });
+
+  it("does not make an ordinary retry take two taps", async () => {
+    // Positive control for the fence above: the common case, where retrying is
+    // provably safe, must not have been made harder.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(4000, 10000);
+    request.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    await user.click(screen.getByRole("button", { name: /try again/i }));
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+  });
+});
+
+describe("the Generate button cannot go round the confirmation", () => {
+  it("is blocked after a fully sent body, and says why", async () => {
+    // The confirmation on the panel is worth nothing if the primary button
+    // three inches away re-sends in one tap with the file and project still
+    // selected. Found by cross-model review against the confirmation itself.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(10000, 10000);
+    request.uploadComplete();
+    request.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    const generate = generateButton();
+    expect(generate).toHaveAttribute("aria-disabled", "true");
+    expect(await screen.findByText(/check uploads below first/i)).toBeTruthy();
+
+    // The keyboard path, which pointer-events-none cannot cover.
+    generate.focus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+    expect(xhr.instances).toHaveLength(1);
+  });
+
+  it("is NOT blocked after an ordinary incomplete failure", async () => {
+    // Positive control: the common case, where retrying is provably safe, must
+    // not have been made harder by the fence above.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(4000, 10000);
+    request.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    expect(generateButton()).not.toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("picking a new file while one is uploading", () => {
+  it("aborts the upload in flight rather than leaving it running", async () => {
+    // Clearing state while the controller lived left a request running that
+    // nothing on screen mentioned: Generate went live, a second upload could
+    // start beside it, and the first one's success would clear the form under
+    // the second.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const first = await firstRequest(xhr);
+    first.uploadProgress(3000, 10000);
+
+    await user.upload(fileInput(), videoFile("replacement.mp4"));
+    await screen.findByText("replacement.mp4");
+
+    expect(first.aborted).toBe(true);
   });
 });
