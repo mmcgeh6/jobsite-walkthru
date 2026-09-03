@@ -6352,6 +6352,183 @@ guideChecks: {
 }
 
 // ---------------------------------------------------------------------------
+// The upload states, on the one page that can render them.
+//
+// WHY A SEPARATE PAGE RATHER THAN THE REAL SCREEN. This gate stubs the API by
+// intercepting routes, and an intercepted route produces NO `xhr.upload`
+// progress events. Measured before this section was written: an 8MB POST
+// through a fulfilled route fired ZERO progress events, against one on a real
+// connection to a local server. So driving the real upload here would leave the
+// progress bar unrendered, and a check that waited for it would report a clean
+// pass over a state that never existed. That is the "a skipped gate reads as a
+// pass" failure this repository has recorded twice.
+//
+// So the behaviour (which state follows which) is owned by the component tests,
+// where bytes can be emitted deliberately, and this section owns only what a
+// real browser can answer: painted contrast, computed text size, touch targets,
+// and layout at the narrowest phone still in use.
+console.log("\n-- the upload states, at /lab/upload --");
+{
+  await page.setViewportSize(VIEWPORT);
+  await page.goto(`${base}/lab/upload`, { waitUntil: "networkidle" });
+  const reached = await page
+    .getByRole("heading", { level: 1, name: /upload states/i })
+    .waitFor({ state: "visible", timeout: 15000 })
+    .then(() => true)
+    .catch(() => false);
+
+  // NOTHING BELOW MEANS ANYTHING IF THE PAGE DID NOT LOAD, and a lazy route
+  // that fails to load leaves a spinner that every locator below would simply
+  // not find, reporting "not measured" rather than a failure.
+  check(
+    "the upload states page loaded, so the checks below measure it",
+    reached,
+    reached ? "" : `(still on ${new URL(page.url()).pathname})`,
+  );
+
+  if (reached) {
+    await page.screenshot({
+      path: `${OUT}/26-upload-states.png`,
+      fullPage: true,
+    });
+
+    // 1. The bar is visible against its own track. An 8px translucent bar on an
+    //    off-white card is close to invisible outdoors, and an empty bar nobody
+    //    can see reads as no bar rather than as 0%.
+    const barBox = await page
+      .locator('[data-lab="progress"] [role="progressbar"]')
+      .boundingBox()
+      .catch(() => null);
+    check(
+      "the progress bar is thick enough to see on a phone",
+      Boolean(barBox && barBox.height >= 12),
+      barBox ? `(${barBox.height.toFixed(0)}px tall)` : "(no bar)",
+    );
+
+    // 2. It carries its value, which is the half a screen reader uses. The
+    //    vendored component consumed `value` for its transform and never
+    //    forwarded it, so this rendered as indeterminate with no value at all:
+    //    right to the eye, silent to everything else.
+    const valueNow = await page
+      .locator('[data-lab="progress"] [role="progressbar"]')
+      .getAttribute("aria-valuenow")
+      .catch(() => null);
+    check(
+      "the progress bar exposes its value",
+      valueNow !== null && Number(valueNow) > 0,
+      `(aria-valuenow ${valueNow ?? "absent"})`,
+    );
+
+    // 3. The status line is readable in daylight. The line it replaced was
+    //    12px, muted and pulsing, which made the most important status on the
+    //    screen the least readable thing on it.
+    const statusSize = await page
+      .locator('[data-lab="progress"] p')
+      .first()
+      .evaluate((el) => parseFloat(getComputedStyle(el).fontSize))
+      .catch(() => null);
+    check(
+      "the upload status text is at least 16px",
+      statusSize !== null && statusSize >= 16,
+      statusSize === null ? "(not measured)" : `(${statusSize.toFixed(1)}px)`,
+    );
+
+    const statusAnimation = await page
+      .locator('[data-lab="progress"] p')
+      .first()
+      .evaluate((el) => getComputedStyle(el).animationName)
+      .catch(() => null);
+    check(
+      "the upload status text does not pulse",
+      statusAnimation === "none" || statusAnimation === null,
+      `(animation ${statusAnimation ?? "not measured"})`,
+    );
+
+    // 4. Stop upload is a real thumb target and does not sit against a
+    //    neighbour.
+    const stopBox = await page
+      .locator('[data-lab="progress"] button', { hasText: /stop upload/i })
+      .first()
+      .boundingBox()
+      .catch(() => null);
+    check(
+      "Stop upload meets the touch floor",
+      Boolean(
+        stopBox &&
+        stopBox.height >= MIN_TOUCH_TARGET_PX &&
+        stopBox.x >= 0 &&
+        stopBox.x + stopBox.width <= VIEWPORT.width,
+      ),
+      stopBox
+        ? `(${stopBox.width.toFixed(0)}x${stopBox.height.toFixed(0)} at x=${stopBox.x.toFixed(0)})`
+        : "(no stop control)",
+    );
+
+    // 5. The recovery sentence in the failure panel, measured the same way the
+    //    size refusal's already is. This is the sentence a PM acts on.
+    const failureContrast = await paintedTextContrast(
+      page,
+      '[data-lab="failure-incomplete"] [role="alert"] p:nth-of-type(2)',
+    ).catch(() => null);
+    check(
+      "the failure panel's recovery sentence is legible",
+      failureContrast !== null && failureContrast >= LABEL_FLOOR,
+      failureContrast === null
+        ? "(not measured)"
+        : `contrast ${failureContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+    );
+
+    // 6. The branch that can put a second report in the contractor's Dropbox
+    //    must actually say so on the page, not only in a test.
+    const uncertain = page.locator('[data-lab="failure-receipt-unknown"]');
+    const uncertainText = await uncertain.innerText().catch(() => "");
+    check(
+      "the receipt-uncertain panel warns about a duplicate",
+      /two reports/i.test(uncertainText) &&
+        /before sending it again/i.test(uncertainText),
+      uncertainText ? "" : "(panel not rendered)",
+    );
+
+    // 7. Nothing overflows at the narrowest phone still in use. One viewport is
+    //    not a responsive strategy, and 320px is where a long filename and a
+    //    full-width control start fighting.
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.waitForTimeout(150);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    check(
+      "nothing overflows horizontally at 320px",
+      overflow <= 1,
+      `(${overflow}px past the viewport)`,
+    );
+
+    const narrowStop = await page
+      .locator('[data-lab="progress"] button', { hasText: /stop upload/i })
+      .first()
+      .boundingBox()
+      .catch(() => null);
+    check(
+      "Stop upload still fits and still meets the floor at 320px",
+      Boolean(
+        narrowStop &&
+        narrowStop.height >= MIN_TOUCH_TARGET_PX &&
+        narrowStop.x >= 0 &&
+        narrowStop.x + narrowStop.width <= 320,
+      ),
+      narrowStop
+        ? `(${narrowStop.width.toFixed(0)}x${narrowStop.height.toFixed(0)} at x=${narrowStop.x.toFixed(0)})`
+        : "(no stop control)",
+    );
+    await page.screenshot({
+      path: `${OUT}/27-upload-states-320.png`,
+      fullPage: true,
+    });
+    await page.setViewportSize(VIEWPORT);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The typeface snapshot, asserted. Each check below exists because the others
 // cannot carry it.
 console.log("\n-- the typeface the floors were measured against --");

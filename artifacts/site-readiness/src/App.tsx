@@ -173,6 +173,23 @@ function Router() {
           />
         </RequireAuth>
       </Route>
+      {/*
+        The third diagnostic: every visual state a walkthrough upload can reach,
+        driven by local state. It exists because the browser gate stubs the API
+        with route interception, and an intercepted route produces no upload
+        progress events at all (measured: zero, against one on a real
+        connection). Without this page the gate cannot reach a determinate
+        progress bar, and a check that waited for one would pass over a state it
+        never rendered. Unlinked and split, like its neighbours.
+      */}
+      <Route path="/lab/upload">
+        <RequireAuth>
+          <LazyRoute
+            load={() => import("@/pages/upload-states-lab")}
+            label="Loading the upload states…"
+          />
+        </RequireAuth>
+      </Route>
       <Route component={NotFound} />
     </Switch>
   );
