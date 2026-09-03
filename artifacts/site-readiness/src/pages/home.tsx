@@ -1,8 +1,11 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { useSearchParams } from "wouter";
 import {
+  ceilMibLabel,
   isAcceptableVideoUpload,
+  isOversizedWalkthrough,
   MAX_WALKTHROUGH_LABEL,
+  OVERSIZED_WALKTHROUGH_MESSAGE,
   VIDEO_ACCEPT_ATTRIBUTE,
 } from "@workspace/video-upload";
 import { Layout } from "@/components/layout";
@@ -19,6 +22,7 @@ import {
   Video,
   X,
   Activity,
+  AlertTriangle,
 } from "lucide-react";
 import {
   useListReports,
@@ -54,6 +58,25 @@ export function Home() {
   const [file, setFile] = useState<File | null>(null);
   const [project, setProject] = useState<ProjectSelection | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+
+  // The one refusal on this screen that is NOT a toast, and the asymmetry is
+  // deliberate. Its recovery is "leave the app, trim in the camera roll, come
+  // back", and a toast cannot survive that: `Toaster` renders
+  // `<ToastProvider>` with no `duration`, so Radix's 5000ms default applies,
+  // and TOAST_LIMIT is 1 so any later toast evicts it. The PM would come back
+  // to an empty dropzone with no record that anything was refused and no idea
+  // how much to cut. A wrong file TYPE is recovered without leaving the page,
+  // so that refusal keeps its toast.
+  //
+  // `nonce` is the element key. Picking the same oversized file twice writes
+  // identical state, React bails out of the re-render, and role="alert"
+  // announces on insertion or content change rather than on an identical
+  // write, so the second tap would produce nothing visible or audible.
+  const [refusedForSize, setRefusedForSize] = useState<{
+    name: string;
+    bytes: number;
+    nonce: number;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -153,32 +176,57 @@ export function Home() {
   // several Android pickers do not.
   const acceptVideoFile = useCallback(
     (candidate: File): boolean => {
+      // Cleared for EVERY candidate, before any verdict is reached. Without
+      // this, a wrong file type chosen after an oversized one raises the toast
+      // while the size panel is still on screen, so the PM reads two refusals
+      // about two different files at once.
+      setRefusedForSize(null);
+
       if (
-        isAcceptableVideoUpload({
+        !isAcceptableVideoUpload({
           filename: candidate.name,
           mimeType: candidate.type,
         })
       ) {
-        setFile(candidate);
-        return true;
+        // Deliberately does NOT tell the PM to rename the file, and that is
+        // the whole point of this wording. The files that reach here with a
+        // generic label are the ones whose extension we do not take, and the
+        // headline member of that set is .mkv, kept out precisely because
+        // there is no truthful type to declare for it. "Rename it to .mov"
+        // would walk the PM straight through the gate and into a failure
+        // minutes later at the analysis, with the product's own copy as the
+        // instruction.
+        //
+        // It also names no extensions, so it cannot be wrong about nine of the
+        // eleven that are accepted, and it stays short enough for a phone.
+        toast({
+          title: "Invalid file type",
+          description:
+            "We could not read this as a video. Please upload the walkthrough straight from your camera roll.",
+          variant: "destructive",
+        });
+        return false;
       }
-      // Deliberately does NOT tell the PM to rename the file, and that is the
-      // whole point of this wording. The files that reach here with a generic
-      // label are the ones whose extension we do not take, and the headline
-      // member of that set is .mkv, kept out precisely because there is no
-      // truthful type to declare for it. "Rename it to .mov" would walk the PM
-      // straight through the gate and into a failure minutes later at the
-      // analysis, with the product's own copy as the instruction.
+
+      // Asked AFTER the type check, so a text file picked by mistake is told
+      // it is not a video rather than that it is too large. The comparison
+      // lives in @workspace/video-upload beside the ceiling, because it has to
+      // match what busboy does on the far end byte for byte.
       //
-      // It also names no extensions, so it cannot be wrong about nine of the
-      // eleven that are accepted, and it stays short enough for a phone.
-      toast({
-        title: "Invalid file type",
-        description:
-          "We could not read this as a video. Please upload the walkthrough straight from your camera roll.",
-        variant: "destructive",
-      });
-      return false;
+      // Returning FALSE is load-bearing rather than tidy: that boolean is what
+      // clears the file input in handleFileSelect, and without it re-picking
+      // the same file fires no change event and the control looks dead.
+      if (isOversizedWalkthrough(candidate.size)) {
+        setRefusedForSize({
+          name: candidate.name,
+          bytes: candidate.size,
+          nonce: Date.now(),
+        });
+        return false;
+      }
+
+      setFile(candidate);
+      return true;
     },
     [toast],
   );
@@ -220,6 +268,10 @@ export function Home() {
     // and unmounts itself by running this. Focus therefore has nowhere to go.
     restoreFocusRef.current = true;
     setFile(null);
+    // Shared by Remove File and by the form clear on a successful upload.
+    // Without this line a finished report leaves a stale refusal panel beside
+    // an empty dropzone, describing a file the PM dealt with minutes ago.
+    setRefusedForSize(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -402,14 +454,24 @@ export function Home() {
           <Card className="border-2 shadow-none border-primary/20">
             <CardContent className="p-6 md:p-8">
               <div className="grid md:grid-cols-2 gap-8">
-                {/* Left: Dropzone */}
                 {/*
+                  The left column is a wrapper rather than the dropzone
+                  itself, so the size refusal can sit under the control it
+                  refused for. On a phone, where everything stacks, that puts
+                  it directly below the thing the PM just tapped. On a desktop
+                  it lands in row 2 column 1, below the Generate button in the
+                  right column, which is backwards; that is accepted, because
+                  this is a tool people use on a phone at a jobsite.
+                */}
+                <div className="flex flex-col gap-4">
+                  {/* Left: Dropzone */}
+                  {/*
                   The file input is a sibling of both dropzone states rather
                   than a child. Inside the empty state it would be an input
                   nested in a button, which is invalid; keeping it outside means
                   one input serves both states and the ref never changes.
                 */}
-                {/*
+                  {/*
                   `accept` carries the explicit extensions as well as the
                   wildcard, and that is load-bearing rather than belt and
                   braces. The attribute does not ENFORCE anything, which the
@@ -421,67 +483,67 @@ export function Home() {
                   relaxing the two gates would change nothing for them. Dropping
                   a file is desktop only; the picker is the path on a phone.
                 */}
-                <input
-                  type="file"
-                  ref={fileInputRef}
-                  onChange={handleFileSelect}
-                  accept={VIDEO_ACCEPT_ATTRIBUTE}
-                  className="hidden"
-                />
+                  <input
+                    type="file"
+                    ref={fileInputRef}
+                    onChange={handleFileSelect}
+                    accept={VIDEO_ACCEPT_ATTRIBUTE}
+                    className="hidden"
+                  />
 
-                {file ? (
-                  <div
-                    ref={chosenStateRef}
-                    // Programmatically focusable but not a tab stop: it is a
-                    // landing place for focus that would otherwise be lost, not
-                    // a control, so it must not add a stop to the tab order.
-                    tabIndex={-1}
-                    className={`${dropzoneClassName} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
-                    data-dropzone="chosen"
-                    {...dropHandlers}
-                  >
-                    <div className="flex flex-col items-center space-y-4 w-full">
-                      <div className="w-16 h-16 bg-primary text-primary-foreground flex items-center justify-center">
-                        <Video className="w-8 h-8" />
-                      </div>
-                      <div className="space-y-1 w-full px-4">
-                        <p
-                          className="font-bold truncate text-sm"
-                          title={file.name}
+                  {file ? (
+                    <div
+                      ref={chosenStateRef}
+                      // Programmatically focusable but not a tab stop: it is a
+                      // landing place for focus that would otherwise be lost, not
+                      // a control, so it must not add a stop to the tab order.
+                      tabIndex={-1}
+                      className={`${dropzoneClassName} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
+                      data-dropzone="chosen"
+                      {...dropHandlers}
+                    >
+                      <div className="flex flex-col items-center space-y-4 w-full">
+                        <div className="w-16 h-16 bg-primary text-primary-foreground flex items-center justify-center">
+                          <Video className="w-8 h-8" />
+                        </div>
+                        <div className="space-y-1 w-full px-4">
+                          <p
+                            className="font-bold truncate text-sm"
+                            title={file.name}
+                          >
+                            {file.name}
+                          </p>
+                          <p className="text-xs font-mono text-muted-foreground">
+                            {(file.size / (1024 * 1024)).toFixed(2)} MB
+                          </p>
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={clearSelectedFile}
+                          className="font-mono text-xs uppercase"
+                          disabled={generateMutation.isPending}
                         >
-                          {file.name}
-                        </p>
-                        <p className="text-xs font-mono text-muted-foreground">
-                          {(file.size / (1024 * 1024)).toFixed(2)} MB
-                        </p>
+                          <X className="w-3 h-3 mr-2" /> Remove File
+                        </Button>
                       </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={clearSelectedFile}
-                        className="font-mono text-xs uppercase"
-                        disabled={generateMutation.isPending}
-                      >
-                        <X className="w-3 h-3 mr-2" /> Remove File
-                      </Button>
                     </div>
-                  </div>
-                ) : (
-                  <button
-                    ref={dropzoneButtonRef}
-                    type="button"
-                    onClick={() => {
-                      // Armed here rather than on drop: activating this button
-                      // is what unmounts it, so this is the path where focus
-                      // has nowhere to land when the picker returns.
-                      restoreFocusRef.current = true;
-                      fileInputRef.current?.click();
-                    }}
-                    className={`${dropzoneClassName} cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
-                    data-dropzone="empty"
-                    {...dropHandlers}
-                  >
-                    {/*
+                  ) : (
+                    <button
+                      ref={dropzoneButtonRef}
+                      type="button"
+                      onClick={() => {
+                        // Armed here rather than on drop: activating this button
+                        // is what unmounts it, so this is the path where focus
+                        // has nowhere to land when the picker returns.
+                        restoreFocusRef.current = true;
+                        fileInputRef.current?.click();
+                      }}
+                      className={`${dropzoneClassName} cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
+                      data-dropzone="empty"
+                      {...dropHandlers}
+                    >
+                      {/*
                       Spans, not divs and paragraphs. A button's content model
                       is phrasing content only, and flow content inside one is
                       invalid HTML. Browsers render it anyway, so the cost is
@@ -489,21 +551,21 @@ export function Home() {
                       display utilities make these render identically to the
                       block elements they replace.
                     */}
-                    <span className="flex flex-col items-center space-y-4">
-                      <span className="w-16 h-16 bg-secondary text-secondary-foreground flex items-center justify-center">
-                        <UploadCloud className="w-8 h-8" />
-                      </span>
-                      <span className="block">
-                        {/*
+                      <span className="flex flex-col items-center space-y-4">
+                        <span className="w-16 h-16 bg-secondary text-secondary-foreground flex items-center justify-center">
+                          <UploadCloud className="w-8 h-8" />
+                        </span>
+                        <span className="block">
+                          {/*
                           "Choose", not "Click". This is a phone-first tool, the
                           control is now reachable by keyboard as well, and the
                           visible text is the button's accessible name, so it
                           has to describe every way in rather than one of them.
                         */}
-                        <span className="block font-bold text-lg">
-                          Choose or drag a video here
-                        </span>
-                        {/*
+                          <span className="block font-bold text-lg">
+                            Choose or drag a video here
+                          </span>
+                          {/*
                           The size derives from the constant the API enforces,
                           so the hint cannot outlive the ceiling. The two
                           container names stay hand-written: more are accepted,
@@ -516,13 +578,72 @@ export function Home() {
                           RENDERED_FROM_TEMPLATE map. Reword here without
                           rewording there and it goes red.
                         */}
-                        <span className="block text-sm font-mono text-muted-foreground mt-2">
-                          {`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`}
+                          <span className="block text-sm font-mono text-muted-foreground mt-2">
+                            {`MP4, MOV up to ${MAX_WALKTHROUGH_LABEL}`}
+                          </span>
                         </span>
                       </span>
-                    </span>
-                  </button>
-                )}
+                    </button>
+                  )}
+
+                  {refusedForSize && (
+                    <div
+                      // Keyed on the nonce so choosing the SAME oversized file
+                      // twice remounts this and is announced again. Identical
+                      // state would otherwise re-render to nothing and the
+                      // second tap would look like a dead control.
+                      key={refusedForSize.nonce}
+                      // `alert`, not a polite region: the PM has just tapped and
+                      // is waiting for a verdict, and this one has to interrupt
+                      // rather than queue.
+                      role="alert"
+                      data-testid="oversized-refusal"
+                      className="border-2 border-destructive bg-destructive/10 p-4 flex items-start gap-3"
+                    >
+                      <AlertTriangle
+                        className="w-5 h-5 mt-0.5 shrink-0 text-destructive"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 space-y-1">
+                        <p
+                          className="font-bold text-sm truncate"
+                          title={refusedForSize.name}
+                        >
+                          {refusedForSize.name} is too large to upload
+                        </p>
+                        {/*
+                        Two numbers, because one is not actionable. The ceiling
+                        alone is the same sentence for a file 10 seconds too
+                        long and one that is hopeless, and iOS Photos shows no
+                        file size anywhere, so without the second number the
+                        PM trims blind and re-picks until it works.
+
+                        The separator is written HERE. The shared constant
+                        carries no trailing period precisely so that this line
+                        supplies it once.
+                      */}
+                        <p className="text-sm">
+                          {OVERSIZED_WALKTHROUGH_MESSAGE}. This one is{" "}
+                          {ceilMibLabel(refusedForSize.bytes)}.
+                        </p>
+                        {/*
+                        The second sentence is not a nicety. Both this screen
+                        and the How To page lead with "the report is built from
+                        what you say", so trimming the tail deletes spoken
+                        findings, and the report comes back short but looking
+                        complete, which is the one failure the general
+                        contractor cannot see. Recommending a trim without
+                        saying that would be recommending data loss in the
+                        product's own voice.
+                      */}
+                        <p className="text-sm">
+                          Trim it in your camera roll and choose it again.
+                          Whatever you trim is not in the report.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {/* Right: Form */}
                 <div className="flex flex-col justify-between">

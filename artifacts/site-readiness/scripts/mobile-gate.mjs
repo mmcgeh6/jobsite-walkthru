@@ -2141,6 +2141,107 @@ await page
   .locator('[data-dropzone="empty"]')
   .waitFor({ state: "visible", timeout: 5000 });
 
+// ─── The oversized-walkthrough refusal (card 86bbu3f5w) ────────────────────
+//
+// WHY IT IS HERE AND NOT IN VITEST. jsdom proves the panel renders the right
+// words, and cannot prove they fit a 390px column or that a project manager
+// standing in the sun can read them. This is also the ONLY refusal on this
+// screen a PM has to act on after leaving the app, so it is the one whose
+// legibility actually decides whether the walkthrough gets uploaded at all.
+//
+// The file is SPARSE. `truncate` sets the length without writing the bytes, so
+// creating something over the ceiling costs no disk and no time, and nothing
+// ever reads it: the page refuses the file before any upload starts, which is
+// the behaviour under test. A real 501MB file would make this gate slow for
+// no extra proof.
+{
+  const oversizedPath = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), "tme-oversized-")),
+    "site-3-walkthrough.mov",
+  );
+  fs.closeSync(fs.openSync(oversizedPath, "w"));
+  fs.truncateSync(oversizedPath, 501 * 1024 * 1024);
+
+  await page.locator('input[type="file"]').setInputFiles(oversizedPath);
+
+  const panel = page.locator('[data-testid="oversized-refusal"]');
+  await panel.waitFor({ state: "visible", timeout: 5000 });
+
+  const panelBox = await panel.boundingBox();
+  check(
+    "the oversized-video refusal fits the phone column",
+    Boolean(
+      panelBox &&
+      panelBox.x >= 0 &&
+      panelBox.x + panelBox.width <= VIEWPORT.width,
+    ),
+    panelBox
+      ? `(${panelBox.width.toFixed(0)}px at x=${panelBox.x.toFixed(0)}, viewport ${VIEWPORT.width})`
+      : "(not found)",
+  );
+
+  // Nothing may be clipped: the second sentence is the recovery instruction,
+  // and a panel whose text overflows its own box hides exactly the part the PM
+  // needs. scrollHeight against clientHeight is the only way to see it, since
+  // an overflowing box still reports a bounding box that fits.
+  const clipped = await panel.evaluate(
+    (el) =>
+      el.scrollHeight > el.clientHeight + 1 ||
+      el.scrollWidth > el.clientWidth + 1,
+  );
+  check("the refusal is not clipped by its own box", clipped === false);
+
+  check(
+    "the refusal names the file, the ceiling and the file's own size",
+    (await panel.innerText()).includes("site-3-walkthrough.mov") &&
+      /upload limit/.test(await panel.innerText()) &&
+      /This one is \d+MB/.test(await panel.innerText()),
+    (await panel.innerText()).replace(/\s+/g, " ").slice(0, 90),
+  );
+
+  // The sentence, not the title: painted contrast under-reports short strings,
+  // and the recovery instruction is the text that has to survive daylight.
+  const refusalContrast = await paintedTextContrast(
+    page,
+    '[data-testid="oversized-refusal"] p:last-of-type',
+  ).catch(() => null);
+  check(
+    "the refusal's recovery sentence is legible",
+    refusalContrast !== null && refusalContrast >= LABEL_FLOOR,
+    refusalContrast === null
+      ? "(not measured)"
+      : `contrast ${refusalContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+
+  // The refusal must not have taken the file: the dropzone stays empty, which
+  // is what proves nothing was queued for upload.
+  check(
+    "a refused walkthrough is not selected",
+    await page.locator('[data-dropzone="empty"]').isVisible(),
+  );
+
+  // Put the page back the way the sections after this one expect it, through
+  // the product's own path rather than by resetting the input: choosing a
+  // small file clears the refusal, and Remove File clears the choice. That
+  // also measures the clear in a real browser, which is where it matters,
+  // since a stale panel beside an empty dropzone is the failure mode.
+  const smallPath = path.join(path.dirname(oversizedPath), "small.mp4");
+  fs.writeFileSync(smallPath, Buffer.alloc(1024));
+  await page.locator('input[type="file"]').setInputFiles(smallPath);
+  const removeAfterRefusal = page.getByRole("button", { name: /remove file/i });
+  await removeAfterRefusal.waitFor({ state: "visible", timeout: 5000 });
+  check(
+    "choosing a good video clears the refusal",
+    (await panel.count()) === 0,
+  );
+  await removeAfterRefusal.click();
+  await page
+    .locator('[data-dropzone="empty"]')
+    .waitFor({ state: "visible", timeout: 5000 });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  fs.rmSync(path.dirname(oversizedPath), { recursive: true, force: true });
+}
+
 // ─── Manage jobsites (card 86bb0vkqd) ──────────────────────────────────────
 //
 // PLACEMENT IS LOAD-BEARING, in both directions. This component is mounted
