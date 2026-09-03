@@ -58,7 +58,8 @@ const TOKEN = "a-session-token";
 const TOKEN_HASH = hashToken(TOKEN);
 const CURRENT_HASH =
   "$2a$12$currentcurrentcurrentcurrentcurrentcurrentcurrentcurrent";
-const OLD_HASH = "$2a$12$oldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldold";
+const OLD_HASH =
+  "$2a$12$oldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldold";
 
 function appWithProbe() {
   const app = express();

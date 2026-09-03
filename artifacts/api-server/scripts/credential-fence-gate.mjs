@@ -55,7 +55,11 @@ function bad(label, detail) {
 }
 function is(label, actual, expected) {
   if (actual === expected) ok(label);
-  else bad(label, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  else
+    bad(
+      label,
+      `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+    );
 }
 function section(n) {
   console.log(`\n${n}`);
@@ -90,16 +94,35 @@ section("0. the gate still describes what the product does");
   const login = fs.readFileSync(LOGIN, "utf8");
 
   const required = [
-    ["middleware selects the session fingerprint", mw.includes("credentialFingerprint: sessionsTable.credentialFingerprint")],
-    ["middleware selects the account hash to compare", mw.includes("passwordHash: usersTable.passwordHash")],
+    [
+      "middleware selects the session fingerprint",
+      mw.includes("credentialFingerprint: sessionsTable.credentialFingerprint"),
+    ],
+    [
+      "middleware selects the account hash to compare",
+      mw.includes("passwordHash: usersTable.passwordHash"),
+    ],
     ["middleware joins users to sessions", mw.includes("innerJoin(usersTable")],
-    ["middleware compares fingerprint to hashToken(row.passwordHash)", mw.includes("hashToken(row.passwordHash)")],
-    ["middleware treats a null fingerprint as acceptable", mw.includes("row.credentialFingerprint !== null")],
-    ["login stores the fingerprint of the hash it verified", login.includes("credentialFingerprint: hashToken(user.passwordHash)")],
+    [
+      "middleware compares fingerprint to hashToken(row.passwordHash)",
+      mw.includes("hashToken(row.passwordHash)"),
+    ],
+    [
+      "middleware treats a null fingerprint as acceptable",
+      mw.includes("row.credentialFingerprint !== null"),
+    ],
+    [
+      "login stores the fingerprint of the hash it verified",
+      login.includes("credentialFingerprint: hashToken(user.passwordHash)"),
+    ],
   ];
   for (const [label, held] of required) {
     if (held) ok(label);
-    else bad(label, "the product changed; this gate is now measuring something else");
+    else
+      bad(
+        label,
+        "the product changed; this gate is now measuring something else",
+      );
   }
   if (failures > 0) {
     console.error(
@@ -120,13 +143,19 @@ section("1. every committed migration applies, in journal order");
   );
   const entries = [...journal.entries].sort((a, b) => a.when - b.when);
   if (entries.length === 0) {
-    bad("journal is non-empty", "no migrations found, so nothing below means anything");
+    bad(
+      "journal is non-empty",
+      "no migrations found, so nothing below means anything",
+    );
   } else {
     for (const entry of entries) {
       // The whole file at once, NOT split on drizzle's breakpoints. At least
       // one migration takes an explicit table lock, which Postgres refuses
       // outside a transaction block, and a simple-query script is one.
-      const sql = fs.readFileSync(path.join(DRIZZLE, `${entry.tag}.sql`), "utf8");
+      const sql = fs.readFileSync(
+        path.join(DRIZZLE, `${entry.tag}.sql`),
+        "utf8",
+      );
       await db.exec(sql);
     }
     ok(`applied ${entries.length} migrations`);
@@ -169,8 +198,10 @@ function decide(row) {
   return "accepted";
 }
 
-const OLD_HASH = "$2a$12$oldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldold";
-const NEW_HASH = "$2a$12$newnewnewnewnewnewnewnewnewnewnewnewnewnewnewnewnewnew";
+const OLD_HASH =
+  "$2a$12$oldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldold";
+const NEW_HASH =
+  "$2a$12$newnewnewnewnewnewnewnewnewnewnewnewnewnewnewnewnewnew";
 const FUTURE = new Date(Date.now() + 86_400_000).toISOString();
 
 section("3. a session is refused once its credential changes");
@@ -180,7 +211,9 @@ section("3. a session is refused once its credential changes");
     "insert into users (email, name, password_hash) values ($1,$2,$3)",
     ["pm@tmeco.com", "A Project Manager", OLD_HASH],
   );
-  const { rows: [user] } = await db.query("select id from users limit 1");
+  const {
+    rows: [user],
+  } = await db.query("select id from users limit 1");
 
   // Minted under the credential that is current at this moment.
   await db.query(
@@ -198,7 +231,11 @@ section("3. a session is refused once its credential changes");
   ]);
 
   ({ rows } = await db.query(FENCE_QUERY, ["tokenhash-a"]));
-  is("after the change, the SAME session is refused", decide(rows[0]), "stale credential");
+  is(
+    "after the change, the SAME session is refused",
+    decide(rows[0]),
+    "stale credential",
+  );
 }
 
 section("4. the racing session, inserted AFTER the change, is refused too");
@@ -207,16 +244,22 @@ section("4. the racing session, inserted AFTER the change, is refused too");
   // comparison accepts: the row is inserted after the password changed, so its
   // created_at is LATER than the change, yet it was minted under the old
   // credential because the sign in read that hash before the change committed.
-  const { rows: [user] } = await db.query("select id from users limit 1");
+  const {
+    rows: [user],
+  } = await db.query("select id from users limit 1");
   await db.query(
     "insert into sessions (token_hash, user_id, expires_at, credential_fingerprint) values ($1,$2,$3,$4)",
     ["tokenhash-race", user.id, FUTURE, fingerprint(OLD_HASH)],
   );
 
-  const { rows: [row] } = await db.query(FENCE_QUERY, ["tokenhash-race"]);
+  const {
+    rows: [row],
+  } = await db.query(FENCE_QUERY, ["tokenhash-race"]);
   is("the racing session is refused", decide(row), "stale credential");
 
-  const { rows: [times] } = await db.query(
+  const {
+    rows: [times],
+  } = await db.query(
     "select (s.created_at > (select created_at from users where id = $1)) as later from sessions s where s.token_hash = $2",
     [user.id, "tokenhash-race"],
   );
@@ -229,18 +272,24 @@ section("4. the racing session, inserted AFTER the change, is refused too");
 
 section("5. a session minted before the column existed still works");
 {
-  const { rows: [user] } = await db.query("select id from users limit 1");
+  const {
+    rows: [user],
+  } = await db.query("select id from users limit 1");
   await db.query(
     "insert into sessions (token_hash, user_id, expires_at) values ($1,$2,$3)",
     ["tokenhash-legacy", user.id, FUTURE],
   );
 
-  const { rows: [row] } = await db.query(FENCE_QUERY, ["tokenhash-legacy"]);
+  const {
+    rows: [row],
+  } = await db.query(FENCE_QUERY, ["tokenhash-legacy"]);
   is("a null fingerprint is accepted", row.credential_fingerprint, null);
   is("and the decision is to accept", decide(row), "accepted");
 }
 
-section("6. the column is nullable, so the deploy window cannot reject a login");
+section(
+  "6. the column is nullable, so the deploy window cannot reject a login",
+);
 {
   // Old code, mid deploy, inserts without the column. If this were NOT NULL the
   // insert would throw and sign in would break for the length of the deploy.
@@ -254,7 +303,9 @@ await db.close();
 
 console.log(`\n${checks} checks, ${failures} failures`);
 if (checks === 0) {
-  console.error("credential-fence-gate: NOTHING was checked. That is a failure, not a pass.");
+  console.error(
+    "credential-fence-gate: NOTHING was checked. That is a failure, not a pass.",
+  );
   process.exit(2);
 }
 process.exit(failures === 0 ? 0 : 1);
