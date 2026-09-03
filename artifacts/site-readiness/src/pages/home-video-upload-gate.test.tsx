@@ -214,9 +214,10 @@ describe("a walkthrough too big to upload is refused before it is sent", () => {
     ]);
 
     expect(await screen.findByTestId("oversized-refusal")).toBeInTheDocument();
-    expect(
-      screen.queryByText("exactly-at-the-limit.mp4"),
-    ).not.toBeInTheDocument();
+    // The dropzone staying EMPTY is what proves the file was not selected.
+    // Asserting the filename is absent would be wrong now, and wrong in the
+    // direction that hides a bug: the refusal panel names the file on purpose.
+    expect(document.querySelector('[data-dropzone="chosen"]')).toBeNull();
   });
 
   it("takes a file one byte under the ceiling", async () => {
@@ -251,7 +252,7 @@ describe("a walkthrough too big to upload is refused before it is sent", () => {
     dropOn(zone, [sizedFile("dropped-too-big.mp4", MAX_WALKTHROUGH_BYTES * 2)]);
 
     expect(await screen.findByTestId("oversized-refusal")).toBeInTheDocument();
-    expect(screen.queryByText("dropped-too-big.mp4")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-dropzone="chosen"]')).toBeNull();
   });
 
   /**

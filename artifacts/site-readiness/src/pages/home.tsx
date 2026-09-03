@@ -605,11 +605,24 @@ export function Home() {
                         aria-hidden="true"
                       />
                       <div className="min-w-0 space-y-1">
+                        {/*
+                          The verdict and the filename are separate lines, and
+                          that is the fix for a real defect rather than layout
+                          taste. With both in one truncated line, a long
+                          filename cuts off "is too large to upload" and the
+                          `title` recovers only the name, so the PM is left
+                          with a red box naming their file and not saying what
+                          is wrong with it. The verdict cannot be truncated;
+                          the name can.
+                        */}
+                        <p className="font-bold text-sm">
+                          This video is too large to upload
+                        </p>
                         <p
-                          className="font-bold text-sm truncate"
+                          className="text-sm font-mono truncate"
                           title={refusedForSize.name}
                         >
-                          {refusedForSize.name} is too large to upload
+                          {refusedForSize.name}
                         </p>
                         {/*
                         Two numbers, because one is not actionable. The ceiling
