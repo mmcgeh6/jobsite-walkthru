@@ -70,6 +70,43 @@ function section(n) {
 // than a second implementation drifting on its own.
 const fingerprint = (hash) => createHash("sha256").update(hash).digest("hex");
 
+/**
+ * The fence's refusal read as control flow rather than as a name. A mutant
+ * that keeps the comparison and drops the refusal passes every substring
+ * check, which is the mutation section 0 previously let through.
+ */
+function fenceRefuses(source) {
+  const at = source.indexOf("row.credentialFingerprint !== null");
+  if (at === -1) return false;
+  const block = source.slice(at, at + 700);
+  return (
+    block.includes("res.status(401)") &&
+    block.includes("return;") &&
+    block.indexOf("res.status(401)") < block.indexOf("req.user =")
+  );
+}
+
+/** The refused row is dropped, the way the expiry branch drops its own. */
+function fenceDropsRow(source) {
+  const at = source.indexOf("row.credentialFingerprint !== null");
+  if (at === -1) return false;
+  return source.slice(at, at + 700).includes("delete(sessionsTable)");
+}
+
+/** Section 2's comparison only means something while this stays true. */
+function productHashesWithSha256Hex() {
+  const lib = fs.readFileSync(
+    path.join(REPO, "artifacts/api-server/src/lib/auth.ts"),
+    "utf8",
+  );
+  const at = lib.indexOf("export function hashToken");
+  if (at === -1) return false;
+  const body = lib.slice(at, at + 260);
+  return (
+    body.includes('createHash("sha256")') && body.includes('digest("hex")')
+  );
+}
+
 const pglitePath = process.env.PGLITE_PATH;
 if (!pglitePath) {
   console.error(
@@ -115,6 +152,29 @@ section("0. the gate still describes what the product does");
       "login stores the fingerprint of the hash it verified",
       login.includes("credentialFingerprint: hashToken(user.passwordHash)"),
     ],
+    // The refusal itself, not merely the comparison that leads to it. Naming
+    // the columns is not the behaviour: a mutant that computes the comparison
+    // and then logs instead of refusing keeps every substring above and turns
+    // the fence off, while the engine sections below still report green
+    // because they re-implement the decision rather than call it.
+    ["the middleware REFUSES rather than merely noticing", fenceRefuses(mw)],
+    ["the middleware drops the refused session row", fenceDropsRow(mw)],
+    // The reset route's redemption, which section 7 copies.
+    [
+      "redeeming a reset token requires it unused",
+      login.includes("isNull(passwordResetTokensTable.usedAt)"),
+    ],
+    [
+      "redeeming a reset token requires it unexpired",
+      login.includes("gt(passwordResetTokensTable.expiresAt"),
+    ],
+    [
+      "redeeming a reset token ends that account's sessions",
+      login.includes("delete(sessionsTable)"),
+    ],
+    // Section 2 compares Postgres against this file's own sha256, which is
+    // only meaningful while the product's fingerprint IS sha256 hex.
+    ["the product's token hash is sha256 hex", productHashesWithSha256Hex()],
   ];
   for (const [label, held] of required) {
     if (held) ok(label);
@@ -203,6 +263,7 @@ const OLD_HASH =
 const NEW_HASH =
   "$2a$12$newnewnewnewnewnewnewnewnewnewnewnewnewnewnewnewnewnew";
 const FUTURE = new Date(Date.now() + 86_400_000).toISOString();
+let credentialChangedAt = null;
 
 section("3. a session is refused once its credential changes");
 {
@@ -224,7 +285,18 @@ section("3. a session is refused once its credential changes");
   let { rows } = await db.query(FENCE_QUERY, ["tokenhash-a"]);
   is("before any change, the session is accepted", decide(rows[0]), "accepted");
 
-  // Exactly what the operator reset does to the account.
+  // Exactly what the operator reset does to the account. The instant before it
+  // is what section 4 measures the racing session against.
+  // As a STRING, never as a Date. A naive timestamp read into JavaScript is
+  // parsed as LOCAL time, and sending it back sends its UTC rendering, so a
+  // value that round-trips through a Date arrives shifted by this machine's
+  // offset and the comparison below silently inverts. That is the schema's own
+  // documented hazard, and it bites an instrument exactly as it bites a query.
+  credentialChangedAt = (
+    await db.query(
+      "select to_char(now() at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as t",
+    )
+  ).rows[0].t;
   await db.query("update users set password_hash = $1 where id = $2", [
     NEW_HASH,
     user.id,
@@ -257,14 +329,21 @@ section("4. the racing session, inserted AFTER the change, is refused too");
   } = await db.query(FENCE_QUERY, ["tokenhash-race"]);
   is("the racing session is refused", decide(row), "stale credential");
 
+  // Measured against the moment the CREDENTIAL changed, captured in section 3
+  // immediately before that UPDATE. Comparing against the user row's own
+  // created_at would be true by construction and prove nothing, because an
+  // UPDATE touches no timestamp on that row.
   const {
     rows: [times],
   } = await db.query(
-    "select (s.created_at > (select created_at from users where id = $1)) as later from sessions s where s.token_hash = $2",
-    [user.id, "tokenhash-race"],
+    // NOT EARLIER, rather than strictly later. Two statements in this engine
+    // can land in the same microsecond, and equality is just as fatal to a
+    // clock comparison as a later reading: neither marks the row as stale.
+    "select (created_at >= $2::timestamp) as later from sessions where token_hash = $1",
+    ["tokenhash-race", credentialChangedAt],
   );
   is(
-    "and its created_at really is later, so a clock could not have caught it",
+    "and its created_at is NOT earlier than the change, so a clock could not have caught it",
     times.later,
     true,
   );

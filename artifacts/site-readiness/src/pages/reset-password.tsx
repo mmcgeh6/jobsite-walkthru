@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "wouter";
 import { useResetPassword } from "@workspace/api-client-react";
 import { AuthShell } from "@/components/auth-shell";
@@ -20,7 +20,18 @@ const SPENT =
 
 export function ResetPassword() {
   const [params] = useSearchParams();
-  const token = params.get("token") ?? "";
+  // Captured ONCE. The effect below scrubs the address, so reading it again on
+  // a later render would find nothing and flip this screen to "link
+  // incomplete" in the middle of somebody using it.
+  const [token] = useState(() => params.get("token") ?? "");
+
+  useEffect(() => {
+    if (token === "") return;
+    // A reset link in the address bar outlives the reset. It stays in the
+    // browser's history, and it rides along as a Referer on anything the page
+    // loads afterwards. Nothing here needs it once it is in hand.
+    window.history.replaceState({}, "", window.location.pathname);
+  }, [token]);
 
   const [password, setPassword] = useState("");
   const [fieldError, setFieldError] = useState<string | null>(null);

@@ -426,7 +426,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.25.0
+  version: 0.26.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -616,6 +616,12 @@ paths:
           description: Password changed and every session ended
         "400":
           description: The token is expired, unknown or used, or the password is too short
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The change could not be applied; the link is not spent
           content:
             application/json:
               schema:

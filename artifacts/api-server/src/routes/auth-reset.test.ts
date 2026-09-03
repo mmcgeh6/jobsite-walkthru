@@ -21,7 +21,10 @@ let knownEmails: string[] = [];
 let redeemedRows: { userId: number }[] = [];
 let accountRows: { id: number }[] = [];
 let updateCalls = 0;
+let deliveryHangs = false;
 const deletedSessionUserIds: number[] = [];
+// Ordered, because the grant clear must happen BEFORE the new grant is written.
+const grantOps: string[] = [];
 
 vi.mock("../lib/reset-delivery", () => ({
   resolveResetDelivery: () =>
@@ -30,6 +33,7 @@ vi.mock("../lib/reset-delivery", () => ({
           describe: "test",
           send: async (to: string, link: string) => {
             sent.push({ to, link });
+            if (deliveryHangs) await new Promise(() => {});
           },
         }
       : null,
@@ -44,7 +48,11 @@ vi.mock("@workspace/db", () => {
     then: (resolve: (v: unknown) => void) =>
       resolve(knownEmails.length > 0 ? [{ id: 1 }] : []),
   };
-  const insert = { values: async () => undefined };
+  const insert = {
+    values: async () => {
+      grantOps.push("insert");
+    },
+  };
   // Two updates run in the reset transaction and they must be told apart, or a
   // test cannot distinguish "the token was refused" from "the account was
   // gone". First call is the token redemption, second is the password write.
@@ -70,7 +78,11 @@ vi.mock("@workspace/db", () => {
     db: {
       select: () => select,
       insert: () => insert,
-      delete: () => ({ where: async () => undefined }),
+      delete: () => ({
+        where: async () => {
+          grantOps.push("delete");
+        },
+      }),
       transaction: async (fn: (t: unknown) => unknown) => fn(tx),
       $count: () => ({}),
     },
@@ -87,6 +99,18 @@ vi.mock("drizzle-orm", async (importOriginal) => ({
   gt: (_c: unknown, v: unknown) => ({ __v: v }),
   isNull: () => ({ __isNull: true }),
 }));
+
+const hashSpy = vi.fn();
+vi.mock("../lib/auth", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/auth")>();
+  return {
+    ...actual,
+    hashPassword: (plaintext: string) => {
+      hashSpy(plaintext);
+      return actual.hashPassword(plaintext);
+    },
+  };
+});
 
 const authRouter = (await import("./auth")).default;
 
@@ -112,9 +136,12 @@ beforeEach(() => {
   sent.length = 0;
   deletedSessionUserIds.length = 0;
   knownEmails = [];
+  grantOps.length = 0;
   redeemedRows = [];
   accountRows = [{ id: 1 }];
   updateCalls = 0;
+  deliveryHangs = false;
+  hashSpy.mockClear();
   delete process.env.PASSWORD_RESET_DELIVERY;
   delete process.env.PASSWORD_RESET_LINK_BASE;
 });
@@ -192,6 +219,21 @@ describe("POST /api/auth/forgot-password, armed", () => {
     expect(sent).toEqual([]);
   });
 
+  it("clears the account's older grants BEFORE writing the new one", async () => {
+    // Two things ride on the order. A link from an older email stops working,
+    // and the table stays bounded by the accounts with a request outstanding
+    // rather than growing for ever, which is what makes a sweeper unnecessary.
+    // Reversed, the new grant would be the one deleted.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+
+    await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    expect(grantOps).toEqual(["delete", "insert"]);
+  });
+
   it("never puts the token in the response, only in the link", async () => {
     arm();
     knownEmails = ["pm@tmeco.com"];
@@ -221,6 +263,22 @@ describe("POST /api/auth/forgot-password, armed", () => {
     expect(last).toBe(429);
   });
 
+  it("answers without waiting for the send to finish", async () => {
+    // The response used to be sent after the insert and the send resolved, so
+    // an address with an account cost a round trip an address without one did
+    // not. The bodies were always identical; the TIMING answered the question
+    // the body refuses to. A send that never settles proves the wait is gone.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    deliveryHangs = true;
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "pm@tmeco.com" });
+
+    expect(res.status).toBe(202);
+  });
+
   it("rejects a malformed address before doing any work", async () => {
     arm();
 
@@ -243,6 +301,34 @@ describe("POST /api/auth/reset-password", () => {
     expect(res.body.error).toContain("12");
   });
 
+  it("refuses an unusable token WITHOUT spending a password hash on it", async () => {
+    // This route takes no session, is not throttled, and is not behind the
+    // delivery switch, so it answers in production the moment this merges.
+    // A cost-12 hash on every attempt would hand a stranger the instance's
+    // CPU on a box that also generates reports.
+    knownEmails = [];
+
+    const res = await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "garbage", password: "a-long-enough-password" });
+
+    expect(res.status).toBe(400);
+    expect(hashSpy).not.toHaveBeenCalled();
+  });
+
+  it("still hashes when the token looks usable", async () => {
+    // The cheap check is a reject, never an accept: the real gate is the
+    // UPDATE. This pins that the fast path did not swallow the slow one.
+    knownEmails = ["a-candidate"];
+    redeemedRows = [{ userId: 42 }];
+
+    await request(app())
+      .post("/api/auth/reset-password")
+      .send({ token: "good", password: "a-long-enough-password" });
+
+    expect(hashSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses a token the redeeming update did not match", async () => {
     // Expired, unknown and already used all arrive here as zero rows, and all
     // three are answered the same way on purpose.
@@ -257,6 +343,7 @@ describe("POST /api/auth/reset-password", () => {
   });
 
   it("sets the password and ends every session for that account", async () => {
+    knownEmails = ["a-candidate"];
     redeemedRows = [{ userId: 42 }];
 
     const res = await request(app())
@@ -267,7 +354,8 @@ describe("POST /api/auth/reset-password", () => {
     expect(deletedSessionUserIds).toEqual([42]);
   });
 
-  it("does not spend the token when the account is gone", async () => {
+  it("refuses rather than reporting success when the account is gone", async () => {
+    knownEmails = ["a-candidate"];
     // The grant and the redemption are minutes apart, so the account can be
     // removed between them. Throwing rolls the whole transaction back; a
     // return would COMMIT and mark the token spent for a change that never

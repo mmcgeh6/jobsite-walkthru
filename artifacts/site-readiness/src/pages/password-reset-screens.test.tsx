@@ -26,7 +26,10 @@ afterEach(() => {
 describe("asking for a reset link", () => {
   it("sends the address and then makes no promise the server did not make", async () => {
     const fetchStub = stubFetch(() =>
-      jsonResponse({ message: "If that address has an account..." }, 202),
+      jsonResponse(
+        { message: "If that address has an account..." },
+        { status: 202 },
+      ),
     );
     renderWithClient(<ForgotPassword />);
 
@@ -66,7 +69,7 @@ describe("asking for a reset link", () => {
   });
 
   it("refuses an empty address without a request", async () => {
-    const fetchStub = stubFetch(() => jsonResponse({}, 202));
+    const fetchStub = stubFetch(() => jsonResponse({}, { status: 202 }));
     renderWithClient(<ForgotPassword />);
 
     await userEvent.click(screen.getByRole("button", { name: /send reset/i }));
@@ -95,20 +98,54 @@ describe("setting a new password", () => {
     expect(screen.queryByLabelText(/new password/i)).toBeNull();
   });
 
-  it("refuses a short password without asking the server", async () => {
+  it("states the floor the server actually applies", () => {
+    // The literal, not the constant. An expectation derived from the value
+    // under test moves with it: lowering the floor to six would change the
+    // code, the message and the assertion together and nothing would go red.
+    expect(MIN_PASSWORD_LENGTH).toBe(12);
+  });
+
+  it("refuses one character under the floor, without asking the server", async () => {
     atLink("a-token");
     const fetchStub = stubFetch(() => new Response(null, { status: 204 }));
     renderWithClient(<ResetPassword />);
 
-    await userEvent.type(screen.getByLabelText(/new password/i), "short");
+    // Eleven, the boundary. A five character password is refused by a floor of
+    // six as well, so it cannot tell a correct floor from a lowered one.
+    await userEvent.type(screen.getByLabelText(/new password/i), "12345678901");
     await userEvent.click(
       screen.getByRole("button", { name: /set password/i }),
     );
 
-    expect(
-      await screen.findByText(new RegExp(`${MIN_PASSWORD_LENGTH} characters`)),
-    ).toBeVisible();
+    expect(await screen.findByText(/12 characters/)).toBeVisible();
     expect(fetchStub.calls).toHaveLength(0);
+  });
+
+  it("accepts exactly the floor", async () => {
+    atLink("a-token");
+    const fetchStub = stubFetch(() => new Response(null, { status: 204 }));
+    renderWithClient(<ResetPassword />);
+
+    await userEvent.type(
+      screen.getByLabelText(/new password/i),
+      "123456789012",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: /set password/i }),
+    );
+
+    await waitFor(() => expect(fetchStub.calls).toHaveLength(1));
+  });
+
+  it("takes the token out of the address once it has it", async () => {
+    // A reset link left in the address bar outlives the reset: it stays in
+    // history and rides along as a Referer on anything loaded afterwards.
+    atLink("the-real-token");
+    stubFetch(() => new Response(null, { status: 204 }));
+    renderWithClient(<ResetPassword />);
+
+    await screen.findByLabelText(/new password/i);
+    expect(window.location.search).toBe("");
   });
 
   it("offers a new link when the one used is spent", async () => {

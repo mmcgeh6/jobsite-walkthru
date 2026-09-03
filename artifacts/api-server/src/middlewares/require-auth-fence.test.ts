@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import express from "express";
 import request from "supertest";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import { hashToken, SESSION_COOKIE } from "../lib/auth";
 
 /**
@@ -89,6 +92,32 @@ function get() {
 beforeEach(() => {
   joinResult = [];
   deletedTokenHashes.length = 0;
+});
+
+describe("the query the fence depends on", () => {
+  // The fake below hands back both columns whatever the middleware asks for,
+  // so every behaviour test in this file stays green if the projection drops
+  // them and the fence starts comparing undefined. That is this repository's
+  // own recorded trap, a recording fake hiding a dropped column, and only
+  // reading the source closes it.
+  const source = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "require-auth.ts"),
+    "utf8",
+  );
+  const projection = source.slice(
+    source.indexOf(".select({"),
+    source.indexOf("})", source.indexOf(".select({")),
+  );
+
+  it("selects the session's fingerprint", () => {
+    expect(projection).toContain(
+      "credentialFingerprint: sessionsTable.credentialFingerprint",
+    );
+  });
+
+  it("selects the account hash it compares against", () => {
+    expect(projection).toContain("passwordHash: usersTable.passwordHash");
+  });
 });
 
 describe("requireAuth credential fence", () => {

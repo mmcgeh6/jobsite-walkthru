@@ -223,9 +223,24 @@ function recordResetRequest(email: string): void {
     entry.count += 1;
     return;
   }
+  // Same two steps as the sign in throttle above: prune what has expired, and
+  // if every tracked entry is still live, evict the oldest. Pruning alone is
+  // not a bound. A spray of distinct addresses inside one window expires
+  // nothing, so the map would grow past the cap it appears to have.
   if (resetRequests.size >= MAX_TRACKED) {
     for (const [key, e] of resetRequests) {
       if (now > e.resetAt) resetRequests.delete(key);
+    }
+    if (resetRequests.size >= MAX_TRACKED) {
+      let oldestKey: string | undefined;
+      let oldestAt = Infinity;
+      for (const [key, e] of resetRequests) {
+        if (e.resetAt < oldestAt) {
+          oldestAt = e.resetAt;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey !== undefined) resetRequests.delete(oldestKey);
     }
   }
   resetRequests.set(email, { count: 1, resetAt: now + RESET_WINDOW_MS });
@@ -266,8 +281,25 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
       .where(eq(usersTable.email, email))
       .limit(1);
 
+    // Answered BEFORE the work below, and this ordering is the point. The
+    // bodies were always identical, but a known address paid for an INSERT and
+    // a provider round trip while an unknown one paid for neither, so the
+    // response TIME answered the question the body refuses to. The sign in
+    // route spends a whole dummy bcrypt compare to avoid exactly this.
+    res.status(202).json({
+      message: "If that address has an account, a reset link is on its way.",
+    });
+
     if (user) {
       const token = newSessionToken();
+      // Clear this account's older grants first. Two things follow, and both
+      // are wanted. Asking again invalidates the previous link, so a stale one
+      // sitting in an old email stops working. And the table is bounded by the
+      // number of accounts with a request outstanding rather than growing
+      // forever, which is what makes a sweeper unnecessary.
+      await db
+        .delete(passwordResetTokensTable)
+        .where(eq(passwordResetTokensTable.userId, user.id));
       await db.insert(passwordResetTokensTable).values({
         tokenHash: hashToken(token),
         userId: user.id,
@@ -275,17 +307,11 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
       });
       await delivery.send(email, `${base}/reset-password?token=${token}`);
     }
-
-    // Identical for a known and an unknown address, and identical whether or
-    // not delivery threw: a send failure must not become an account oracle.
-    res.status(202).json({
-      message: "If that address has an account, a reset link is on its way.",
-    });
   } catch (err) {
+    // The response has already gone, so this can only be recorded. A send
+    // failure must not reach the caller anyway: telling somebody their link
+    // failed to send tells them the address has an account.
     req.log.error({ err }, "Password reset request failed");
-    res.status(202).json({
-      message: "If that address has an account, a reset link is on its way.",
-    });
   }
 });
 
@@ -301,10 +327,39 @@ router.post("/reset-password", async (req: Request, res: Response) => {
   const { token, password } = parsed.data;
 
   try {
-    // Hash before opening the transaction. bcrypt at cost 12 is deliberately
-    // slow and there is no reason to hold a pool client while it runs.
-    const passwordHash = await hashPassword(password);
     const now = new Date();
+    const tokenHash = hashToken(token);
+
+    // Refuse an unusable token BEFORE spending bcrypt on it. This route takes
+    // no session, is not throttled, and unlike the request route it is NOT
+    // behind the delivery switch, so it answers in production from the moment
+    // this merges. A cost-12 hash is deliberately slow and this package's
+    // bcrypt is pure JavaScript, so without this a stranger could spend the
+    // instance's CPU at will on a box that also generates reports.
+    //
+    // This is a cheap REJECT, never an accept: the authoritative check is
+    // still the UPDATE below, whose WHERE re-tests the same conditions inside
+    // the transaction. A token that passes here can still lose the race.
+    const [candidate] = await db
+      .select({ id: passwordResetTokensTable.tokenHash })
+      .from(passwordResetTokensTable)
+      .where(
+        and(
+          eq(passwordResetTokensTable.tokenHash, tokenHash),
+          isNull(passwordResetTokensTable.usedAt),
+          gt(passwordResetTokensTable.expiresAt, now),
+        ),
+      )
+      .limit(1);
+
+    if (!candidate) {
+      res.status(400).json({
+        error: "That reset link has expired or has already been used.",
+      });
+      return;
+    }
+
+    const passwordHash = await hashPassword(password);
 
     const outcome = await db.transaction(async (tx) => {
       // Redeeming IS the check. `used_at IS NULL` and the expiry live in the
@@ -315,7 +370,7 @@ router.post("/reset-password", async (req: Request, res: Response) => {
         .set({ usedAt: now })
         .where(
           and(
-            eq(passwordResetTokensTable.tokenHash, hashToken(token)),
+            eq(passwordResetTokensTable.tokenHash, tokenHash),
             isNull(passwordResetTokensTable.usedAt),
             gt(passwordResetTokensTable.expiresAt, now),
           ),

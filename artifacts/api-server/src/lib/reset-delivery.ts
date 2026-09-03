@@ -23,7 +23,14 @@ import type { Logger } from "pino";
 export interface ResetDelivery {
   /** Human-readable, for the boot log. Never a credential. */
   readonly describe: string;
-  send(to: string, link: string): Promise<void>;
+  /**
+   * The signal is in the signature while there is still only one
+   * implementation, because this repository already learned that lesson on its
+   * storage client: a provider added at a seam with no deadline hangs the
+   * request that awaits it, and retrofitting the parameter afterwards means
+   * touching every caller at the moment it is least convenient.
+   */
+  send(to: string, link: string, signal?: AbortSignal): Promise<void>;
 }
 
 /**
@@ -45,10 +52,15 @@ export function resolveResetDelivery(log: Logger): ResetDelivery | null {
   if (!mode) return null;
 
   if (mode === "log") {
-    if (process.env.NODE_ENV === "production") {
+    // The same polarity the session cookie uses, and for the same reason:
+    // NODE_ENV is not guaranteed to be set on the host, so a check for
+    // "production" fails OPEN and would write a live reset link into the log
+    // of a deployment that simply never set the variable.
+    if (process.env.NODE_ENV !== "development") {
       log.error(
-        "PASSWORD_RESET_DELIVERY=log refused in production: it would write a " +
-          "live reset link into the log. Password reset stays disarmed.",
+        "PASSWORD_RESET_DELIVERY=log is refused unless NODE_ENV is explicitly " +
+          "development: it writes a live reset link into the log. Password " +
+          "reset stays disarmed.",
       );
       return null;
     }
