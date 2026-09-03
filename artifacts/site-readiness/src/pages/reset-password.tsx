@@ -42,7 +42,7 @@ export function ResetPassword() {
         </p>
         <Link
           href="/forgot-password"
-          className="mt-6 inline-flex min-h-11 items-center font-mono text-sm underline underline-offset-4"
+          className="mt-6 inline-flex min-h-11 items-center touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring font-mono text-sm underline underline-offset-4"
         >
           Ask for a new link
         </Link>
@@ -59,7 +59,7 @@ export function ResetPassword() {
         </p>
         <Link
           href="/login"
-          className="mt-6 inline-flex min-h-11 items-center font-mono text-sm underline underline-offset-4"
+          className="mt-6 inline-flex min-h-11 items-center touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring font-mono text-sm underline underline-offset-4"
         >
           Go to sign in
         </Link>
@@ -115,7 +115,7 @@ export function ResetPassword() {
             {problem === SPENT && (
               <Link
                 href="/forgot-password"
-                className="mt-2 block min-h-11 content-center underline underline-offset-4"
+                className="mt-2 block min-h-11 content-center touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring underline underline-offset-4"
               >
                 Ask for a new link
               </Link>
@@ -162,7 +162,7 @@ export function ResetPassword() {
           aria-busy={reset.isPending}
           disabled={reset.isPending}
         >
-          {reset.isPending ? "Saving..." : "Set password"}
+          {reset.isPending ? "Saving…" : "Set Password"}
         </Button>
       </form>
     </AuthShell>

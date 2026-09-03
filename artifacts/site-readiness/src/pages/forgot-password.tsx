@@ -84,7 +84,7 @@ export function ForgotPassword() {
         </p>
         <Link
           href="/login"
-          className="mt-6 inline-flex min-h-11 items-center font-mono text-sm underline underline-offset-4"
+          className="mt-6 inline-flex min-h-11 items-center touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring font-mono text-sm underline underline-offset-4"
         >
           Back to sign in
         </Link>
@@ -149,12 +149,12 @@ export function ForgotPassword() {
           aria-busy={requestReset.isPending}
           disabled={requestReset.isPending}
         >
-          {requestReset.isPending ? "Sending..." : "Send reset link"}
+          {requestReset.isPending ? "Sending…" : "Send Reset Link"}
         </Button>
 
         <Link
           href="/login"
-          className="block min-h-11 content-center text-center font-mono text-sm underline underline-offset-4"
+          className="block min-h-11 content-center text-center touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring font-mono text-sm underline underline-offset-4"
         >
           Back to sign in
         </Link>

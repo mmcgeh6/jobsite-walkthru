@@ -624,7 +624,7 @@ export function Login() {
                 this only after the button has not worked. */}
             <Link
               href="/forgot-password"
-              className="block min-h-11 content-center text-center font-mono text-sm underline underline-offset-4"
+              className="block min-h-11 content-center text-center touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring font-mono text-sm underline underline-offset-4"
             >
               Forgot your password?
             </Link>
