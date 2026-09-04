@@ -1,5 +1,7 @@
-import { afterEach } from "vitest";
+import { afterEach, beforeEach } from "vitest";
 import { cleanup } from "@testing-library/react";
+import { resetUploadActivityForTest } from "@/lib/upload-activity";
+import { resetWakeLockHeldForTest } from "@/components/upload-lifecycle";
 
 // toBeInTheDocument, toBeDisabled and friends.
 //
@@ -20,6 +22,23 @@ import "@testing-library/jest-dom/vitest";
 // throwing "found multiple elements".
 afterEach(() => {
   cleanup();
+});
+
+// The upload store and the wake-lock flag are MODULE state, so unlike component
+// state they survive `cleanup()` and leak into the next test in the file and
+// into the next file sharing the worker. A left-over "uploading" record makes
+// the dashboard block Generate for an upload that no longer exists, which is
+// how a whole suite went red on tests that never touched an upload; a left-over
+// "settled" one makes an absence assertion pass for the wrong reason, which is
+// worse because it is silent.
+//
+// HERE RATHER THAN IN EACH FILE'S OWN beforeEach, deliberately. Every future
+// test file that renders the dashboard needs this and none of them will
+// remember, and the failure it prevents does not look like a state leak from
+// the failing assertion.
+beforeEach(() => {
+  resetUploadActivityForTest();
+  resetWakeLockHeldForTest();
 });
 
 // ---------------------------------------------------------------------------

@@ -15,6 +15,7 @@ import {
   shouldRetryQuery,
 } from "@/lib/query-retry";
 import { clearAllDrafts, clearDraftsExcept } from "./draft-stash";
+import { clearUploadActivity } from "./upload-activity";
 
 /**
  * How long the session probe waits before giving up, and how long the whole
@@ -817,6 +818,12 @@ export function useLogoutAction() {
         // recorded to clear. Both are pinned separately, since either one alone
         // keeps the suite green while the other is deleted.
         clearReturnTarget();
+        // The module-level upload record, which neither `queryClient.clear()`
+        // nor the sessionStorage sweep above can see. A walkthrough that
+        // settles after a sign out still runs its hook-level callbacks, so
+        // without this the previous person's outcome, and the jobsite it names,
+        // is latched in front of whoever signs in next on a shared phone.
+        clearUploadActivity();
       },
     },
   });

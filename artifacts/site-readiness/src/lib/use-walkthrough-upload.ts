@@ -9,6 +9,11 @@ import {
   type WalkthroughUploadInput,
 } from "./upload-walkthrough";
 import { reportUploadOutcome, type UploadOutcome } from "./observability";
+import {
+  clearHeldKeyIfMatches,
+  keySurvivesFailure,
+} from "./walkthrough-idempotency";
+import { beginUpload, settleUpload } from "./upload-activity";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -163,6 +168,24 @@ type UploadAttempt = {
   input: WalkthroughUploadInput;
   attempt: number;
   metrics: UploadMetrics;
+  /**
+   * Who started it and what they were sending, CAPTURED HERE rather than read
+   * live in a callback.
+   *
+   * Same rule, and the same reason, as `UploadMetrics` above. `RequireAuth` has
+   * no identity boundary, so a session that changes person re-renders the same
+   * mounted tree; `useDraftStash` documents that trap at length. A callback
+   * reading the current user would spend one person's idempotency key under
+   * another's name, and a 401 is exactly the outcome that co-occurs with a
+   * phone changing hands.
+   */
+  owner: UploadOwner;
+};
+
+export type UploadOwner = {
+  userId: number;
+  fileName: string;
+  projectLabel: string;
 };
 
 /**
@@ -301,7 +324,22 @@ export function useWalkthroughUpload(options: {
         },
       });
     },
-    onSuccess: (job, { attempt, metrics }) => {
+    onSuccess: (job, { attempt, metrics, owner, input }) => {
+      // BEFORE THE FENCE, like `reportOnce` below and for the same reason: an
+      // attempt that settles after the person moved on still has to record what
+      // it did. The store fences on the attempt token itself.
+      settleUpload(attempt, {
+        kind: "accepted",
+        duplicate: (job as ReportJobAccepted | null)?.duplicate === true,
+      });
+      // SPENT HERE, not in a component effect, and not inside `onAccepted`.
+      // `home.tsx` used to do this and it stopped happening the moment that
+      // page unmounted; `onAccepted` only runs for a non-empty body, so a 2xx
+      // with no body never spent the key at all. The server has answered
+      // either way, so the question the key exists to answer is settled.
+      if (input.idempotencyKey) {
+        clearHeldKeyIfMatches(owner.userId, input.idempotencyKey);
+      }
       // OUTSIDE the fence, on purpose, and it is the only thing here that is.
       // The fence stops a stale attempt painting the screen; this paints
       // nothing. A success that lands after the person picked a different video
@@ -337,7 +375,7 @@ export function useWalkthroughUpload(options: {
       // next fetch.
       if (accepted) onAccepted(accepted);
     },
-    onError: (error, { attempt, metrics }) => {
+    onError: (error, { attempt, metrics, owner, input }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not
       // treat a rejected promise as a cancellation whatever it rejects with. So
       // the stop path is mapped explicitly rather than hoped for, and it must
@@ -351,6 +389,13 @@ export function useWalkthroughUpload(options: {
       // assumed: jsdom 30 reports `instanceof Error` false for
       // `new DOMException("Aborted", "AbortError")`.
       if ((error as { name?: string })?.name === "AbortError") {
+        // RETIRED BEFORE THE FENCE RETURNS. `stop()` and `reset()` both bump
+        // the token and then abort, so this callback arrives holding the OLD
+        // token and the fence below sends it home. Leaving the store's record
+        // behind here would latch "still uploading" for the life of the tab:
+        // a permanent line on the dashboard and an unload prompt on every
+        // navigation, with no unmount to clear either.
+        settleUpload(attempt, { kind: "stopped" });
         // The ONE settled attempt that reports nothing. A deliberate Stop, and
         // a `reset()` from picking a different video, are not failures, and
         // counting them would make the failure count a measure of how often
@@ -361,6 +406,13 @@ export function useWalkthroughUpload(options: {
         return;
       }
       const failure = classify(error, metrics.bodyFullySent);
+      settleUpload(attempt, { kind: "failed" });
+      // Only a refusal the SERVER gave spends the key, which is the rule
+      // `keySurvivesFailure` already encodes. A transport failure leaves "did
+      // they receive it" open, and that is the whole case the key exists for.
+      if (!keySurvivesFailure(failure.kind) && input.idempotencyKey) {
+        clearHeldKeyIfMatches(owner.userId, input.idempotencyKey);
+      }
       reportOnce(metrics, {
         ...measured(metrics),
         outcome: "failed",
@@ -379,15 +431,26 @@ export function useWalkthroughUpload(options: {
   });
 
   const start = useCallback(
-    (input: WalkthroughUploadInput) => {
+    (input: WalkthroughUploadInput, owner: UploadOwner) => {
       attemptRef.current += 1;
       bandRef.current = null;
       setState({ status: "starting" });
       setAnnouncement("Upload starting.");
+      // Announced to the store BEFORE the mutation, so a screen mounting during
+      // the request already sees an upload in flight, and so the unload guard
+      // above the router is armed for the whole of it.
+      beginUpload({
+        attempt: attemptRef.current,
+        ownerId: owner.userId,
+        fileName: owner.fileName,
+        projectLabel: owner.projectLabel,
+        startedAt: Date.now(),
+      });
       mutation.mutate({
         input,
         attempt: attemptRef.current,
         metrics: freshMetrics(),
+        owner,
       });
     },
     [mutation],

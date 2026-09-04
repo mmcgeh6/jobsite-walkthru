@@ -1,4 +1,10 @@
-import { useState, useRef, useCallback, useEffect } from "react";
+import {
+  useState,
+  useRef,
+  useCallback,
+  useEffect,
+  useSyncExternalStore,
+} from "react";
 import { useSearchParams } from "wouter";
 import {
   ceilMibLabel,
@@ -14,10 +20,16 @@ import { Progress } from "@/components/ui/progress";
 import { UploadFailurePanel } from "@/components/upload-failure-panel";
 import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
 import {
-  clearHeldKey,
+  acknowledgeUploadOutcome,
+  useUploadActivity,
+} from "@/lib/upload-activity";
+import {
+  getWakeLockHeld,
+  subscribeToWakeLockHeld,
+} from "@/components/upload-lifecycle";
+import {
   keyForSubmission,
   mintKey,
-  keySurvivesFailure,
   readHeldKey,
   submissionSignature,
   writeHeldKey,
@@ -208,7 +220,9 @@ export function Home() {
       // unsendable from this tab for ever: same file, same site, same key, and
       // the server would keep answering with the first job while the screen
       // insisted it was already done.
-      if (currentUser) clearHeldKey(currentUser.id);
+      // The key is spent in the hook now, beside the outcome report, because
+      // this callback only runs for a non-empty body and the server has
+      // answered either way.
       // The upload is stored and queued; the report does not exist yet. Say
       // that, rather than "analysis complete", and say the part that is the
       // whole point: they can leave.
@@ -251,6 +265,46 @@ export function Home() {
     },
   });
   const isUploading = upload.isBusy;
+
+  /**
+   * Did THIS mount start the upload whose outcome is in the store?
+   *
+   * The store is published to unconditionally, so an upload that starts and
+   * finishes with this page on screen lands there too. Without this flag the
+   * project manager would get the live panel and the returning statement at
+   * once, saying the same thing twice. When this mount started it, the live UI
+   * has already spoken and the record is consumed silently.
+   */
+  const startedHereRef = useRef(false);
+
+  const activity = useUploadActivity(currentUser?.id ?? null);
+  const detachedOutcome =
+    activity.status === "settled" && !startedHereRef.current ? activity : null;
+  /**
+   * An upload this page did not start is still going out.
+   *
+   * The case is ordinary: tap How To mid-upload, read it, come back. Before
+   * this the page painted an empty dropzone, which reads as "it cancelled", and
+   * the reasonable next move is to pick the video again and put a second body
+   * on a jobsite uplink beside the first.
+   */
+  const detachedInFlight =
+    activity.status === "uploading" && !startedHereRef.current ? activity : null;
+
+  // Consumed in an EFFECT, never during render. React 19 can finish a render
+  // and reject it before commit when a `useSyncExternalStore` snapshot moves
+  // underneath, which is how this store is read; consuming during render would
+  // retire an outcome nobody ever saw. `auth.tsx` documents the same trap.
+  useEffect(() => {
+    if (activity.status !== "settled") return;
+    acknowledgeUploadOutcome();
+  }, [activity]);
+
+  const wakeLockHeld = useSyncExternalStore(
+    subscribeToWakeLockHeld,
+    getWakeLockHeld,
+    getWakeLockHeld,
+  );
   // Pulled out because the hook returns a fresh object every render, so
   // depending on `upload` itself would rebuild `acceptVideoFile` and the drop
   // handlers on every render and defeat their memoisation entirely. `reset` is
@@ -435,18 +489,13 @@ export function Home() {
   // file, the PM picks the same video for the same jobsite, the signature
   // rebuilds identically, the held key goes out again and earns the same 409,
   // at the cost of the whole upload each time.
-  const failureKind =
-    upload.state.status === "failed" ? upload.state.failure.kind : null;
-  useEffect(() => {
-    if (!failureKind || !currentUser) return;
-    if (!keySurvivesFailure(failureKind)) clearHeldKey(currentUser.id);
-  }, [failureKind, currentUser]);
-
   // The single reason the generate button is disabled, or null when it is
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
   // button with no explanation is the most common way a PM gets stuck on a
   // jobsite with no idea what the app wants from them.
-  const blockedReason = !file
+  const blockedReason = detachedInFlight
+    ? "A walkthrough is still uploading. Wait for it to finish."
+    : !file
     ? "Add a video to continue."
     : !project
       ? "Pick a project, or create one, to continue."
@@ -588,7 +637,11 @@ export function Home() {
   };
 
   const handleGenerate = () => {
-    if (!file || !project) return;
+    // `currentUser` cannot actually be missing here: `RequireAuth` renders this
+    // page only once the probe has answered with a user. It is in the guard
+    // because the upload now carries the owner's id, and a silent no-op is a
+    // better failure than starting an upload nobody owns.
+    if (!file || !project || !currentUser) return;
 
     // Reads `file` and `project` at PRESS time rather than replaying whatever
     // the first attempt captured. The project picker is interactive again the
@@ -620,15 +673,26 @@ export function Home() {
     );
     if (currentUser) writeHeldKey(currentUser.id, minted);
 
-    upload.start({
-      video: file,
-      // Exactly one of the two, matching the API contract. Sending both, or
-      // neither, is a 400.
-      ...(project.kind === "existing"
-        ? { projectId: project.id }
-        : { newProjectName: project.name }),
-      idempotencyKey: minted.key,
-    });
+    upload.start(
+      {
+        video: file,
+        // Exactly one of the two, matching the API contract. Sending both, or
+        // neither, is a 400.
+        ...(project.kind === "existing"
+          ? { projectId: project.id }
+          : { newProjectName: project.name }),
+        idempotencyKey: minted.key,
+      },
+      // Read once, HERE, and carried on the attempt from now on. A callback
+      // that read the signed-in person live could spend one person's key under
+      // another's name; `use-walkthrough-upload.ts` states the trap in full.
+      {
+        userId: currentUser.id,
+        fileName: file.name,
+        projectLabel: project.name,
+      },
+    );
+    startedHereRef.current = true;
   };
 
   return (
@@ -657,6 +721,61 @@ export function Home() {
 
           <Card className="border-2 shadow-none border-primary/20">
             <CardContent className="p-6 md:p-8">
+              {/*
+                ABOVE THE GRID, so it is the first thing read on a phone.
+
+                A project manager who navigated away and came back is here to
+                find out what happened; the answer cannot sit below the
+                dropzone, the picker and the protocol box, which is where the
+                live failure panel lives and is fifth on a stacked layout. It is
+                also a STATEMENT rather than that panel: every control on the
+                panel needs the `File` the remount lost, so Try again would do
+                nothing when pressed, which is the exact defect this screen has
+                already shipped twice.
+
+                `role="status"` rather than moving focus. This page already owns
+                a focus contract through `restoreFocusRef`, and a second thing
+                taking focus on mount gives one render two focus owners.
+              */}
+              {detachedOutcome && (
+                <div
+                  data-testid="detached-upload-outcome"
+                  role="status"
+                  className="mb-6 border-2 border-foreground p-4 space-y-2"
+                >
+                  <p className="text-base font-semibold">
+                    {detachedOutcome.outcome.kind === "accepted"
+                      ? detachedOutcome.outcome.duplicate
+                        ? "Already received while you were away."
+                        : "Upload received while you were away."
+                      : detachedOutcome.outcome.kind === "stopped"
+                        ? "That upload was stopped."
+                        : "That upload did not finish."}
+                  </p>
+                  <p className="text-base">
+                    {detachedOutcome.outcome.kind === "accepted"
+                      ? detachedOutcome.outcome.duplicate
+                        ? "The same walkthrough, so there is no second report."
+                        : "The report is building. See Uploads below."
+                      : "Your walkthrough was not sent. Choose the video again to send it."}
+                  </p>
+                </div>
+              )}
+              {detachedInFlight && (
+                <div
+                  data-testid="detached-upload-in-flight"
+                  role="status"
+                  className="mb-6 border-2 border-foreground p-4 space-y-2"
+                >
+                  <p className="text-base font-semibold">
+                    A walkthrough is still uploading.
+                  </p>
+                  <p className="text-base">
+                    Leave this page open or move around the app, either is fine.
+                    Do not close the tab.
+                  </p>
+                </div>
+              )}
               <div className="grid md:grid-cols-2 gap-8">
                 {/*
                   The left column is a wrapper rather than the dropzone
@@ -1088,6 +1207,31 @@ export function Home() {
                         */
                         <p className="text-base font-semibold">
                           Upload sent. Confirming receipt…
+                        </p>
+                      )}
+
+                      {/*
+                        CLAIMED ONLY WHEN A SENTINEL IS ACTUALLY HELD, and the
+                        flag is derived from the lock rather than from having
+                        asked for one. Several browsers have no wake lock, the
+                        request is refused on a low battery, and the system
+                        takes it back on every page hide. A line promising the
+                        screen will stay on while it will not is worse than no
+                        line.
+
+                        Quieter than the status above it on purpose: muted and
+                        text-sm against the 16px foreground percentage. This is
+                        reassurance, and the percentage is the status. It is
+                        also deliberately kept out of `upload.announcement`,
+                        because the announcement budget is four quarter marks
+                        plus the phase changes and this is not worth one.
+                      */}
+                      {isUploading && wakeLockHeld && (
+                        <p
+                          data-testid="wake-lock-claim"
+                          className="text-sm text-muted-foreground"
+                        >
+                          Your screen will stay on while this uploads.
                         </p>
                       )}
 

@@ -1,0 +1,204 @@
+import { useSyncExternalStore } from "react";
+
+/**
+ * What a walkthrough upload is doing, for the parts of the app that outlive the
+ * screen that started it.
+ *
+ * WHY THIS EXISTS AT ALL. `useWalkthroughUpload` has no unmount cleanup and its
+ * React Query callbacks are hook-level, so an upload SURVIVES an in-app
+ * navigation: the body finishes, the server queues the report, and the outcome
+ * callbacks still run. What does not survive is everything those callbacks
+ * paint, because `home.tsx` is gone and every `setState` lands on a dead
+ * component. So the upload continues and the project manager is told nothing.
+ *
+ * THIS IS NOT A SECOND COPY OF THE STATE MACHINE, and the boundary is worth
+ * stating because it is the thing that would rot. While `home.tsx` is mounted,
+ * the hook's own `UploadState` is what paints; nothing here is read for that.
+ * This store answers only what a freshly mounted component could not know: that
+ * a walkthrough is still going out, and what happened to one whose screen was
+ * not there to hear it.
+ *
+ * Shape copied from `hooks/use-toast.ts`: module state plus a listener array.
+ * That store is why a success toast survives a route change, which is the same
+ * problem, and it is already the pattern in this repo.
+ *
+ * EVERY RECORD CARRIES THE OWNER, captured when the upload starts and never
+ * read live afterwards. `RequireAuth` has no identity boundary, so a session
+ * that changes person re-renders the same mounted tree; `useDraftStash`
+ * documents the same trap at length. A consumer that ignores records belonging
+ * to somebody else cannot show one person's walkthrough to the next person
+ * holding the phone.
+ */
+
+/** How an upload ended, in the terms a returning reader needs. */
+export type SettledOutcome =
+  /** Accepted and queued. `duplicate` means the server recognised a resend. */
+  | { kind: "accepted"; duplicate: boolean }
+  /**
+   * It did not finish. The failure KIND is deliberately not carried: the live
+   * failure panel's controls all need the `File` a remount has lost, so a
+   * returning reader gets a statement and one way forward, not that panel.
+   */
+  | { kind: "failed" }
+  /** The person stopped it on purpose, or picked a different video. */
+  | { kind: "stopped" };
+
+type Started = {
+  /**
+   * The hook's attempt token, so a settle can only retire the attempt it
+   * belongs to.
+   *
+   * `stop()` and `reset()` both bump that token and then abort, and the abort's
+   * `onError` lands afterwards carrying the OLD token. Without this, a stop
+   * during one upload could retire the record of the next one, and a superseded
+   * attempt could clear an in-flight latch that is still true.
+   */
+  attempt: number;
+  ownerId: number;
+  fileName: string;
+  projectLabel: string;
+  startedAt: number;
+};
+
+export type UploadActivity =
+  | { status: "idle" }
+  | (Started & { status: "uploading" })
+  | (Started & { status: "settled"; outcome: SettledOutcome });
+
+const listeners = new Set<() => void>();
+
+/**
+ * One frozen idle value, never a fresh object literal.
+ *
+ * `useSyncExternalStore` throws if `getSnapshot` returns a new reference each
+ * call, and the owner filter below returns idle for somebody else's upload on
+ * every render. A literal there would also make the returned value a new object
+ * every render, which is a dependency-array trap for the next reader.
+ */
+const IDLE: UploadActivity = { status: "idle" };
+
+let activity: UploadActivity = IDLE;
+
+function publish(next: UploadActivity): void {
+  activity = next;
+  listeners.forEach((listener) => listener());
+}
+
+export function subscribeToUploadActivity(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function getUploadActivity(): UploadActivity {
+  return activity;
+}
+
+export function beginUpload(started: Started): void {
+  publish({ ...started, status: "uploading" });
+}
+
+/**
+ * NO PERCENTAGE LIVES HERE, and that is a measured decision rather than an
+ * omission.
+ *
+ * A first cut published every progress sample into this store. The dashboard
+ * subscribes to it, so each sample re-rendered a 1300 line component a second
+ * time, on top of the re-render the hook's own state already causes. The upload
+ * telemetry test caught it: a deterministic clock that reads 1000 per call went
+ * from about fourteen reads across a whole upload to seven hundred and
+ * thirty-one.
+ *
+ * Nothing needs the number. What a project manager coming back to the dashboard
+ * has to know is that a walkthrough is still going out, not how far along it
+ * is, and the screen they left is where the percentage lives. A live figure on
+ * every screen is a real improvement and it is its own card.
+ */
+
+/**
+ * Is anything still going out of this tab?
+ *
+ * THE ONE ANSWER, and the reason it is here rather than derived per caller.
+ * The hook's `isBusy` is component state, so a remount hands the returning
+ * screen a fresh `idle` while the previous attempt is still on the wire. A
+ * guard armed on that is off in exactly the case it exists for: the project
+ * manager comes back mid-upload, taps reload, and nothing asks.
+ */
+export function isUploadInFlight(): boolean {
+  return activity.status === "uploading";
+}
+
+/**
+ * PUBLISHED UNCONDITIONALLY, whether or not a screen was watching.
+ *
+ * An earlier design tried to publish only when nothing was observing the hook,
+ * inferred from a ref set in an effect's cleanup. That proves the closure can
+ * read the ref; it does not prove anything reached the screen, and this repo
+ * already documents React 19 finishing a render and rejecting it before commit
+ * when a `useSyncExternalStore` snapshot moves underneath (`auth.tsx`).
+ * Publishing always and letting a COMMITTED effect acknowledge is the version
+ * that cannot silently lose an outcome.
+ */
+export function settleUpload(attempt: number, outcome: SettledOutcome): void {
+  if (activity.status !== "uploading") return;
+  if (activity.attempt !== attempt) return;
+  const { ownerId, fileName, projectLabel, startedAt } = activity;
+  publish({
+    status: "settled",
+    attempt,
+    ownerId,
+    fileName,
+    projectLabel,
+    startedAt,
+    outcome,
+  });
+}
+
+/**
+ * A screen has shown this outcome, so nothing should show it again.
+ *
+ * Called from an effect, never during render, for the reason above: a render
+ * that is thrown away before commit would otherwise consume an outcome the
+ * project manager never saw.
+ */
+export function acknowledgeUploadOutcome(): void {
+  if (activity.status !== "settled") return;
+  publish(IDLE);
+}
+
+/**
+ * Signing out drops it whatever state it is in.
+ *
+ * The upload itself is not cancelled here: the request carries a session cookie
+ * that is now gone, so it fails on its own, and aborting it would count as an
+ * interrupted body against a measurement that exists to decide something else.
+ * What this stops is the next person on a shared phone being shown it.
+ */
+export function clearUploadActivity(): void {
+  publish(IDLE);
+}
+
+/** The whole store, for a test that needs a clean slate. */
+export function resetUploadActivityForTest(): void {
+  activity = IDLE;
+  listeners.clear();
+}
+
+/**
+ * The activity belonging to `ownerId`, or idle.
+ *
+ * The filter is here rather than at each call site so a consumer cannot forget
+ * it: a record belonging to somebody else must read as nothing at all, not as
+ * an upload this person can act on.
+ */
+export function useUploadActivity(ownerId: number | null): UploadActivity {
+  const current = useSyncExternalStore(
+    subscribeToUploadActivity,
+    getUploadActivity,
+    getUploadActivity,
+  );
+  if (current.status === "idle") return current;
+  if (ownerId === null || current.ownerId !== ownerId) return IDLE;
+  return current;
+}

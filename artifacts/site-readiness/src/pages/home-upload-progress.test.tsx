@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import { Toaster } from "@/components/ui/toaster";
 import {
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
   stubXhr,
   jsonResponse,
@@ -74,7 +74,7 @@ async function startUpload(
 
 /** Render WITHOUT a Toaster on purpose; see the individual tests. */
 function renderBare() {
-  renderWithClient(<Home />);
+  renderSignedIn(<Home />);
 }
 
 async function firstRequest(xhr: XhrStub) {
@@ -313,7 +313,7 @@ describe("when the upload does not get through", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const request = await firstRequest(xhr);
     request.uploadProgress(1000, 10000);
@@ -382,7 +382,7 @@ describe("only one panel at a time", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(
+    renderSignedIn(
       <>
         <Home />
         <Toaster />

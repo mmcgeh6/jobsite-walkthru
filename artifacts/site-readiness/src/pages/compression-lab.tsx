@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Copy, Check, Loader2, Gauge } from "lucide-react";
 import { Layout } from "@/components/layout";
+import { releaseWakeLock, requestWakeLock } from "@/lib/wake-lock";
 import { Button } from "@/components/ui/button";
 import {
   VIDEO_ACCEPT_ATTRIBUTE,
@@ -125,33 +126,6 @@ function probeSupport(): { webCodecs: boolean; secure: boolean } {
     typeof globalThis.VideoEncoder !== "undefined" &&
     typeof globalThis.VideoFrame !== "undefined";
   return { webCodecs, secure };
-}
-
-/**
- * Ask the system to keep the screen awake, and treat failure as normal.
- *
- * A bonus, never the mechanism. The instruction on the page is what actually
- * carries this, because the wake lock is unavailable on several browsers and is
- * released the moment the page is hidden anyway, which is the case it would be
- * needed for.
- */
-async function requestWakeLock(): Promise<{ release: () => void }> {
-  const nav = navigator as Navigator & {
-    wakeLock?: {
-      request(type: "screen"): Promise<{ release(): Promise<void> }>;
-    };
-  };
-  try {
-    if (!nav.wakeLock) return { release: () => {} };
-    const sentinel = await nav.wakeLock.request("screen");
-    return {
-      release: () => {
-        void sentinel.release().catch(() => {});
-      },
-    };
-  } catch {
-    return { release: () => {} };
-  }
 }
 
 /** The real encoder and frame plumbing. The only place this repo touches them. */
@@ -581,7 +555,12 @@ export default function CompressionLab() {
           ].join("\n"),
         });
       } finally {
-        wakeLock.release();
+        // Null when this browser has no wake lock, or refused one. That is an
+        // ordinary answer here, exactly as it was when this page owned the
+        // helper: the instruction on the page is what carries this, never the
+        // lock. `releaseWakeLock` also swallows a rejected release, which the
+        // system produces routinely by taking the lock back on a page hide.
+        if (wakeLock) releaseWakeLock(wakeLock);
         inFlight.current = false;
       }
     },

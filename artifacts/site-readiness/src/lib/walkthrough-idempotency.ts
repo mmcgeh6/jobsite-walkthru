@@ -178,6 +178,25 @@ export function clearHeldKey(userId: number): void {
   safely(() => window.sessionStorage.removeItem(stashKey(userId)), undefined);
 }
 
+/**
+ * Spend the held key only if it is still the one this attempt sent.
+ *
+ * COMPARE AND CLEAR, NEVER CLEAR BLIND, because the spend now happens in the
+ * upload hook's callbacks and those outlive the attempt that registered them.
+ * Two ways a blind clear takes the wrong key. A superseded attempt settles
+ * after the person picked a different video, and clears the key the new attempt
+ * is relying on. And a 401 co-occurs with the tab changing hands, so the id
+ * captured at the start could be used to delete the key of whoever is holding
+ * the phone now, removing their duplicate fence rather than the old one.
+ *
+ * `userId` is the owner captured when the upload STARTED, never read live.
+ */
+export function clearHeldKeyIfMatches(userId: number, key: string): void {
+  const held = readHeldKey(userId);
+  if (!held || held.key !== key) return;
+  clearHeldKey(userId);
+}
+
 /** `crypto.randomUUID` where it exists, and a bounded fallback where it does not. */
 export function mintKey(): string {
   const cryptoRef = globalThis.crypto;

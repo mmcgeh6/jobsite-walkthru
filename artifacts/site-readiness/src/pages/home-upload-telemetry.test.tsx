@@ -3,7 +3,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import {
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
   stubXhr,
   jsonResponse,
@@ -121,7 +121,7 @@ describe("what a finished upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -144,7 +144,7 @@ describe("what a finished upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     // Deterministic clock: every reading is 1000 further on than the last, so a
     // stamp taken later is visibly, arithmetically later.
@@ -184,7 +184,7 @@ describe("what a finished upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -205,7 +205,7 @@ describe("what a finished upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -221,7 +221,7 @@ describe("what a finished upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -238,7 +238,7 @@ describe("what a failed upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -261,7 +261,7 @@ describe("what a failed upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -283,7 +283,7 @@ describe("what a failed upload reports", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user, { project: new RegExp(JOBSITE_NAME, "i") });
     const req = await firstRequest(xhr);
@@ -312,7 +312,7 @@ describe("the outcomes nothing else drives", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -337,7 +337,7 @@ describe("the outcomes nothing else drives", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -365,7 +365,7 @@ describe("the outcomes nothing else drives", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const req = await firstRequest(xhr);
@@ -389,7 +389,7 @@ describe("which attempts report, and with whose numbers", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const first = await firstRequest(xhr);
@@ -427,7 +427,7 @@ describe("which attempts report, and with whose numbers", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     await startUpload(user);
     const first = await firstRequest(xhr);
