@@ -1126,17 +1126,32 @@ export function Home() {
                         (lastAccepted.duplicate ? (
                           <div
                             data-testid="upload-duplicate"
-                            role="status"
                             className="border-2 border-foreground p-4 space-y-1"
                           >
-                            <p className="font-bold text-base">
+                            {/*
+                              NO role="status" here, deliberately. This screen
+                              already has one live region, above, and the hook
+                              announces the same outcome into it. Two polite
+                              regions describing one event read the sentence
+                              twice to a PM using VoiceOver.
+                            */}
+                            <p className="font-bold text-base text-balance">
                               Already received.
                             </p>
-                            <p className="text-base">
+                            <p className="text-base text-pretty">
+                              {/*
+                                NAMES THE CONTROL EXACTLY AS IT IS LABELLED.
+                                The uploads panel renders `label="Retry"`, so
+                                "use Try again" sends the PM hunting for a
+                                button that does not exist under that name.
+                                This screen has already shipped one defect of
+                                exactly this shape, pointing at a list that
+                                would be empty, and live QA is what caught it.
+                              */}
                               {lastAccepted.status === "succeeded"
                                 ? "That walkthrough is already done. The report is in Recent Inspections below."
                                 : lastAccepted.status === "failed"
-                                  ? "The earlier attempt failed. Use Try again in Uploads below."
+                                  ? "The earlier attempt failed. Press Retry on it under Uploads below."
                                   : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
                             </p>
                           </div>

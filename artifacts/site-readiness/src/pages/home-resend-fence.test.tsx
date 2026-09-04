@@ -200,11 +200,34 @@ describe("what the screen says about a replay", () => {
     expect(panel).not.toHaveTextContent(/building/i);
   });
 
-  it("points a failed walkthrough at Try again, so nobody waits for nothing", async () => {
+  it("points a failed walkthrough at Retry, so nobody waits for nothing", async () => {
     const panel = await replayAnswering("failed");
     expect(panel).toHaveTextContent(/earlier attempt failed/i);
-    expect(panel).toHaveTextContent(/try again/i);
+    expect(panel).toHaveTextContent(/press retry/i);
     expect(panel).not.toHaveTextContent(/building/i);
+  });
+
+  it("names that control exactly as the uploads panel labels it", async () => {
+    // A SOURCE RULE, because the two live in different files and nothing else
+    // connects them. The copy above told the PM to "use Try again" while the
+    // uploads panel renders `label="Retry"`, so it pointed at a button that
+    // does not exist under that name. This screen has already shipped one
+    // defect of exactly that shape, sending the PM to a list that would be
+    // empty, and only live QA caught it.
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    // Resolved from the package root, the way the other source rules in this
+    // package do it. `import.meta.url` points into the transformed module under
+    // jsdom, not at the file on disk.
+    const panelSource = readFileSync(
+      resolve(process.cwd(), "src/components/job-status-panel.tsx"),
+      "utf8",
+    );
+    // A positive control on the read itself: a path that resolved to something
+    // unexpected would make the assertion below fail for the wrong reason, and
+    // a `toContain` on an empty string would pass nothing useful.
+    expect(panelSource).toContain("RetryButton");
+    expect(panelSource).toContain('label="Retry"');
   });
 
   it("still says a FRESH upload is building, which is the control", async () => {

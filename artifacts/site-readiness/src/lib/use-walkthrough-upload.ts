@@ -202,6 +202,16 @@ export function useWalkthroughUpload(options: {
     onSuccess: (job, _input, _ctx) => {
       if (inFlightAttemptRef.current !== attemptRef.current) return;
       setState({ status: "idle" });
+      // The ONLY thing a project manager using VoiceOver gets out of this. The
+      // panel that appears is visual; without a sentence here the screen goes
+      // from "Upload sent. Confirming receipt." straight to silence, and the
+      // one fact worth hearing after a resend, that no second report was made,
+      // is never spoken.
+      setAnnouncement(
+        job.duplicate
+          ? "Already received. The same walkthrough, so there is no second report."
+          : "Upload received. The report is building.",
+      );
       onAccepted(job);
     },
     onError: (error) => {
