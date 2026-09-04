@@ -7,6 +7,7 @@ import type * as SentryTypes from "@sentry/node";
 const sentryMock = vi.hoisted(() => ({
   withScope: vi.fn(),
   captureException: vi.fn(),
+  captureMessage: vi.fn(),
   init: vi.fn(),
   setupExpressErrorHandler: vi.fn(),
   onUnhandledRejectionIntegration: vi.fn(() => ({
@@ -20,9 +21,12 @@ afterEach(() => {
   sentryMock.init.mockReset();
 });
 
+import { UPLOAD_REQUEST_TIMEOUT_MS } from "./server-timeouts";
 import {
   captureJobError,
   initSentry,
+  reportWalkthroughReceipt,
+  walkthroughQuarter,
   scrubBreadcrumb,
   scrubEvent,
   scrubTransaction,
@@ -528,5 +532,189 @@ describe("the error tracker is given the host's commit", () => {
     expect(fresh.initSentry()).toBe(true);
     expect(sentryMock.init).toHaveBeenCalledTimes(1);
     expect(sentryMock.init.mock.calls[0][0].release).toBe(`tme-api@${sha}`);
+  });
+});
+
+describe("walkthroughQuarter", () => {
+  it("maps a byte ratio to the quarter it reached, capped at 4", () => {
+    expect(walkthroughQuarter(0, 100)).toBe("0");
+    expect(walkthroughQuarter(24, 100)).toBe("0");
+    expect(walkthroughQuarter(25, 100)).toBe("1");
+    expect(walkthroughQuarter(50, 100)).toBe("2");
+    expect(walkthroughQuarter(99, 100)).toBe("3");
+    expect(walkthroughQuarter(100, 100)).toBe("4");
+    // More than declared can arrive on a chunked body; the tag must not
+    // read "5", which no query would ever ask for.
+    expect(walkthroughQuarter(150, 100)).toBe("4");
+  });
+
+  it("is undefined, so the key is omitted, when the length was not declared", () => {
+    expect(walkthroughQuarter(10, null)).toBeUndefined();
+    expect(walkthroughQuarter(10, 0)).toBeUndefined();
+  });
+});
+
+describe("reportWalkthroughReceipt", () => {
+  beforeEach(() => {
+    sentryMock.captureMessage.mockReset();
+  });
+
+  function lastCall(): {
+    message: string;
+    context: {
+      level?: string;
+      user?: { id: string };
+      tags?: Record<string, string>;
+      extra?: Record<string, unknown>;
+    };
+  } {
+    const call = sentryMock.captureMessage.mock.calls.at(-1);
+    if (!call) throw new Error("captureMessage was never called");
+    return { message: call[0] as string, context: call[1] as never };
+  }
+
+  it("reports a received body with the person, quarter 4 and the counts", () => {
+    reportWalkthroughReceipt({
+      outcome: "received",
+      userId: 7,
+      bytesReceived: 1000,
+      bytesDeclared: 1000,
+      elapsedMs: 240,
+    });
+    const { message, context } = lastCall();
+    expect(message).toBe("walkthrough body received");
+    expect(context.level).toBe("info");
+    expect(context.user).toEqual({ id: "7" });
+    expect(context.tags).toEqual({
+      "walkthrough.outcome": "received",
+      "walkthrough.quarter": "4",
+    });
+    expect(context.extra).toEqual({
+      bytes_received: 1000,
+      bytes_declared: 1000,
+      elapsed_ms: 240,
+    });
+  });
+
+  it("reports a received body with no quarter when the length was not declared", () => {
+    // The count equals the declared length on an untouched body, so 4 falls
+    // out of the ratio; forcing it would hide a proxy that re-chunked the
+    // body, which is what the production verification looks for.
+    reportWalkthroughReceipt({
+      outcome: "received",
+      userId: 7,
+      bytesReceived: 900,
+      bytesDeclared: null,
+      elapsedMs: 5,
+    });
+    expect("walkthrough.quarter" in (lastCall().context.tags ?? {})).toBe(
+      false,
+    );
+    reportWalkthroughReceipt({
+      outcome: "received",
+      userId: 7,
+      bytesReceived: 900,
+      bytesDeclared: 1000,
+      elapsedMs: 5,
+    });
+    expect(lastCall().context.tags?.["walkthrough.quarter"]).toBe("3");
+  });
+
+  it("reports an aborted body with the quarter it reached", () => {
+    reportWalkthroughReceipt({
+      outcome: "aborted",
+      userId: 7,
+      bytesReceived: 600,
+      bytesDeclared: 1000,
+      elapsedMs: 12000,
+    });
+    const { message, context } = lastCall();
+    expect(message).toBe("walkthrough body aborted");
+    expect(context.tags).toEqual({
+      "walkthrough.outcome": "aborted",
+      "walkthrough.quarter": "2",
+    });
+  });
+
+  it("omits the quarter key, not sets it undefined, when the length was not declared", () => {
+    reportWalkthroughReceipt({
+      outcome: "aborted",
+      userId: 7,
+      bytesReceived: 600,
+      bytesDeclared: null,
+      elapsedMs: 5,
+    });
+    const { context } = lastCall();
+    expect("walkthrough.quarter" in (context.tags ?? {})).toBe(false);
+    expect(context.extra?.["bytes_declared"]).toBeNull();
+  });
+
+  it("tags a body the total-request bound ended, and only that", () => {
+    reportWalkthroughReceipt({
+      outcome: "aborted",
+      userId: 7,
+      bytesReceived: 600,
+      bytesDeclared: 1000,
+      elapsedMs: UPLOAD_REQUEST_TIMEOUT_MS,
+    });
+    expect(lastCall().context.tags?.["walkthrough.timed_out"]).toBe("true");
+    reportWalkthroughReceipt({
+      outcome: "aborted",
+      userId: 7,
+      bytesReceived: 600,
+      bytesDeclared: 1000,
+      elapsedMs: UPLOAD_REQUEST_TIMEOUT_MS - 1,
+    });
+    expect("walkthrough.timed_out" in (lastCall().context.tags ?? {})).toBe(
+      false,
+    );
+  });
+
+  it("carries no user key at all when nobody was signed in", () => {
+    reportWalkthroughReceipt({
+      outcome: "aborted",
+      userId: undefined,
+      bytesReceived: 0,
+      bytesDeclared: 1000,
+      elapsedMs: 1,
+    });
+    expect("user" in lastCall().context).toBe(false);
+  });
+
+  it("swallows a monitoring failure", () => {
+    sentryMock.captureMessage.mockImplementation(() => {
+      throw new Error("sdk exploded");
+    });
+    expect(() =>
+      reportWalkthroughReceipt({
+        outcome: "received",
+        userId: 1,
+        bytesReceived: 1,
+        bytesDeclared: 1,
+        elapsedMs: 1,
+      }),
+    ).not.toThrow();
+    expect(sentryMock.captureMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("the request scrub drops the multipart fields an info event would carry", () => {
+    // The Node SDK's requestData integration attaches req.body to every
+    // event, and on this route req.body is multer's parsed text fields, one
+    // of which is a jobsite name. This is the scrub that keeps it out of the
+    // receipt event, and nothing named it before the receipt existed.
+    const event = {
+      message: "walkthrough body received",
+      request: {
+        url: "https://api.example/api/reports/generate",
+        data: { new_project_name: "Baytown Shell" },
+        headers: { cookie: "session=abc" },
+      },
+    } as unknown as SentryTypes.ErrorEvent;
+    const scrubbed = scrubEvent(event);
+    expect(JSON.stringify(scrubbed)).not.toContain("Baytown");
+    expect(JSON.stringify(scrubbed)).not.toContain("session=");
+    expect(scrubbed?.request?.url).toBe(
+      "https://api.example/api/reports/generate",
+    );
   });
 });

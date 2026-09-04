@@ -2,6 +2,7 @@ import type { ErrorRequestHandler } from "express";
 import { MulterError } from "multer";
 import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
+import { noteWalkthroughBodyAborted } from "./walkthrough-body";
 
 // The fileFilter rejects non-video uploads with this exact message, defined at
 // artifacts/api-server/src/routes/reports.ts. The two MUST stay in sync: if that
@@ -68,6 +69,24 @@ export class ClientAbortError extends Error {
  * this would be a way for any client to make a class of server error invisible
  * by hanging up.
  */
+/** The storage failures the disk can raise mid-write. Closed on purpose. */
+const DISK_FAULT_CODES = new Set([
+  "ENOSPC",
+  "EDQUOT",
+  "EIO",
+  "EROFS",
+  "EACCES",
+  "EPERM",
+  "EMFILE",
+  "ENFILE",
+  "ENOENT",
+]);
+
+function isDiskFault(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  return typeof code === "string" && DISK_FAULT_CODES.has(code);
+}
+
 export const tagClientAbort: ErrorRequestHandler = (err, req, _res, next) => {
   if (err instanceof ClientAbortError) {
     next(err);
@@ -103,7 +122,28 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
   // its own: that predicate gates only Sentry (see app.ts), while this line
   // runs for every error either way.
   if (err instanceof ClientAbortError) {
-    req.log.info({ err }, "Client closed the request before it finished");
+    // Counted here because this is the one place every interrupted
+    // walkthrough body passes through, whatever ended it. The same numbers
+    // ride on the log line so the count can be read from the host's logs.
+    // Not counted when the body had already been refused: multer drains a
+    // refused body before it errors, and a client that hangs up during that
+    // drain is re-typed as an abort here. The server refused first, so it
+    // is not an interrupted walkthrough, whatever the quarter reads.
+    //
+    // Nor when the server failed first: a storage error mid-write (a full
+    // disk) carries one of a closed list of codes, and the client hanging up
+    // during the drain that follows is not an interrupted walkthrough. The
+    // list is closed on purpose: a socket reset carries a code too, and an
+    // unknown code must COUNT, because an undercount is the direction in
+    // which the count the decision record reads goes wrong silently.
+    const cause = err.cause;
+    const notTheClient =
+      cause !== undefined && (isClientFaultError(cause) || isDiskFault(cause));
+    const walkthrough = notTheClient ? null : noteWalkthroughBodyAborted(req);
+    req.log.info(
+      { err, ...(walkthrough ?? {}) },
+      "Client closed the request before it finished",
+    );
   } else {
     req.log.error({ err }, "Unhandled error");
   }

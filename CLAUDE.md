@@ -481,6 +481,10 @@ the long entries were 65% of it when the split was made.
 
 - **The vendored `Progress` did not forward its value, so it announced nothing.** [Full entry](docs/GOTCHAS.md#the-vendored-progress-did-not-forward-its-value)
 
+- **Node bounds the time to receive a WHOLE request, body included, and its default is five minutes.** [Full entry](docs/GOTCHAS.md#node-bounds-the-whole-request-at-five-minutes)
+
+- **An interrupted walkthrough is counted at the server, not on the upload screen, and the pair around multer has a fixed placement.** [Full entry](docs/GOTCHAS.md#an-interrupted-walkthrough-is-counted-at-the-server)
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 
@@ -766,8 +770,10 @@ convention going forward rather than reaching for a marker that will not survive
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — architecture decisions and their reasons.
 - [docs/adr/](./docs/adr/) - the deployment architecture record, why
-  `render.yaml` is applied by hand rather than automatically, and how releases,
-  builds and the change record are identified.
+  `render.yaml` is applied by hand rather than automatically, how releases,
+  builds and the change record are identified, and why an interrupted
+  walkthrough upload still restarts from the first byte, with the measurement
+  that decides when that changes.
 - [CHANGELOG.md](./CHANGELOG.md) — what has shipped, generated from commit history.
 
 Both of those are tracked, and that is now enforced rather than assumed:

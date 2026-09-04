@@ -3,15 +3,28 @@ import type { NextFunction, Request, Response } from "express";
 import { MulterError } from "multer";
 import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
 import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
-import { errorHandler, isClientFaultError } from "./error-handler";
+import {
+  ClientAbortError,
+  errorHandler,
+  isClientFaultError,
+} from "./error-handler";
+import { markWalkthroughBody } from "./walkthrough-body";
+import { fakeRequest } from "./walkthrough-body.fake-request";
+
+const receipt = vi.hoisted(() => ({ report: vi.fn() }));
+vi.mock("../lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/observability")>()),
+  reportWalkthroughReceipt: receipt.report,
+}));
 
 function fakeReqRes(headersSent = false) {
   const res = {
     headersSent,
     status: vi.fn().mockReturnThis(),
     json: vi.fn().mockReturnThis(),
+    end: vi.fn(),
   };
-  const req = { log: { error: vi.fn() } };
+  const req = { log: { error: vi.fn(), info: vi.fn() } };
   const next = vi.fn();
   return {
     req: req as unknown as Request,
@@ -117,5 +130,137 @@ describe("errorHandler responses", () => {
     errorHandler(err, req, res, next);
     expect(next).toHaveBeenCalledWith(err);
     expect(resSpies.status).not.toHaveBeenCalled();
+  });
+});
+
+describe("errorHandler on a client abort", () => {
+  it("ends the response and reports nothing on a request that was never a walkthrough", () => {
+    // The fake carries no socket, no headers and no marker: the shape the
+    // handler meets for an abort on any other route. Throwing here would turn
+    // every cancelled request into an unhandled error inside the error
+    // handler, which is the one failure that pages at 2am.
+    receipt.report.mockReset();
+    const { req, res, resSpies, next } = fakeReqRes();
+    errorHandler(
+      new ClientAbortError(new Error("Request aborted")),
+      req,
+      res,
+      next,
+    );
+    expect(resSpies.end).toHaveBeenCalledTimes(1);
+    expect(resSpies.status).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    expect(receipt.report).not.toHaveBeenCalled();
+    expect(
+      (req as unknown as { log: { info: ReturnType<typeof vi.fn> } }).log.info,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports an aborted walkthrough body once, with the counts on the log line", () => {
+    receipt.report.mockReset();
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
+      {
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
+      },
+      9,
+    );
+    markWalkthroughBody(marked, res, () => {});
+    marked.emit("data", Buffer.alloc(300));
+    errorHandler(
+      new ClientAbortError(new Error("Request closed")),
+      marked,
+      res,
+      next,
+    );
+    errorHandler(
+      new ClientAbortError(new Error("Request closed")),
+      marked,
+      res,
+      next,
+    );
+    expect(receipt.report).toHaveBeenCalledTimes(1);
+    expect(receipt.report.mock.calls[0][0]).toMatchObject({
+      outcome: "aborted",
+      userId: 9,
+      bytesReceived: 300,
+      bytesDeclared: 1000,
+    });
+    expect(marked.log.info.mock.calls[0][0]).toMatchObject({
+      bytesReceived: 300,
+      bytesDeclared: 1000,
+    });
+  });
+
+  it("does not count a body the server had already refused", () => {
+    // multer drains a refused body before it errors; a client that hangs up
+    // during the drain is re-typed as an abort with the refusal as its cause.
+    receipt.report.mockReset();
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
+      {
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
+      },
+      9,
+    );
+    markWalkthroughBody(marked, res, () => {});
+    marked.emit("data", Buffer.alloc(900));
+    errorHandler(
+      new ClientAbortError(new MulterError("LIMIT_FILE_SIZE", "video")),
+      marked,
+      res,
+      next,
+    );
+    expect(receipt.report).not.toHaveBeenCalled();
+    expect(marked.log.info).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not count a body the server failed to store", () => {
+    // A full disk mid-write is a system error with a code; the client
+    // hanging up during the drain that follows is not a dropped link.
+    receipt.report.mockReset();
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
+      {
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
+      },
+      9,
+    );
+    markWalkthroughBody(marked, res, () => {});
+    marked.emit("data", Buffer.alloc(500));
+    const enospc = Object.assign(new Error("ENOSPC: no space left on device"), {
+      code: "ENOSPC",
+    });
+    errorHandler(new ClientAbortError(enospc), marked, res, next);
+    expect(receipt.report).not.toHaveBeenCalled();
+  });
+
+  it("counts a body whose socket was reset, which also carries a code", () => {
+    // A link drop can surface as a socket error rather than a bare
+    // "Request aborted"; excluding every coded error would undercount the
+    // one thing the count exists for.
+    receipt.report.mockReset();
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
+      {
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
+      },
+      9,
+    );
+    markWalkthroughBody(marked, res, () => {});
+    marked.emit("data", Buffer.alloc(500));
+    const reset = Object.assign(new Error("read ECONNRESET"), {
+      code: "ECONNRESET",
+    });
+    errorHandler(new ClientAbortError(reset), marked, res, next);
+    expect(receipt.report).toHaveBeenCalledTimes(1);
+    expect(receipt.report.mock.calls[0][0]).toMatchObject({
+      outcome: "aborted",
+      bytesReceived: 500,
+    });
   });
 });

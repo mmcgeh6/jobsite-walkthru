@@ -1,4 +1,12 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import express from "express";
 import http from "node:http";
 import net from "node:net";
@@ -12,6 +20,16 @@ import {
   tagClientAbort,
   errorHandler,
 } from "./error-handler";
+import {
+  markWalkthroughBody,
+  reportWalkthroughBodyReceived,
+} from "./walkthrough-body";
+
+const receipt = vi.hoisted(() => ({ report: vi.fn() }));
+vi.mock("../lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/observability")>()),
+  reportWalkthroughReceipt: receipt.report,
+}));
 
 /**
  * What this file protects: pressing Stop on an upload must not read like a
@@ -109,9 +127,15 @@ describe("a genuinely destroyed upload, through real multer", () => {
       next();
     });
 
-    app.post("/upload", upload.single("video"), (_req, res) => {
-      res.status(202).json({ ok: true });
-    });
+    app.post(
+      "/upload",
+      markWalkthroughBody,
+      upload.single("video"),
+      reportWalkthroughBodyReceived,
+      (_req, res) => {
+        res.status(202).json({ ok: true });
+      },
+    );
 
     app.use(tagClientAbort);
     app.use(errorHandler);
@@ -126,24 +150,110 @@ describe("a genuinely destroyed upload, through real multer", () => {
     fs.rmSync(uploadDir, { recursive: true, force: true });
   });
 
+  afterEach(() => {
+    // A completed upload is stored, as it should be; the leftover check in
+    // the aborted case must not inherit it from a case that failed earlier.
+    for (const f of fs.readdirSync(uploadDir)) {
+      fs.unlinkSync(path.join(uploadDir, f));
+    }
+  });
+
+  const boundary = "----abortprobe";
+  const partHead =
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="video"; filename="w.mov"\r\n` +
+    `Content-Type: video/quicktime\r\n\r\n`;
+  const requestHead = (contentLength: number) =>
+    `POST /upload HTTP/1.1\r\nHost: localhost\r\n` +
+    `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+    `Content-Length: ${contentLength}\r\n\r\n`;
+  /** A complete, well-formed body of one small video part. */
+  const completeBody = () =>
+    Buffer.concat([
+      Buffer.from(partHead),
+      Buffer.alloc(2048, 7),
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+
+  it("counts exactly the body bytes the API consumed before the socket died", async () => {
+    // The instrument the resumable-upload decision reads. Bytes are counted
+    // on the request, not the socket, so this must equal what was written
+    // AFTER the request head and nothing else.
+    receipt.report.mockReset();
+    const sent = Buffer.concat([
+      Buffer.from(partHead),
+      Buffer.alloc(64 * 1024, 1),
+    ]);
+    await new Promise<void>((resolve) => {
+      const socket = net.connect(port, "127.0.0.1", () => {
+        socket.write(requestHead(5_000_000));
+        socket.write(sent);
+        setTimeout(() => {
+          socket.destroy();
+          resolve();
+        }, 60);
+      });
+      socket.on("error", () => resolve());
+    });
+    await vi.waitFor(() => expect(receipt.report).toHaveBeenCalledTimes(1));
+    const reported = receipt.report.mock.calls[0][0];
+    expect(reported).toMatchObject({
+      outcome: "aborted",
+      bytesReceived: sent.length,
+      bytesDeclared: 5_000_000,
+    });
+    expect(typeof reported.elapsedMs).toBe("number");
+  });
+
+  it("attributes the count to the request it belongs to on a reused connection", async () => {
+    // The host's proxy carries many requests over one upstream connection.
+    // A socket-level count would hand the second request the first one's
+    // bytes; the per-request count must not.
+    receipt.report.mockReset();
+    const first = completeBody();
+    const secondPartial = Buffer.concat([
+      Buffer.from(partHead),
+      Buffer.alloc(4096, 2),
+    ]);
+    await new Promise<void>((resolve) => {
+      const socket = net.connect(port, "127.0.0.1", () => {
+        socket.write(requestHead(first.length));
+        socket.write(first);
+        socket.once("data", () => {
+          // The 202 for the first request has arrived; the connection is
+          // still open. Start the second and kill it part way.
+          socket.write(requestHead(9_000_000));
+          socket.write(secondPartial);
+          setTimeout(() => {
+            socket.destroy();
+            resolve();
+          }, 60);
+        });
+      });
+      socket.on("error", () => resolve());
+    });
+    await vi.waitFor(() => expect(receipt.report).toHaveBeenCalledTimes(2));
+    expect(receipt.report.mock.calls[0][0]).toMatchObject({
+      outcome: "received",
+      bytesReceived: first.length,
+      bytesDeclared: first.length,
+    });
+    expect(receipt.report.mock.calls[1][0]).toMatchObject({
+      outcome: "aborted",
+      bytesReceived: secondPartial.length,
+      bytesDeclared: 9_000_000,
+    });
+  });
+
   it("is classified as a client fault, logged as info, and leaves no file behind", async () => {
     seen.length = 0;
-    const boundary = "----abortprobe";
-    const head =
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="video"; filename="w.mov"\r\n` +
-      `Content-Type: video/quicktime\r\n\r\n`;
 
     await new Promise<void>((resolve) => {
       const socket = net.connect(port, "127.0.0.1", () => {
         // A content-length far larger than what will actually be sent, so the
         // server is still reading the body when the socket dies.
-        socket.write(
-          `POST /upload HTTP/1.1\r\nHost: localhost\r\n` +
-            `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
-            `Content-Length: 5000000\r\n\r\n`,
-        );
-        socket.write(head);
+        socket.write(requestHead(5_000_000));
+        socket.write(partHead);
         socket.write(Buffer.alloc(64 * 1024, 1));
         setTimeout(() => {
           socket.destroy();

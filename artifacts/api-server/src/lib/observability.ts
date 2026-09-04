@@ -1,6 +1,7 @@
 import * as Sentry from "@sentry/node";
 import { logger } from "./logger";
 import { sentryRelease } from "./build-info";
+import { UPLOAD_REQUEST_TIMEOUT_MS } from "./server-timeouts";
 
 /**
  * Error monitoring wiring (Sentry, ClickUp 86bba0335; scrub contract v2,
@@ -575,5 +576,100 @@ export function captureJobError(
     });
   } catch {
     // Deliberately swallowed: the caller is already on a failure path.
+  }
+}
+
+/** The quarter count. The trigger query in the decision record depends on it. */
+const QUARTERS = 4;
+type WalkthroughQuarter = "0" | "1" | "2" | "3" | "4";
+
+/**
+ * Which quarter of a declared walkthrough body arrived, as a tag value, or
+ * undefined when the length was not declared so the key is omitted rather
+ * than sent as the string "undefined", which a search would match like any
+ * other. A received body reads 4 because the count equals the declared
+ * length; a received body with no quarter, or one below 4, is the host's
+ * proxy re-chunking or altering the body, which is exactly what the
+ * production verification of the decision record looks for.
+ *
+ * Quarters rather than the byte count because tags are what Sentry indexes
+ * and they are strings: a search can ask for `[1,2,3]`, it cannot ask for
+ * `>= 25%`. The exact counts ride in `extra` for reading.
+ */
+export function walkthroughQuarter(
+  bytesReceived: number,
+  bytesDeclared: number | null,
+): WalkthroughQuarter | undefined {
+  if (bytesDeclared === null || bytesDeclared <= 0) return undefined;
+  const quarter = Math.min(
+    QUARTERS,
+    Math.floor((QUARTERS * bytesReceived) / bytesDeclared),
+  );
+  return String(quarter) as WalkthroughQuarter;
+}
+
+/** What the API saw of one walkthrough body. */
+export type WalkthroughReceipt = {
+  /** `received`: multer finished storing the file. `aborted`: the client went away first. */
+  outcome: "received" | "aborted";
+  /** The signed-in person, when the request carried one. */
+  userId: number | undefined;
+  /** Body bytes the API consumed, in the same unit as `bytesDeclared`. */
+  bytesReceived: number;
+  /** The request's Content-Length, or null when the client did not send one. */
+  bytesDeclared: number | null;
+  /** From the moment the route started reading the body. */
+  elapsedMs: number;
+};
+
+/**
+ * The count that decides whether an interrupted upload is worth resuming.
+ * Why it is taken on the server, and what it cannot see, is in the decision
+ * record on interrupted uploads under docs/adr; the traps that live in this
+ * function are below.
+ *
+ * A CONSTANT MESSAGE, on purpose. The browser SDK enables the Dedupe
+ * integration by default, and there a counter needs `Sentry.parameterize`
+ * to escape it. The Node SDK's default integration list has no Dedupe
+ * (measured in `@sentry/node-core` 10.69.0, `getDefaultIntegrations`), so a
+ * plain string is the honest form; if Dedupe is ever added to `initSentry`,
+ * this counter is what it would silently collapse.
+ *
+ * `user` carries the opaque id and nothing else, and the `user` scrub step
+ * above reduces it to the id even if this ever passes more. The tags are a
+ * closed vocabulary. No filename, no jobsite, no path with an id in it.
+ *
+ * Safe uninitialised and never throws: an upload must not fail, and the
+ * error handler must not throw, because monitoring did.
+ */
+export function reportWalkthroughReceipt(receipt: WalkthroughReceipt): void {
+  try {
+    const quarter = walkthroughQuarter(
+      receipt.bytesReceived,
+      receipt.bytesDeclared,
+    );
+    Sentry.captureMessage(`walkthrough body ${receipt.outcome}`, {
+      level: "info",
+      ...(receipt.userId === undefined
+        ? {}
+        : { user: { id: String(receipt.userId) } }),
+      tags: {
+        "walkthrough.outcome": receipt.outcome,
+        ...(quarter === undefined ? {} : { "walkthrough.quarter": quarter }),
+        // A body the API's own total-request bound ended is the floor being
+        // too high for that site, not the field dropping the link, and a tag
+        // is what a search can exclude; the elapsed time in extra cannot be.
+        ...(receipt.elapsedMs >= UPLOAD_REQUEST_TIMEOUT_MS
+          ? { "walkthrough.timed_out": "true" }
+          : {}),
+      },
+      extra: {
+        bytes_received: receipt.bytesReceived,
+        bytes_declared: receipt.bytesDeclared,
+        elapsed_ms: receipt.elapsedMs,
+      },
+    });
+  } catch (err) {
+    logger.warn({ err }, "monitoring: walkthrough receipt capture failed");
   }
 }

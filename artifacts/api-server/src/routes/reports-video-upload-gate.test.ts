@@ -8,6 +8,16 @@ import path from "path";
 import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
 import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { errorHandler } from "../middlewares/error-handler";
+import {
+  markWalkthroughBody,
+  reportWalkthroughBodyReceived,
+} from "../middlewares/walkthrough-body";
+
+const receipt = vi.hoisted(() => ({ report: vi.fn() }));
+vi.mock("../lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/observability")>()),
+  reportWalkthroughReceipt: receipt.report,
+}));
 
 /**
  * The API half of "the two ends agree".
@@ -154,6 +164,7 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
     const verb = testCase.accept ? "accepts" : "refuses";
     it(`${verb} ${testCase.filename} labelled "${testCase.label}" — ${testCase.why}`, async () => {
       insertedValues.length = 0;
+      receipt.report.mockReset();
       const res = await request(app)
         .post("/generate")
         .field("new_project_name", "Austin Cafe")
@@ -168,6 +179,14 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
         // filename the analysis will later read the extension from.
         expect(res.body).not.toEqual(REJECTION);
         expect(res.status).toBe(202);
+        // The body count fired once the file was stored, through the REAL
+        // route chain, with the whole multipart body against its declared
+        // length. This is the denominator the resumable-upload decision reads.
+        expect(receipt.report).toHaveBeenCalledTimes(1);
+        const reported = receipt.report.mock.calls[0][0];
+        expect(reported.outcome).toBe("received");
+        expect(reported.bytesDeclared).toBeGreaterThan(0);
+        expect(reported.bytesReceived).toBe(reported.bytesDeclared);
         const queued = insertedValues.find((v) => "videoPath" in v);
         expect(queued).toBeDefined();
         expect(queued!.originalFilename).toBe(testCase.filename);
@@ -181,6 +200,11 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
       } else {
         expect(res.status).toBe(400);
         expect(res.body).toEqual(REJECTION);
+        // Refused by the type filter before a file was stored: in neither
+        // count. The decision record's "a refused full body still counts"
+        // is about the HANDLER refusing; multer refusing is not a body that
+        // arrived as a walkthrough.
+        expect(receipt.report).not.toHaveBeenCalled();
       }
     });
   }
@@ -272,14 +296,24 @@ describe("the size limit multer actually enforces", () => {
       };
       next();
     });
-    app.post("/probe", upload.single("video"), (_req, res) => {
-      res.status(200).json({ taken: true });
-    });
+    // The same pair the real route mounts around multer, so the receipt
+    // assertions in the size cases below measure the running chain rather
+    // than an app that could never have called the reporter.
+    app.post(
+      "/probe",
+      markWalkthroughBody,
+      upload.single("video"),
+      reportWalkthroughBodyReceived,
+      (_req, res) => {
+        res.status(200).json({ taken: true });
+      },
+    );
     app.use(errorHandler);
     return app;
   }
 
   it("refuses a file of EXACTLY the limit, which is why the client uses >=", async () => {
+    receipt.report.mockReset();
     const payload = Buffer.alloc(TINY_LIMIT);
     // The payload is pinned to the limit, and that assertion is the test.
     // Without it this case says only "a big file fails", which is true of any
@@ -295,6 +329,8 @@ describe("the size limit multer actually enforces", () => {
       });
 
     expect(res.status).toBe(400);
+    // Oversized and refused by multer: not a received walkthrough either.
+    expect(receipt.report).not.toHaveBeenCalled();
     // Identity with the shared constant, not a shape match. `/upload limit$/`
     // is satisfied by the PHOTO refusal too, so it would pass against a handler
     // that answered the wrong one, and it would pass against a retyped copy
@@ -303,6 +339,7 @@ describe("the size limit multer actually enforces", () => {
   });
 
   it("takes a file one byte under the limit", async () => {
+    receipt.report.mockReset();
     const underByOne = Buffer.alloc(TINY_LIMIT - 1);
     expect(underByOne.length).toBe(TINY_LIMIT - 1);
 
@@ -314,6 +351,10 @@ describe("the size limit multer actually enforces", () => {
       });
 
     expect(res.status).toBe(200);
+    // The positive control for the exact-limit case above: through the same
+    // chain, a stored file is a received body.
+    expect(receipt.report).toHaveBeenCalledTimes(1);
+    expect(receipt.report.mock.calls[0][0].outcome).toBe("received");
     expect(res.body).toEqual({ taken: true });
   });
 });

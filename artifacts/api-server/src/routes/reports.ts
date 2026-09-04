@@ -45,6 +45,10 @@ import {
   validateQuery,
   readValidatedQuery,
 } from "../middlewares/validate-query";
+import {
+  markWalkthroughBody,
+  reportWalkthroughBodyReceived,
+} from "../middlewares/walkthrough-body";
 import { alias } from "drizzle-orm/pg-core";
 import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
@@ -422,7 +426,12 @@ router.get(
 // POST /api/reports/generate
 router.post(
   "/generate",
+  // The pair around multer is the walkthrough body count: the mark must be
+  // the last thing before the body is read and the receipt the first thing
+  // after it is stored. See walkthrough-body.ts for why the order is fixed.
+  markWalkthroughBody,
   upload.single("video"),
+  reportWalkthroughBodyReceived,
   async (req: Request, res: Response) => {
     const videoFile = req.file;
     if (!videoFile) {
