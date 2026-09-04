@@ -26,6 +26,7 @@ vi.mock("@sentry/react", () => sentryMock);
 import {
   initSentry,
   reportUploadOutcome,
+  stripAttributeValues,
   scrubBreadcrumb,
   scrubEvent,
   scrubTransaction,
@@ -554,5 +555,45 @@ describe("what makes Dedupe present in production", () => {
     >;
     expect("integrations" in options).toBe(false);
     expect("defaultIntegrations" in options).toBe(false);
+  });
+});
+
+describe("a DOM breadcrumb's selector carries attribute VALUES", () => {
+  // Found by review and reproduced against a real client before being fixed:
+  // clicking the file card recorded `p[title="<the filename>"]`, because the
+  // picker puts the name in a `title` for its truncated label. Every event this
+  // app sends carries its breadcrumbs, so the upload telemetry's promise not to
+  // name a file was false through a path with nothing to do with the upload.
+  it("drops the value and keeps the attribute name", () => {
+    expect(
+      scrubBreadcrumb({
+        category: "ui.click",
+        message: 'body > div > p[title="jobsite-walkthrough.mp4"]',
+      }).message,
+    ).toBe("body > div > p[title]");
+  });
+
+  it("strips every attribute on a selector, not just the first", () => {
+    expect(
+      stripAttributeValues('input[name="q"][placeholder="Perry\'s yard"]'),
+    ).toBe("input[name][placeholder]");
+  });
+
+  it("leaves a selector with no attribute value alone", () => {
+    // The positive control for the guard: it must not eat ordinary selectors,
+    // which are the whole value of a click trail.
+    expect(stripAttributeValues("body > div#root > button.primary")).toBe(
+      "body > div#root > button.primary",
+    );
+  });
+
+  it("still strips URLs in the same message", () => {
+    // Both scrubs run on a breadcrumb message and the new one must not have
+    // displaced the old.
+    expect(
+      scrubBreadcrumb({
+        message: 'GET /api/reports?token=secret p[alt="x.mp4"]',
+      }).message,
+    ).toBe("GET /api/reports p[alt]");
   });
 });

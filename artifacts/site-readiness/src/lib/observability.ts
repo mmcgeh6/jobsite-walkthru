@@ -239,6 +239,27 @@ function scrubTraceContext(event: Sentry.Event): void {
   scrubUrlData(data);
 }
 
+// A ui.click or ui.input breadcrumb's message is a CSS selector the SDK builds
+// from the element, and it INCLUDES attribute values: clicking the file card
+// records `p[title="whatever-the-pm-filmed.mp4"]`, because the picker puts the
+// filename in a `title` for the truncated label. Attribute values are wherever a
+// component happened to bind user data, so the value dies and the attribute NAME
+// survives, which is the half that helps somebody read the trail. Found by
+// review, reproduced against a real client rather than argued: the breadcrumb
+// came back carrying the filename, and every event this app sends carries its
+// breadcrumbs, so the upload telemetry's promise not to name a file was false
+// through a path that has nothing to do with the upload.
+//
+// Anchored inside brackets and non-greedy so a selector with several attributes
+// loses each value separately, and so a stray quote in prose cannot swallow the
+// rest of a line.
+const SELECTOR_ATTRIBUTE_VALUE = /\[([^\]\s=]+)=("[^"]*"|'[^']*'|[^\]]*)\]/g;
+
+export function stripAttributeValues(text: string): string {
+  if (!text.includes("[")) return text;
+  return text.replace(SELECTOR_ATTRIBUTE_VALUE, "[$1]");
+}
+
 function scrubBreadcrumbInner(
   breadcrumb: Sentry.Breadcrumb,
 ): Sentry.Breadcrumb {
@@ -253,7 +274,9 @@ function scrubBreadcrumbInner(
     scrubUrlData(data);
   }
   if (typeof breadcrumb.message === "string") {
-    breadcrumb.message = stripUrlsInText(breadcrumb.message);
+    breadcrumb.message = stripAttributeValues(
+      stripUrlsInText(breadcrumb.message),
+    );
   }
   return breadcrumb;
 }

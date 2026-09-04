@@ -11,6 +11,7 @@ import {
   type XhrStub,
 } from "@/test/utils";
 import { reportUploadOutcome } from "@/lib/observability";
+import { freshMetrics, reportOnce } from "@/lib/use-walkthrough-upload";
 import type { UploadOutcome } from "@/lib/observability";
 
 /**
@@ -155,6 +156,26 @@ describe("what a finished upload reports", () => {
     expect(event.elapsedMs).toBeGreaterThanOrEqual(event.bodySentMs as number);
   });
 
+  it("leaves the body clock unset when the body never finished", async () => {
+    // The discriminating half. Asserting only that `body_sent_ms` is a number
+    // on the happy path passes against an implementation that stamps both
+    // clocks at settlement, which is exactly the version that cannot tell a
+    // slow link from a slow server.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadProgress(3000, 10000);
+    req.failTransport();
+
+    const event = await outcome(1);
+    expect(event.bodySentMs).toBeNull();
+    expect(event.elapsedMs).toBeGreaterThan(0);
+  });
+
   it("marks a replayed report as a duplicate rather than a second submission", async () => {
     stubAll();
     const xhr = stubXhr();
@@ -167,6 +188,7 @@ describe("what a finished upload reports", () => {
     req.respond(202, { job_id: 1, status: "queued", duplicate: true });
 
     expect((await outcome(1)).duplicate).toBe(true);
+    expect(reported).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -188,6 +210,7 @@ describe("what a failed upload reports", () => {
     expect(event.bytesSent).toBe(6200);
     expect(event.percent).toBe(62);
     expect(event.bodyFullySent).toBe(false);
+    expect(reported).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the HTTP status, which the failure kind throws away", async () => {
@@ -207,6 +230,7 @@ describe("what a failed upload reports", () => {
     const event = await outcome(1);
     expect(event.failure).toBe("refused");
     expect(event.status).toBe(500);
+    expect(reported).toHaveBeenCalledTimes(1);
   });
 
   it("never carries the jobsite name, which rides on the refusal sentence", async () => {
@@ -232,6 +256,7 @@ describe("what a failed upload reports", () => {
     const serialized = JSON.stringify(event);
     expect(serialized).not.toContain(JOBSITE_NAME);
     expect(serialized).not.toContain(VIDEO_NAME);
+    expect(reported).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -267,17 +292,58 @@ describe("which attempts report, and with whose numbers", () => {
     // A stop is not a failure, and counting it would make the failure count a
     // measure of how often somebody changed their mind. It is also the reason
     // the count is only ever a floor.
+    //
+    // THE STOPPED PANEL IS NOT THE SYNCHRONISATION POINT, and an earlier
+    // version of this test used it. `stop()` paints that panel synchronously,
+    // before the transport's abort has been delivered and long before React
+    // Query has run a callback, so asserting the absence there is asserting it
+    // at t=0: it would pass against an implementation that reports every stop.
+    // A second upload driven all the way to a success is the wait, and the one
+    // event that arrives is the positive control proving the instrument was
+    // live the whole time.
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
     renderWithClient(<Home />);
 
     await startUpload(user);
-    const req = await firstRequest(xhr);
-    req.uploadProgress(3000, 10000);
+    const first = await firstRequest(xhr);
+    first.uploadProgress(3000, 10000);
     await user.click(screen.getByRole("button", { name: /stop upload/i }));
-
     await screen.findByTestId("upload-stopped");
-    expect(reported).not.toHaveBeenCalled();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: /generate report|uploading|finishing/i,
+      }),
+    );
+    await waitFor(() => expect(xhr.instances.length).toBe(2));
+    xhr.last().uploadComplete();
+    xhr.last().respond(202, { job_id: 2, status: "queued" });
+
+    const only = await outcome(1);
+    expect(only.outcome).toBe("succeeded");
+    expect(reported).toHaveBeenCalledTimes(1);
+  });
+
+  it("books one attempt once, even if the success handler throws", async () => {
+    // React Query turns a throw from `onSuccess` into a mutation failure and
+    // then runs `onError`, so without the latch one accepted upload would be
+    // counted as both a success and a failure. That path cannot be produced
+    // through this screen, so the latch itself is driven directly.
+    const metrics = freshMetrics();
+    const shared = {
+      bytesSent: 1,
+      bytesTotal: 1,
+      percent: 100,
+      elapsedMs: 1,
+      bodySentMs: 1,
+      bodyFullySent: true,
+    };
+    reportOnce(metrics, { ...shared, outcome: "succeeded" });
+    reportOnce(metrics, { ...shared, outcome: "failed", failure: "refused" });
+
+    expect(reported).toHaveBeenCalledTimes(1);
+    expect((await outcome(1)).outcome).toBe("succeeded");
   });
 });

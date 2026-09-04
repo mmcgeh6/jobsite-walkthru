@@ -8,7 +8,7 @@ import {
   UploadTransportError,
   type WalkthroughUploadInput,
 } from "./upload-walkthrough";
-import { reportUploadOutcome } from "./observability";
+import { reportUploadOutcome, type UploadOutcome } from "./observability";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -143,13 +143,20 @@ export function announcementBand(percent: number | null): number | null {
  * variables back to `onSuccess` and `onError`, so hanging the numbers there
  * makes every callback read the attempt that actually settled.
  */
-type UploadMetrics = {
+export type UploadMetrics = {
   startedAt: number;
   bytesSent: number;
   bytesTotal: number | null;
   percent: number | null;
   bodySentMs: number | null;
   bodyFullySent: boolean;
+  /**
+   * One attempt, one event. React Query treats a THROW from `onSuccess` as a
+   * mutation failure and then runs `onError`, so an `onAccepted` that raised
+   * would book the same upload as both a success and a failure, which is worse
+   * for a counter than either result alone. Raised by cross-model review.
+   */
+  reported: boolean;
 };
 
 type UploadAttempt = {
@@ -166,7 +173,7 @@ function now(): number {
   return performance.now();
 }
 
-function freshMetrics(): UploadMetrics {
+export function freshMetrics(): UploadMetrics {
   return {
     startedAt: now(),
     bytesSent: 0,
@@ -174,6 +181,7 @@ function freshMetrics(): UploadMetrics {
     percent: null,
     bodySentMs: null,
     bodyFullySent: false,
+    reported: false,
   };
 }
 
@@ -182,6 +190,21 @@ function freshMetrics(): UploadMetrics {
  * cross over: it is an origin on this device's clock, and what the instrument
  * wants is the duration.
  */
+/**
+ * Exported so a test can drive it, the way `percentOf` and `announcementBand`
+ * are. The path that reaches the second call, an `onAccepted` that throws and
+ * is turned into an `onError` by React Query, cannot be produced through the
+ * screen's own harness, so the latch is measured here instead of pretended at.
+ */
+export function reportOnce(
+  metrics: UploadMetrics,
+  outcome: UploadOutcome,
+): void {
+  if (metrics.reported) return;
+  metrics.reported = true;
+  reportUploadOutcome(outcome);
+}
+
 function measured(metrics: UploadMetrics) {
   return {
     bytesSent: metrics.bytesSent,
@@ -270,10 +293,14 @@ export function useWalkthroughUpload(options: {
       // still created a real report, and dropping it would leave the failure
       // count divided by a denominator that is missing exactly the successes
       // nobody watched.
-      reportUploadOutcome({
+      reportOnce(metrics, {
         ...measured(metrics),
         outcome: "succeeded",
-        duplicate: job.duplicate,
+        // Optional-chained because a 2xx with an empty or null body parses to
+        // null and is cast to this type by the transport. Reading through it
+        // would throw here, and a throw in `onSuccess` becomes an `onError`,
+        // recording a genuinely accepted upload as a failure.
+        duplicate: (job as ReportJobAccepted | null)?.duplicate,
       });
       if (attempt !== attemptRef.current) return;
       setState({ status: "idle" });
@@ -313,7 +340,7 @@ export function useWalkthroughUpload(options: {
         return;
       }
       const failure = classify(error, metrics.bodyFullySent);
-      reportUploadOutcome({
+      reportOnce(metrics, {
         ...measured(metrics),
         outcome: "failed",
         failure: failure.kind,

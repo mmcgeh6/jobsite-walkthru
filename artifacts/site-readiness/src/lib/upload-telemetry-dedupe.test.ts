@@ -83,7 +83,14 @@ const OUTCOME = {
 };
 
 afterEach(async () => {
+  // `close` disables the client and does NOT clear the scopes, so breadcrumbs
+  // and tags from one test would ride along on the next test's event in this
+  // same worker. That matters more here than anywhere else in the suite:
+  // breadcrumbs are exactly the channel a filename was found leaking through.
   await Sentry.close(0);
+  Sentry.getCurrentScope().clear();
+  Sentry.getIsolationScope().clear();
+  Sentry.getGlobalScope().clear();
 });
 
 describe("upload telemetry against a real Sentry client", () => {
