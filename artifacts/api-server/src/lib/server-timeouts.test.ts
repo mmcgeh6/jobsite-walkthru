@@ -7,13 +7,20 @@ import { MAX_WALKTHROUGH_BYTES } from "@workspace/video-upload";
 import {
   MIN_UPLOAD_BITS_PER_SECOND,
   UPLOAD_REQUEST_TIMEOUT_MS,
+  UPLOAD_TIMEOUT_MARGIN_MS,
   startServer,
 } from "./server-timeouts";
 
 describe("the total-request bound", () => {
   it("lets a full-size walkthrough arrive over the floor link, and exceeds the headers bound", async () => {
     const seconds = (MAX_WALKTHROUGH_BYTES * 8) / MIN_UPLOAD_BITS_PER_SECOND;
-    expect(UPLOAD_REQUEST_TIMEOUT_MS).toBeGreaterThanOrEqual(seconds * 1000);
+    // Strictly above the transfer time: the framing around the video and
+    // the check interval both land on top of it.
+    expect(UPLOAD_REQUEST_TIMEOUT_MS).toBeGreaterThan(seconds * 1000);
+    expect(UPLOAD_REQUEST_TIMEOUT_MS - seconds * 1000).toBeGreaterThanOrEqual(
+      UPLOAD_TIMEOUT_MARGIN_MS,
+    );
+    expect(UPLOAD_TIMEOUT_MARGIN_MS).toBeGreaterThanOrEqual(30_000);
     // Node's default was the defect: five minutes for a body that can need
     // fourteen. The bound must be well above it, not merely different.
     expect(UPLOAD_REQUEST_TIMEOUT_MS).toBeGreaterThan(300_000 * 2);

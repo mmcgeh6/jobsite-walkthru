@@ -24,6 +24,19 @@ afterEach(() => {
 });
 
 describe("markWalkthroughBody", () => {
+  it("accepts a quoted boundary and a bare one", () => {
+    for (const type of [
+      'multipart/form-data; boundary="abc def"',
+      "multipart/form-data; boundary=----x; charset=utf-8",
+    ]) {
+      const req = fakeRequest({ "content-type": type });
+      const next = vi.fn();
+      markWalkthroughBody(req, res, next);
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(req.walkthroughBody).toBeDefined();
+    }
+  });
+
   it("counts every body chunk that arrives after the mark, in bytes", () => {
     const req = fakeRequest();
     const next = vi.fn();
@@ -37,7 +50,12 @@ describe("markWalkthroughBody", () => {
   it("answers 400 before multer for multipart that is not a form, or has no boundary", () => {
     // busboy throws on both, which used to reach the generic 500 with the
     // body unread until the total-request bound.
-    for (const type of ["multipart/mixed; boundary=x", "multipart/form-data"]) {
+    for (const type of [
+      "multipart/mixed; boundary=x",
+      "multipart/form-data",
+      "multipart/form-data; boundary=",
+      "multipart/form-data; boundary=;",
+    ]) {
       const req = fakeRequest({ "content-type": type });
       const status = vi.fn().mockReturnThis();
       const json = vi.fn();

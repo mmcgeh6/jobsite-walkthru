@@ -8,6 +8,10 @@ import path from "path";
 import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
 import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { errorHandler } from "../middlewares/error-handler";
+import {
+  markWalkthroughBody,
+  reportWalkthroughBodyReceived,
+} from "../middlewares/walkthrough-body";
 
 const receipt = vi.hoisted(() => ({ report: vi.fn() }));
 vi.mock("../lib/observability", async (importOriginal) => ({
@@ -292,9 +296,18 @@ describe("the size limit multer actually enforces", () => {
       };
       next();
     });
-    app.post("/probe", upload.single("video"), (_req, res) => {
-      res.status(200).json({ taken: true });
-    });
+    // The same pair the real route mounts around multer, so the receipt
+    // assertions in the size cases below measure the running chain rather
+    // than an app that could never have called the reporter.
+    app.post(
+      "/probe",
+      markWalkthroughBody,
+      upload.single("video"),
+      reportWalkthroughBodyReceived,
+      (_req, res) => {
+        res.status(200).json({ taken: true });
+      },
+    );
     app.use(errorHandler);
     return app;
   }
@@ -326,6 +339,7 @@ describe("the size limit multer actually enforces", () => {
   });
 
   it("takes a file one byte under the limit", async () => {
+    receipt.report.mockReset();
     const underByOne = Buffer.alloc(TINY_LIMIT - 1);
     expect(underByOne.length).toBe(TINY_LIMIT - 1);
 
@@ -337,6 +351,10 @@ describe("the size limit multer actually enforces", () => {
       });
 
     expect(res.status).toBe(200);
+    // The positive control for the exact-limit case above: through the same
+    // chain, a stored file is a received body.
+    expect(receipt.report).toHaveBeenCalledTimes(1);
+    expect(receipt.report.mock.calls[0][0].outcome).toBe("received");
     expect(res.body).toEqual({ taken: true });
   });
 });

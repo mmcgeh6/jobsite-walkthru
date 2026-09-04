@@ -184,12 +184,12 @@ What the instrument cannot see, so a reader does not mistake a zero:
   each one as the field dropping the link; the production uploads on record
   all finished well inside five minutes, so it has not been seen there. The
   API now sets that bound from the upload cap and a 2 Mbit/s floor, so a
-  full-size walkthrough has 35 minutes to arrive, and a body that bound
+  full-size walkthrough has about 36 minutes to arrive, and a body that bound
   ends is tagged `walkthrough.timed_out` so the query below can exclude it:
   a cluster of those is the floor being too high for the site. The bound is
   process-wide, so every route's body has the same window, including the
   unauthenticated ones; a client trickling a small body can now hold a
-  connection for 35 minutes instead of 5, which is accepted for a tool with
+  connection for about 36 minutes instead of 5, which is accepted for a tool with
   one client behind a proxy and is written here so it is not rediscovered.
   Whether the proxy carries its own ceiling, or buffers bodies, is what the
   production check below measures.

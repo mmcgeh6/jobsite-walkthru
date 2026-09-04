@@ -25,9 +25,16 @@ import { MAX_WALKTHROUGH_BYTES } from "@workspace/video-upload";
  */
 export const MIN_UPLOAD_BITS_PER_SECOND = 2_000_000;
 
-export const UPLOAD_REQUEST_TIMEOUT_MS = Math.ceil(
-  (MAX_WALKTHROUGH_BYTES * 8 * 1000) / MIN_UPLOAD_BITS_PER_SECOND,
-);
+/**
+ * On top of the transfer time: the multipart framing and the text fields
+ * around the video, and Node's 30 second check interval, which can fire up
+ * to a full interval late, never early. A minute covers both with room.
+ */
+export const UPLOAD_TIMEOUT_MARGIN_MS = 60_000;
+
+export const UPLOAD_REQUEST_TIMEOUT_MS =
+  Math.ceil((MAX_WALKTHROUGH_BYTES * 8 * 1000) / MIN_UPLOAD_BITS_PER_SECOND) +
+  UPLOAD_TIMEOUT_MARGIN_MS;
 
 /**
  * The only way this API listens. The bound is applied inside the call that

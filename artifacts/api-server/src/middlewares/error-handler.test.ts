@@ -237,4 +237,30 @@ describe("errorHandler on a client abort", () => {
     errorHandler(new ClientAbortError(enospc), marked, res, next);
     expect(receipt.report).not.toHaveBeenCalled();
   });
+
+  it("counts a body whose socket was reset, which also carries a code", () => {
+    // A link drop can surface as a socket error rather than a bare
+    // "Request aborted"; excluding every coded error would undercount the
+    // one thing the count exists for.
+    receipt.report.mockReset();
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
+      {
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
+      },
+      9,
+    );
+    markWalkthroughBody(marked, res, () => {});
+    marked.emit("data", Buffer.alloc(500));
+    const reset = Object.assign(new Error("read ECONNRESET"), {
+      code: "ECONNRESET",
+    });
+    errorHandler(new ClientAbortError(reset), marked, res, next);
+    expect(receipt.report).toHaveBeenCalledTimes(1);
+    expect(receipt.report.mock.calls[0][0]).toMatchObject({
+      outcome: "aborted",
+      bytesReceived: 500,
+    });
+  });
 });

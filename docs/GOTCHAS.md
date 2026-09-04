@@ -1886,7 +1886,7 @@ walkthrough on a link under about 14 Mbit/s, silently; every production
 upload on record finished well inside five minutes, so it was never seen.
 `artifacts/api-server/src/lib/server-timeouts.ts` now owns the listen:
 `startServer` applies a bound derived from the upload cap and a 2 Mbit/s
-floor (35 minutes for the cap) inside the call that creates the server, so
+floor (about 36 minutes for the cap, a minute of it margin) inside the call that creates the server, so
 `index.ts` cannot listen without it, and `server-timeouts.test.ts` pins the
 value on a real server plus, with comments stripped, that `index.ts` calls
 nothing else. The 15 minute `res.setTimeout` in `app.ts` is the socket IDLE

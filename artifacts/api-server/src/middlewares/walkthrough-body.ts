@@ -63,7 +63,11 @@ export const markWalkthroughBody: RequestHandler = (req, res, next) => {
     next();
     return;
   }
-  if (!/;\s*boundary=/i.test(req.headers["content-type"] ?? "")) {
+  if (
+    !/;\s*boundary=(?:"[^"]+"|[^;\s"]+)/i.test(
+      req.headers["content-type"] ?? "",
+    )
+  ) {
     res.status(400).json({ error: NOT_A_FORM_UPLOAD });
     return;
   }
