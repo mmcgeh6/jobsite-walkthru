@@ -33,13 +33,36 @@ export function UploadFailurePanel({
 }) {
   const uncertain = failure.kind === "receipt-unknown";
   const noteId = useId();
-  // A CONFIRM STEP ON THIS BRANCH ONLY, and it is the only fence there is.
-  // Sending again here may produce a second analysis and a second report into
-  // the general contractor's Dropbox, and the API cannot dismiss a queued job,
-  // so there is no undo. A server-side idempotency key is the real fix and is
-  // its own card; until it lands, the second tap is what stands between a
-  // mistaken thumb and a duplicate the client sees.
+  // A CONFIRM STEP ON THIS BRANCH ONLY. It used to be the only fence there was;
+  // the server now refuses to queue a second report for a key it has already
+  // accepted, so an identical resend is safe by construction rather than by
+  // warning.
+  //
+  // IT STAYS ANYWAY, and not out of caution. The key is minted per submission,
+  // so it changes when the JOBSITE changes, and that is deliberate: a PM who
+  // notices the wrong site after a failure and corrects it must get the site
+  // they can see. So a resend after a correction really does create a second
+  // job, correctly, and no server can tell that apart from a mistaken thumb.
+  // The second tap is where the person does. It is also what covers the case
+  // where the key has been freed: dismissing the failed job, retrying it, or
+  // deleting its report all remove the row the fence lives on.
+  //
+  // What changed is what the two taps SAY. Copy written honestly when there was
+  // no fence became false the moment there was one, and false in the expensive
+  // direction: it taught the PM that the recovery button was dangerous, so they
+  // would stand on a jobsite not pressing the one control that helps.
   const [confirming, setConfirming] = useState(false);
+
+  // DISARMED WHEN THE JOBSITE CHANGES, and this is a real defect rather than
+  // tidiness. The project picker stays interactive while this panel is up, and
+  // the confirming note points at the jobsite by name, which is exactly what
+  // sends a PM's eye to the picker. Arming on "send to A", then changing to B,
+  // then tapping again spends A's confirmation on B: the second decision gets
+  // one tap and a sentence that was written about the first. The panel is
+  // rendered without a `key`, so nothing else resets this.
+  useEffect(() => {
+    setConfirming(false);
+  }, [projectLabel]);
 
   // The uncertain branch tells the PM to check Uploads, so the list
   // it points at is refreshed as this mounts. The panel below only polls while
@@ -110,8 +133,9 @@ export function UploadFailurePanel({
                 The whole video was sent, but we did not hear back.
               </p>
               <p className="text-base">
-                It may already have been received. Check Uploads below before
-                sending it again, or the contractor gets two reports.
+                It may already have been received. Check Uploads below. Sending
+                the same walkthrough to the same jobsite again will not create a
+                second report.
               </p>
             </>
           )}
@@ -120,6 +144,23 @@ export function UploadFailurePanel({
             <>
               <p className="font-bold text-base">
                 The upload was not accepted.
+              </p>
+              <p className="text-base break-words">{failure.message}</p>
+            </>
+          )}
+
+          {failure.kind === "jobsite-conflict" && (
+            <>
+              {/*
+                NO Try Again on this branch, which is the whole reason it is a
+                branch. The refusal is a function of the request, so repeating
+                the request repeats the refusal, after sending the entire video
+                again to find out. The server's sentence names the jobsite this
+                walkthrough is already filed against and says to choose the
+                video again, which is the one action that resolves it.
+              */}
+              <p className="font-bold text-base">
+                This walkthrough is already filed somewhere else.
               </p>
               <p className="text-base break-words">{failure.message}</p>
             </>
@@ -153,7 +194,8 @@ export function UploadFailurePanel({
         </div>
 
         {failure.kind !== "unauthorized" &&
-          failure.kind !== "file-unavailable" && (
+          failure.kind !== "file-unavailable" &&
+          failure.kind !== "jobsite-conflict" && (
             <>
               {projectLabel && (
                 <p className="text-sm font-mono break-words">
@@ -188,15 +230,29 @@ export function UploadFailurePanel({
                   flow, and it is a moment the copy would have created.
                 */}
                 <p id={noteId} className="text-sm">
+                  {/*
+                    BOTH FACTS, because the second tap is the moment the PM
+                    commits to the minutes. The confirming branch used to
+                    replace "starts from the beginning" with the duplicate
+                    warning, so the one time the cost was certain was the one
+                    time it went unsaid.
+                  */}
                   {uncertain && confirming
-                    ? "This may create a second report. Check Uploads below first."
+                    ? "Sends the whole video again from the beginning. No second report, unless you already pressed Retry or Dismiss on this upload below."
                     : "Sending again starts from the beginning."}
                 </p>
               </div>
             </>
           )}
 
-        {failure.kind === "file-unavailable" && (
+        {/*
+          The same control for both, because both are resolved by the same act
+          and by no other: the phone could not read this file, or the server has
+          this walkthrough filed against another jobsite. Picking the video
+          again re-reads it AND mints a new key.
+        */}
+        {(failure.kind === "file-unavailable" ||
+          failure.kind === "jobsite-conflict") && (
           <Button
             type="button"
             variant="default"

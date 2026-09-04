@@ -50,6 +50,7 @@ import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
 import { parsePathId } from "../lib/route-params";
 import { MAX_PROJECT_NAME_LENGTH } from "../lib/project-name";
+import { isValidIdempotencyKey } from "../lib/idempotency-key";
 import { DB_NOW_NAIVE } from "@workspace/db/schema";
 import {
   isAcceptableVideoUpload,
@@ -466,15 +467,36 @@ router.post(
       typeof value === "string" ? value : undefined;
     const rawProjectId = readField(req.body.project_id);
     const rawNewProjectName = readField(req.body.new_project_name);
+    const rawIdempotencyKey = readField(req.body.idempotency_key);
 
     if (
       (req.body.project_id !== undefined && rawProjectId === undefined) ||
       (req.body.new_project_name !== undefined &&
-        rawNewProjectName === undefined)
+        rawNewProjectName === undefined) ||
+      (req.body.idempotency_key !== undefined &&
+        rawIdempotencyKey === undefined)
     ) {
       reject(
         400,
-        "project_id and new_project_name must each be sent at most once",
+        "Something went wrong sending this walkthrough. Remove the video and choose it again.",
+      );
+      return;
+    }
+
+    // Written as a sentence a project manager can act on, because it is one:
+    // `upload-failure-panel.tsx` renders `{failure.message}` verbatim, so every
+    // string this route refuses with is read off a phone on a jobsite in
+    // daylight. The old wording named two form fields.
+    //
+    // The three ways to arrive here are a repeated multipart field and a key
+    // that is empty, too long, or carries a character the column will not hold.
+    // A PM can do nothing different about any of them, so they say the same
+    // thing rather than three things that all mean "start over".
+    const idempotencyKey = rawIdempotencyKey ?? null;
+    if (idempotencyKey !== null && !isValidIdempotencyKey(idempotencyKey)) {
+      reject(
+        400,
+        "Something went wrong sending this walkthrough. Remove the video and choose it again.",
       );
       return;
     }
@@ -554,51 +576,291 @@ router.post(
     // rejections has to reach the PM as a 400 they can act on. Everything below
     // used to run here too, holding the connection open for 2 to 10 minutes; it
     // now belongs to a job.
-    let job;
-    try {
-      [job] = await db
+    // Named once and used TWICE, by the INSERT below and by the replay's
+    // comparison. Two expressions saying the same thing would drift, and the
+    // drift is silent in the worst direction: the comparison would decide a
+    // replay names the same jobsite when the insert would have recorded a
+    // different one.
+    const ownerId = owner?.id ?? null;
+    const jobProjectId = existingProjectId;
+    const jobNewProjectName =
+      existingProjectId === null ? newProjectName : null;
+
+    /**
+     * Queue this walkthrough, or return nothing because the key is taken.
+     *
+     * ONE function for what were two identical inserts: the ordinary path, and
+     * the re-insert after the conflicting row turned out to have been deleted.
+     * Two copies of a statement carrying a conflict target is the shape where a
+     * later edit fixes one and leaves the other, and the survivor would be a
+     * silent hole in the fence rather than a failure.
+     */
+    const queueJob = () =>
+      db
         .insert(reportJobsTable)
         .values({
           status: "queued",
           // The project is deliberately NOT created here. Resolution stays inside
           // the report transaction, so a job that never succeeds cannot leave a
           // project behind that the PM would be unable to tell from a real one.
-          projectId: existingProjectId,
-          newProjectName: existingProjectId === null ? newProjectName : null,
+          projectId: jobProjectId,
+          newProjectName: jobNewProjectName,
           videoPath: tempVideoPath,
           originalFilename: videoFile.originalname,
           mimeType: videoFile.mimetype,
-          createdBy: owner?.id ?? null,
+          createdBy: ownerId,
+          idempotencyKey,
+        })
+        // THE FENCE. A resend whose answer was lost conflicts here instead of
+        // queueing a second report to the general contractor.
+        //
+        // AN INDEX RATHER THAN A READ THEN A WRITE, and that is not a style
+        // choice: two requests carrying the same key can be in flight at once,
+        // and a SELECT followed by an INSERT has a window between them wide
+        // enough to create the second job this exists to prevent.
+        //
+        // Unconditional, including when there is no key. `target` scopes it to
+        // this one constraint, so nothing else is swallowed, and a NULL key
+        // cannot conflict with anything, so the branch below is unreachable for
+        // a keyless request rather than specially guarded.
+        .onConflictDoNothing({
+          target: [reportJobsTable.createdBy, reportJobsTable.idempotencyKey],
         })
         .returning();
+
+    let job;
+    try {
+      [job] = await queueJob();
     } catch (err) {
       req.log.error({ err }, "Failed to enqueue report generation");
       reject(500, "Failed to generate report");
       return;
     }
 
+    // Just the two things every exit below needs, because the fresh row and the
+    // replayed one are different selects and only these two overlap.
+    let accepted = job ? { id: job.id, status: job.status } : null;
+    let duplicate = false;
+
+    /**
+     * The job this key already names, or null if the row has gone.
+     *
+     * A function because the conflict can happen TWICE: the row can be deleted
+     * between the insert that conflicted and the select that looks for it, and
+     * the re-insert can then lose a race to somebody else. Both times the
+     * question is the same one.
+     */
+    const findExistingJob = async () => {
+      const [row] = await db
+        .select({
+          id: reportJobsTable.id,
+          status: reportJobsTable.status,
+          projectId: reportJobsTable.projectId,
+          newProjectName: reportJobsTable.newProjectName,
+          originalFilename: reportJobsTable.originalFilename,
+          mimeType: reportJobsTable.mimeType,
+          // The name the 409 has to print. leftJoin, because the stored job
+          // carries EITHER a project id or a name it will create, never both.
+          projectName: projectsTable.name,
+        })
+        .from(reportJobsTable)
+        .leftJoin(
+          projectsTable,
+          eq(reportJobsTable.projectId, projectsTable.id),
+        )
+        .where(
+          and(
+            // BOTH PREDICATES, and the owner one is a security boundary rather
+            // than a filter: the same key is deliberately legal for two
+            // different people, so dropping this would answer one project
+            // manager with another's job id, status and jobsite name.
+            eq(reportJobsTable.createdBy, ownerId as number),
+            eq(reportJobsTable.idempotencyKey, idempotencyKey as string),
+          ),
+        );
+      return row ?? null;
+    };
+
+    if (!job) {
+      // Zero rows back means the conflict fired, so this walkthrough was
+      // already accepted under this key and there is a job for it already.
+      duplicate = true;
+
+      // The conflict target is (created_by, idempotency_key) and Postgres
+      // treats NULLs as distinct, so arriving here with either one missing
+      // would mean the constraint matched a row it cannot possibly identify.
+      // That is a broken index rather than a bad request, and inventing a job
+      // id would be worse than saying so.
+      if (ownerId === null || idempotencyKey === null) {
+        req.log.error(
+          { jobOwner: ownerId },
+          "the idempotency fence fired for a row it cannot identify",
+        );
+        reject(500, "Failed to generate report");
+        return;
+      }
+
+      let existingJob;
+      try {
+        existingJob = await findExistingJob();
+      } catch (err) {
+        req.log.error({ err }, "Failed to look up an already accepted upload");
+        reject(500, "Failed to generate report");
+        return;
+      }
+
+      // THE ROW CAN BE GONE BY THE TIME THIS READS, through three paths, and
+      // all three are ordinary rather than exotic: `DELETE /jobs/:id` dismisses
+      // a failed row, `POST /jobs/:id/retry` deletes the row it replaces, and
+      // deleting a report cascades through `report_jobs.report_id`. The
+      // realistic one is a PM tapping Try again while dismissing the failed
+      // upload in the Uploads panel.
+      //
+      // WHY THE SNAPSHOT MATTERS: this route runs at READ COMMITTED, where the
+      // SELECT takes a fresh snapshot and therefore sees the row the conflict
+      // just waited on. Under `repeatable read`, which `buildReportResponse`
+      // uses twenty lines from here, it provably could not, and EVERY replay
+      // would land in this branch. Do not tidy these two statements into a
+      // shared transaction.
+      //
+      // Retried rather than refused. A 500 here reaches the client as
+      // `refused`, whose only control re-sends the whole 500MB body, so the
+      // cheapest recovery for the PM costs another four minutes on a jobsite
+      // link. The key is free again by definition, so the insert can now win.
+      if (!existingJob) {
+        req.log.warn(
+          "an accepted upload conflicted and was then gone; inserting again",
+        );
+        try {
+          [job] = await queueJob();
+          // Losing THIS race means somebody else's insert won with the same
+          // key, so there is a perfectly good job to answer with. Refusing
+          // instead would make the PM upload the whole video again purely to
+          // be told about a job that already exists.
+          if (!job) existingJob = await findExistingJob();
+        } catch (err) {
+          req.log.error({ err }, "Failed to enqueue report generation");
+          reject(500, "Failed to generate report");
+          return;
+        }
+        if (job) {
+          duplicate = false;
+          accepted = { id: job.id, status: job.status };
+        } else if (!existingJob) {
+          // Conflicted twice and found nothing twice. Something is deleting
+          // rows as fast as they are written; another attempt would race too,
+          // and the upload is sitting on the disk while it spins.
+          req.log.error(
+            "an accepted upload conflicted twice and found nothing",
+          );
+          reject(500, "Failed to generate report");
+          return;
+        }
+      }
+
+      if (existingJob) {
+        // THE KEY IS BOUND TO THE SUBMISSION, not merely to the person. The
+        // client mints a new key whenever the file or the jobsite changes, so
+        // in the app none of this fires; it is here because the guarantee
+        // cannot rest on client code, and a key reused for something else is a
+        // client that is wrong rather than a person who is.
+        //
+        // Returning the earlier job to a request describing a DIFFERENT
+        // submission would file this walkthrough against the wrong jobsite, or
+        // silently throw away a real second video and attribute the earlier
+        // one's report to it. Both are worse than the duplicate this whole card
+        // removes, because both are silent.
+        const jobsiteDiffers =
+          existingJob.projectId !== jobProjectId ||
+          existingJob.newProjectName !== jobNewProjectName;
+        const videoDiffers =
+          existingJob.originalFilename !== videoFile.originalname ||
+          existingJob.mimeType !== videoFile.mimetype;
+
+        if (jobsiteDiffers || videoDiffers) {
+          // The project can have been deleted since, in which case the leftJoin
+          // gives no name and the row's own `new_project_name` is null too.
+          // Both null renders "sent to null" without this, which is the failure
+          // a template literal makes easy and silent.
+          const boundTo = existingJob.projectName ?? existingJob.newProjectName;
+          discardUpload();
+          res.status(409).json({
+            error: jobsiteDiffers
+              ? boundTo
+                ? `This walkthrough was already sent to ${boundTo}. To send it to a different jobsite, remove the video and choose it again.`
+                : "This walkthrough was already sent to a different jobsite. Remove the video and choose it again."
+              : "A different walkthrough was already sent under this upload. Remove the video and choose it again.",
+          });
+          return;
+        }
+
+        // Nothing was queued, so nothing owns this second copy of the video.
+        discardUpload();
+        accepted = { id: existingJob.id, status: existingJob.status };
+
+        // The one line that can ever answer "did this prevent anything".
+        // Without it the fence is silent by construction and, six months from
+        // now, "was it ever needed" has the same answer as it does today.
+        req.log.info(
+          { jobId: accepted.id, jobStatus: accepted.status },
+          "walkthrough already accepted under this key; no second report queued",
+        );
+      }
+    } else if (idempotencyKey === null) {
+      // Says when the field can stop being optional. It is optional only
+      // because this API deploys ahead of the static site; without a count of
+      // requests still arriving without one, that "temporarily" has no end.
+      req.log.info("report generation accepted with no idempotency key");
+    }
+
+    // Every branch above either returned or set this, and the compiler cannot
+    // see it. A guard rather than a non-null assertion, because the assertion
+    // would go on being written after the day a fourth branch stops setting it,
+    // and the failure would be a response naming job id `undefined`.
+    if (!accepted) {
+      req.log.error("report generation reached its response with no job");
+      reject(500, "Failed to generate report");
+      return;
+    }
+
+    // Not "queued" any more on every path, and the distinction is the point of
+    // reading this log at all: a replay queued nothing, so counting these as
+    // uploads would overcount exactly by the number of duplicates the fence
+    // prevented.
     req.log.info(
       {
-        jobId: job.id,
+        jobId: accepted.id,
+        duplicate,
         projectId: existingProjectId,
         newProjectName: newProjectName || undefined,
         videoSize: videoFile.size,
         mimeType: videoFile.mimetype,
       },
-      "Report generation queued",
+      duplicate
+        ? "Report generation answered from an existing job"
+        : "Report generation queued",
     );
 
     // After the row is committed, never before: a kick that beat the insert would
     // find nothing and the job would sit queued until the next upload happened to
     // wake the runner. Fire and forget on purpose, since the whole point is not
     // to make this response wait for the work.
+    //
+    // Kicked on a replay too. The job it names may still be queued, in which
+    // case this is the same nudge it would have got; if it is running or
+    // finished the runner finds nothing to claim and the call costs nothing.
     kickJobRunner();
 
     // 202, not 200. The report does not exist yet and this is the one response
     // the client cannot treat as a finished report.
     res.status(202).json({
-      job_id: job.id,
-      status: job.status,
+      job_id: accepted.id,
+      // The job's REAL state, which on a replay can be running, succeeded or
+      // failed. The screen branches on it: a finished job must not be described
+      // as still building, and a failed one has to point at Try again rather
+      // than at waiting.
+      status: accepted.status,
+      duplicate,
     });
   },
 );

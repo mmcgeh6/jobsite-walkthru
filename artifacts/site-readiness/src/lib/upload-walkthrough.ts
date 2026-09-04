@@ -64,6 +64,14 @@ export type WalkthroughUploadInput = {
   video: File;
   projectId?: number;
   newProjectName?: string;
+  /**
+   * What makes a resend safe: the server answers a key it has already accepted
+   * with the job that key created, instead of queueing a second report.
+   *
+   * Optional in the type because the contract has it optional, and the contract
+   * has it optional because this API deploys ahead of the static site.
+   */
+  idempotencyKey?: string;
 };
 
 export type UploadOptions = {
@@ -154,6 +162,9 @@ export function buildWalkthroughFormData(
   }
   if (input.newProjectName !== undefined) {
     formData.append("new_project_name", input.newProjectName);
+  }
+  if (input.idempotencyKey !== undefined) {
+    formData.append("idempotency_key", input.idempotencyKey);
   }
   return formData;
 }

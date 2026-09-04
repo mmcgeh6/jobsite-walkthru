@@ -31,6 +31,17 @@ export type UploadFailure =
   | { kind: "receipt-unknown" }
   /** The server answered and refused, with its own sentence. */
   | { kind: "refused"; message: string }
+  /**
+   * This walkthrough was already sent, to a DIFFERENT jobsite than the one now
+   * selected.
+   *
+   * Its own kind rather than a `refused` with a different sentence, because the
+   * two need opposite controls. `refused` offers Try again, and trying again
+   * here re-sends the whole body to earn the same refusal: the request is
+   * identical, so the answer is. The only thing that resolves it is choosing
+   * the video again, which mints a new key.
+   */
+  | { kind: "jobsite-conflict"; message: string }
   /** The session is gone. Retrying the same 300MB earns another 401. */
   | { kind: "unauthorized" }
   /** The browser could not read the file, or the request could not start. */
@@ -80,6 +91,10 @@ function classify(error: unknown, bodyFullySent: boolean): UploadFailure {
       data && typeof data === "object" && typeof data.error === "string"
         ? data.error
         : GENERIC_REFUSAL;
+    // 409 is the one refusal from this route that repeating cannot fix, so it
+    // is separated here rather than at the panel: the panel picks controls off
+    // the kind, and giving this one Try again would loop a 500MB transfer.
+    if (error.status === 409) return { kind: "jobsite-conflict", message };
     return { kind: "refused", message };
   }
   if (error instanceof UploadTransportError) {
@@ -187,6 +202,16 @@ export function useWalkthroughUpload(options: {
     onSuccess: (job, _input, _ctx) => {
       if (inFlightAttemptRef.current !== attemptRef.current) return;
       setState({ status: "idle" });
+      // The ONLY thing a project manager using VoiceOver gets out of this. The
+      // panel that appears is visual; without a sentence here the screen goes
+      // from "Upload sent. Confirming receipt." straight to silence, and the
+      // one fact worth hearing after a resend, that no second report was made,
+      // is never spoken.
+      setAnnouncement(
+        job.duplicate
+          ? "Already received. The same walkthrough, so there is no second report."
+          : "Upload received. The report is building.",
+      );
       onAccepted(job);
     },
     onError: (error) => {

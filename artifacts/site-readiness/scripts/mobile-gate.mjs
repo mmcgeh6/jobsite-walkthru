@@ -6490,9 +6490,22 @@ console.log("\n-- the upload states, at /lab/upload --");
       // while the panel pointed at the finished-reports list, which is empty
       // for a job that is still queued, so the sentence invited exactly the
       // resend it exists to prevent.
-      "the receipt-uncertain panel warns about a duplicate and names Uploads",
-      /two reports/i.test(uncertainText) &&
-        /before sending it again/i.test(uncertainText) &&
+      //
+      // WHAT THE PANEL PROMISES MOVED, AND SO DID THIS. The server now refuses
+      // to queue a second report for a key it has already accepted, so the old
+      // wording ("check Uploads BEFORE sending it again, or the contractor gets
+      // TWO REPORTS") became false in the direction that keeps a project
+      // manager from pressing the one control that helps. Those two terms are
+      // gone and the guarantee is pinned in their place.
+      //
+      // NAMING THE LIST SURVIVED THE REWRITE, and it had to: it is the whole of
+      // the fix one commit before this card, and the fence does not make it
+      // redundant. A retry or a dismiss frees the key, and a second tab holds
+      // none, so looking at Uploads is still how somebody sees whether their
+      // walkthrough is already building.
+      "the receipt-uncertain panel states the guarantee and names Uploads",
+      /will not create a second report/i.test(uncertainText) &&
+        /same jobsite/i.test(uncertainText) &&
         /check uploads/i.test(uncertainText) &&
         !/recent inspections/i.test(uncertainText),
       uncertainText ? "" : "(panel not rendered)",

@@ -62,6 +62,12 @@ const OWNED_PREFIX = `${PREFIX}:`;
  * Everything ONE PERSON owns, separator included.
  *
  * THE OWNER SEGMENT HAS TO COME FIRST, and that is not a style choice.
+ * EXPORTED so the walkthrough idempotency key can live in this namespace too.
+ * That key is per-person session data on a phone that gets handed around, which
+ * is the same problem the sweep below already solves, and reusing the namespace
+ * means it inherits every one of the five load-bearing properties documented
+ * there rather than getting a second sweep that has to rediscover them.
+ *
  * `clearDraftsExcept` decides what to keep by matching this as a PREFIX, so an
  * owner moved anywhere else stops matching and the sweep deletes the signed-in
  * person's own drafts at their next sign in. An earlier version of this comment
@@ -72,7 +78,7 @@ const OWNED_PREFIX = `${PREFIX}:`;
  * One function rather than the format written twice, for the same reason. The
  * key and the sweep drifting apart is not an inert bug: it loses work.
  */
-function ownerPrefix(userId: number): string {
+export function ownerPrefix(userId: number): string {
   return `${OWNED_PREFIX}u${userId}:`;
 }
 

@@ -68,6 +68,12 @@ vi.mock("@workspace/db", async () => ({
       "innerJoin",
       "set",
       "transaction",
+      // The generate route's insert carries the resend fence. Without this the
+      // chain has no such method, every accept case throws into the route's
+      // catch and answers 500, and the file reads as proof the upload gate
+      // rejected the video. That is the failure this fake's header already
+      // describes for a missing table export.
+      "onConflictDoNothing",
     ]) {
       chain[method] = (...args: unknown[]) => {
         if (method === "transaction") {

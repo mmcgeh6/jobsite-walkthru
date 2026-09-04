@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.26.0
+ * OpenAPI spec version: 0.27.0
  */
 export type HealthStatusStatus = typeof HealthStatusStatus[keyof typeof HealthStatusStatus];
 
@@ -36,20 +36,35 @@ export interface BuildInfo {
   started_at: string;
 }
 
+/**
+ * What the job named by job_id is actually doing. Always `queued` on a fresh job; on a replay it can be any of the four, and the distinction is what the screen needs: a finished job must not be described as still building, and a failed one has to point the project manager at retrying rather than at waiting.
+WIDENED rather than joined by a second field. The alternative considered was keeping this at `queued` forever and adding `job_status` beside it, which would have meant shipping a field that states something false on the replay path, next to a field one word away that states the truth. Nothing reads this today (the uploader casts the body and `home.tsx` uses only job_id), so widening costs nothing now and removes a field that would be believed later.
+
+ */
 export type ReportJobAcceptedStatus = typeof ReportJobAcceptedStatus[keyof typeof ReportJobAcceptedStatus];
 
 
 export const ReportJobAcceptedStatus = {
   queued: 'queued',
+  running: 'running',
+  succeeded: 'succeeded',
+  failed: 'failed',
 } as const;
 
 /**
  * What generateReport answers with. Deliberately not a Report: the report does not exist yet and there is nothing truthful to put in one.
+`duplicate` and `job_status` are on EVERY 202, fresh or replayed, so a client never has to infer which kind of answer it got from an absence.
 
  */
 export interface ReportJobAccepted {
   job_id: number;
+  /** What the job named by job_id is actually doing. Always `queued` on a fresh job; on a replay it can be any of the four, and the distinction is what the screen needs: a finished job must not be described as still building, and a failed one has to point the project manager at retrying rather than at waiting.
+  WIDENED rather than joined by a second field. The alternative considered was keeping this at `queued` forever and adding `job_status` beside it, which would have meant shipping a field that states something false on the replay path, next to a field one word away that states the truth. Nothing reads this today (the uploader casts the body and `home.tsx` uses only job_id), so widening costs nothing now and removes a field that would be believed later.
+   */
   status: ReportJobAcceptedStatus;
+  /** True when this request carried an idempotency_key that had already been accepted, so job_id names the job the earlier request created and nothing new was queued. False on a fresh job, including every request that sent no key at all.
+   */
+  duplicate: boolean;
 }
 
 export type ReportJobStatus = typeof ReportJobStatus[keyof typeof ReportJobStatus];
@@ -239,6 +254,14 @@ export interface ReportGenerateInput {
   project_id?: number;
   /** Name of a project to create and attach in the same transaction as the report. Mutually exclusive with project_id; exactly one of the two is required. This exists so "New project" is one user action rather than a create call followed by a generate call, which would leave an orphan project behind whenever generation fails. */
   new_project_name?: string;
+  /**
+     * A key the client mints once per walkthrough submission. Sending the same key twice returns the job the first one created rather than creating a second, so an upload whose answer was lost can be resent without putting a second report in front of the general contractor.
+  Optional, because this API deploys ahead of the static site and a client that sends nothing must keep working. A request without one behaves exactly as it did before.
+  The character class is deliberate rather than a format: it bounds the value and excludes the control characters Postgres would reject only after the whole upload had already been received.
+     * @maxLength 200
+     * @pattern ^[A-Za-z0-9_-]+$
+     */
+  idempotency_key?: string;
 }
 
 export type ReportUpdateInputOverallStatus = typeof ReportUpdateInputOverallStatus[keyof typeof ReportUpdateInputOverallStatus];

@@ -278,12 +278,28 @@ describe("when the upload does not get through", () => {
     const panel = await screen.findByTestId("upload-failure");
     expect(panel).toHaveTextContent(/whole video was sent/i);
     expect(panel).toHaveTextContent(/may already have been received/i);
-    expect(panel).toHaveTextContent(/two reports/i);
-    // NAMES THE LIST, and it has to. A job that may exist is queued, and a
-    // queued job appears under Uploads, not under the finished reports. The
-    // first version of this test asserted only the warning, so it passed while
-    // the panel sent the PM to a list that would be empty, which invites the
-    // resend the warning exists to prevent. It shipped, and live QA caught it.
+    // SAYS THE RESEND IS SAFE, and says what "safe" is scoped to. The server
+    // now refuses to queue a second report for a key it has already accepted,
+    // so the old warning ("check Uploads first, or the contractor gets two
+    // reports") became false the moment the fence landed. False in this
+    // direction is the expensive kind: it teaches a project manager that the
+    // recovery control is dangerous, so they stand on a jobsite not pressing
+    // the one button that helps.
+    expect(panel).toHaveTextContent(/will not create a second report/i);
+    // SCOPED, NEVER ABSOLUTE, and the scope is load-bearing. A resend after the
+    // JOBSITE is corrected mints a new key and does create a second job,
+    // correctly. So does a resend after the earlier job has been retried or
+    // dismissed, because both delete the row the fence lives on. Copy that
+    // promised safety flatly was false on exactly the path where a project
+    // manager is most likely to be pressing this button.
+    expect(panel).toHaveTextContent(/same walkthrough/i);
+    expect(panel).toHaveTextContent(/same jobsite/i);
+    // NAMES UPLOADS, still. The fence does not make this redundant: a retry or
+    // a dismiss frees the key and a second tab holds none, so this list is how
+    // somebody sees whether their walkthrough is already building. It is also
+    // the whole of the fix that shipped one commit before this card, which
+    // rewriting the sentence around it quietly undid until the browser gate
+    // said so.
     expect(panel).toHaveTextContent(/check uploads/i);
     expect(panel).not.toHaveTextContent(/recent inspections/i);
     // It must not claim the percentage story, which would read as safe.
@@ -482,7 +498,20 @@ describe("the one action that cannot be undone", () => {
     await user.click(screen.getByRole("button", { name: /send it again/i }));
     // Still one request: the first tap only asked.
     expect(xhr.instances).toHaveLength(1);
-    expect(await screen.findByText(/may create a second report/i)).toBeTruthy();
+    // The second tap still exists, and now it states the cost it is actually
+    // asking the PM to accept: the whole video goes again. The confirming
+    // branch used to REPLACE "starts from the beginning" with a duplicate
+    // warning, so the one moment the minutes were certain was the one moment
+    // they went unsaid.
+    expect(
+      await screen.findByText(/whole video again from the beginning/i),
+    ).toBeTruthy();
+    // The second tap names the ONE condition under which the promise fails, so
+    // the PM who has just pressed Retry in Uploads is told rather than
+    // reassured.
+    expect(
+      screen.getByText(/unless you already pressed retry or dismiss/i),
+    ).toBeTruthy();
 
     await user.click(
       screen.getByRole("button", { name: /yes, send it again/i }),

@@ -2,6 +2,28 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.27.0 adds an optional ReportGenerateInput.idempotency_key, a REQUIRED
+  # ReportJobAccepted.duplicate, a WIDENED ReportJobAccepted.status, and a
+  # documented 409 on generateReport.
+  #
+  # `status` went from enum [queued] to the four job states because a replay
+  # answers with a job that may have finished. Breaking on paper, inert in
+  # practice: nothing reads it. The uploader casts the body rather than parsing
+  # it and `home.tsx` uses only job_id.
+  #
+  # Additive forward, breaking backward, and the direction that matters is the
+  # rollback. A new bundle against an old API sends a key the old image ignores,
+  # and reads back a 202 with neither new field: `duplicate` is undefined rather
+  # than false, and the client treats that absence as "this API cannot tell me"
+  # and keeps the pre-idempotency copy. That is deliberate, because the
+  # alternative is a screen promising there will be no second report while
+  # talking to an image that has no fence. The XHR transport casts its JSON
+  # without runtime validation, so nothing else would have caught it.
+  #
+  # `status` stays enum [queued] on purpose. Widening it to carry a replayed
+  # job's real state would change what every existing client reads; the real
+  # state is a new field instead.
+  #
   # 0.20.0 adds retryReportJob and a REQUIRED ReportJob.can_retry.
   #
   # Additive forward, breaking backward, and the asymmetry is worth naming
@@ -426,7 +448,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.26.0
+  version: 0.27.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1133,8 +1155,13 @@ paths:
       responses:
         "202":
           description: >
-            Upload accepted and queued. The report does not exist yet; poll
-            getReportJob with the returned job_id.
+            The walkthrough is accounted for, and job_id names the job that will
+            build the report. Poll getReportJob with it.
+
+            NOT necessarily newly queued: when duplicate is true this request
+            carried a key that had already been accepted, so nothing was created
+            and status says what that earlier job is doing, which may be
+            finished or failed rather than queued.
           content:
             application/json:
               schema:
@@ -1147,6 +1174,18 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: >
+            The idempotency_key has already been accepted, for a DIFFERENT
+            jobsite than this request names. Returning the earlier job would
+            file the walkthrough against the wrong site and discard the
+            correction silently, so it is refused instead. The message names the
+            jobsite the key is already bound to, because it is read by a project
+            manager on a phone and has to be actionable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Server error
           content:
@@ -2617,15 +2656,40 @@ components:
       description: >
         What generateReport answers with. Deliberately not a Report: the report
         does not exist yet and there is nothing truthful to put in one.
+
+        `duplicate` and `job_status` are on EVERY 202, fresh or replayed, so a
+        client never has to infer which kind of answer it got from an absence.
       properties:
         job_id:
           type: integer
         status:
           type: string
-          enum: [queued]
+          enum: [queued, running, succeeded, failed]
+          description: >
+            What the job named by job_id is actually doing. Always `queued` on a
+            fresh job; on a replay it can be any of the four, and the
+            distinction is what the screen needs: a finished job must not be
+            described as still building, and a failed one has to point the
+            project manager at retrying rather than at waiting.
+
+            WIDENED rather than joined by a second field. The alternative
+            considered was keeping this at `queued` forever and adding
+            `job_status` beside it, which would have meant shipping a field that
+            states something false on the replay path, next to a field one word
+            away that states the truth. Nothing reads this today (the uploader
+            casts the body and `home.tsx` uses only job_id), so widening costs
+            nothing now and removes a field that would be believed later.
+        duplicate:
+          type: boolean
+          description: >
+            True when this request carried an idempotency_key that had already
+            been accepted, so job_id names the job the earlier request created
+            and nothing new was queued. False on a fresh job, including every
+            request that sent no key at all.
       required:
         - job_id
         - status
+        - duplicate
 
     ReportJob:
       type: object
@@ -2978,6 +3042,23 @@ components:
             required. This exists so "New project" is one user action rather than
             a create call followed by a generate call, which would leave an orphan
             project behind whenever generation fails.
+        idempotency_key:
+          type: string
+          maxLength: 200
+          pattern: "^[A-Za-z0-9_-]+$"
+          description: >-
+            A key the client mints once per walkthrough submission. Sending the
+            same key twice returns the job the first one created rather than
+            creating a second, so an upload whose answer was lost can be resent
+            without putting a second report in front of the general contractor.
+
+            Optional, because this API deploys ahead of the static site and a
+            client that sends nothing must keep working. A request without one
+            behaves exactly as it did before.
+
+            The character class is deliberate rather than a format: it bounds
+            the value and excludes the control characters Postgres would reject
+            only after the whole upload had already been received.
       required:
         - video
 
