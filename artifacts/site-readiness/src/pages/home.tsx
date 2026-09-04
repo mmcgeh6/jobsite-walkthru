@@ -22,6 +22,7 @@ import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
 import {
   acknowledgeUploadOutcome,
   useUploadActivity,
+  useReceiptDoubt,
   type SettledOutcome,
 } from "@/lib/upload-activity";
 import {
@@ -223,7 +224,6 @@ export function Home() {
       // insisted it was already done.
       // The server has answered, so the doubt a previous attempt left is
       // settled and the warning above Generate comes down.
-      setDetachedReceiptUnknown(false);
       setConfirmingDetachedResend(false);
       // The key is spent in the hook now, beside the outcome report, because
       // this callback only runs for a non-empty body and the server has
@@ -322,11 +322,24 @@ export function Home() {
    * exactly the gesture that clears the statement. Cleared only by a send that
    * settles the question.
    */
-  const [detachedReceiptUnknown, setDetachedReceiptUnknown] = useState(false);
+  // FROM THE STORE, NOT FROM THIS COMPONENT. The doubt has to survive the very
+  // gesture this card exists to permit, and leaving the dashboard unmounts
+  // everything held here. See `upload-activity.ts` for the whole argument.
+  const detachedReceiptUnknown = useReceiptDoubt(currentUser?.id ?? null);
   /** Second tap armed for the resend above. Same two-step as the live panel. */
   const [confirmingDetachedResend, setConfirmingDetachedResend] =
     useState(false);
   const detachedOutcomeRef = useRef<HTMLParagraphElement>(null);
+
+  // DISARMED WHEN THE JOBSITE CHANGES, the same rule and the same reason as
+  // `upload-failure-panel.tsx`, which carries the argument in full: the picker
+  // stays interactive while this control is armed, and the armed note names the
+  // jobsite, which is exactly what sends a PM's eye to the picker. Arming for A
+  // and then correcting to B spends A's confirmation on B, and the signature
+  // change mints a fresh key, so that one tap really does queue a second report.
+  useEffect(() => {
+    setConfirmingDetachedResend(false);
+  }, [project]);
 
   // Announced by MOVING FOCUS, not by trusting the region to speak on mount.
   // See the block's own comment: a populated `role="status"` is the case
@@ -349,9 +362,9 @@ export function Home() {
     // sentence beside the first.
     if (!startedHereRef.current) {
       setDetachedOutcome({ outcome: activity.outcome });
-      if (activity.outcome.kind === "receipt-unknown") {
-        setDetachedReceiptUnknown(true);
-      }
+      // The doubt is NOT recorded here. `settleUpload` records it against the
+      // owner, so it is already set whether or not a screen was mounted to see
+      // this, and it is not retired by the acknowledgement below.
     }
     acknowledgeUploadOutcome();
   }, [activity]);
@@ -1257,6 +1270,13 @@ export function Home() {
                       it bypasses `blockedReason` the way `onRetry` does.
                     */}
                     {detachedReceiptUnknown &&
+                      // ONLY WHEN NO PANEL IS CARRYING IT. The doubt now lives
+                      // in the store so it survives the navigation, which means
+                      // it is also set while the failure panel that started it
+                      // is still on screen. That panel already offers the same
+                      // two taps, and rendering both puts two controls for one
+                      // decision in front of the PM.
+                      upload.state.status !== "failed" &&
                       !isUploading &&
                       file &&
                       project && (
@@ -1269,6 +1289,15 @@ export function Home() {
                                 setConfirmingDetachedResend(true);
                                 return;
                               }
+                              // DISARMED AS IT FIRES. This control is inline
+                              // rather than inside a panel that unmounts on
+                              // dispatch, so nothing else re-arms it: a resend
+                              // the server then refuses re-renders the button
+                              // already reading "Yes, Send It Again", and that
+                              // same refusal has just spent the key fencing the
+                              // first attempt. One tap would then queue the
+                              // second report this control exists to prevent.
+                              setConfirmingDetachedResend(false);
                               handleGenerate();
                             }}
                             aria-describedby="detached-resend-note"
@@ -1503,6 +1532,7 @@ export function Home() {
                     {upload.state.status === "failed" && (
                       <UploadFailurePanel
                         failure={upload.state.failure}
+                        uncertain={receiptUncertain}
                         projectLabel={project ? project.name : null}
                         onRetry={handleGenerate}
                         onRemove={chooseAnotherVideo}

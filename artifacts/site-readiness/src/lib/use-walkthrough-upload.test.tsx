@@ -9,6 +9,7 @@ import {
 import { reportUploadOutcome } from "./observability";
 import { stubXhr, type XhrStub } from "@/test/utils";
 import {
+  getReceiptDoubtOwner,
   getUploadActivity,
   resetUploadActivityForTest,
 } from "./upload-activity";
@@ -207,5 +208,65 @@ describe("how a failure reads to somebody who was not watching", () => {
     expect(detachedOutcomeFor({ kind: "unauthorized" })).toEqual({
       kind: "failed",
     });
+  });
+});
+
+describe("the doubt a previous attempt left", () => {
+  it("is retired by a 2xx WITH NO BODY, like the key beside it", async () => {
+    // The clear used to live in the page's `onAccepted`, which only runs for a
+    // non-empty body. The comment above the key spend already names that trap
+    // for the key; the doubt answers the same question and needed the same
+    // home. Left in the page, an empty 2xx put every later walkthrough of the
+    // session behind two taps for a question the server had already answered.
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const first = xhr.instances[0];
+    if (!first) throw new Error("no first request");
+    // The whole body went, and only then did the link die: that is the one
+    // outcome that leaves "did they receive it" open.
+    act(() => first.uploadComplete());
+    act(() => first.failTransport());
+    await waitFor(() => expect(getReceiptDoubtOwner()).toBe(7));
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 2);
+    const second = xhr.instances[1];
+    if (!second) throw new Error("no second request");
+    act(() => second.uploadComplete());
+    // A 2xx that parses to null, which is the case `onAccepted` never sees.
+    act(() => second.respond(202, null));
+
+    await waitFor(() => expect(getReceiptDoubtOwner()).toBeNull());
+  });
+
+  it("survives a success belonging to somebody else, which is the control", async () => {
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const first = xhr.instances[0];
+    if (!first) throw new Error("no first request");
+    // The whole body went, and only then did the link die: that is the one
+    // outcome that leaves "did they receive it" open.
+    act(() => first.uploadComplete());
+    act(() => first.failTransport());
+    await waitFor(() => expect(getReceiptDoubtOwner()).toBe(7));
+
+    act(() =>
+      result.current.start(
+        { video: video(), projectId: 4 },
+        { ...owner(), userId: 9 },
+      ),
+    );
+    await requestCount(xhr, 2);
+    const second = xhr.instances[1];
+    if (!second) throw new Error("no second request");
+    act(() => second.uploadComplete());
+    act(() => second.respond(202, { job_id: 7, status: "queued" }));
+
+    await waitFor(() => expect(getUploadActivity().status).toBe("settled"));
+    expect(getReceiptDoubtOwner()).toBe(7);
   });
 });
