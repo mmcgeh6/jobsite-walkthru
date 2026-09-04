@@ -131,8 +131,7 @@ export default function UploadStatesLab() {
 
         <section data-lab="accepted">
           <p className="text-base font-semibold">
-            Upload received. The report is building, see Recent Inspections
-            below.
+            Upload received. The report is building, see Uploads below.
           </p>
         </section>
 

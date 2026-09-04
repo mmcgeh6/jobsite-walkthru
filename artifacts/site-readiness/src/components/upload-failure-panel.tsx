@@ -110,9 +110,8 @@ export function UploadFailurePanel({
                 The whole video was sent, but we did not hear back.
               </p>
               <p className="text-base">
-                It may already have been received. Check Recent Inspections
-                below before sending it again, or the contractor gets two
-                reports.
+                It may already have been received. Check Uploads below before
+                sending it again, or the contractor gets two reports.
               </p>
             </>
           )}
@@ -190,7 +189,7 @@ export function UploadFailurePanel({
                 */}
                 <p id={noteId} className="text-sm">
                   {uncertain && confirming
-                    ? "This may create a second report. Check Recent Inspections first."
+                    ? "This may create a second report. Check Uploads below first."
                     : "Sending again starts from the beginning."}
                 </p>
               </div>
