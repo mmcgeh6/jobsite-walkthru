@@ -236,6 +236,36 @@ describe("coming back after a walkthrough settled while away", () => {
     );
   });
 
+  it("offers exactly one resend control, never the panel's and this one together", async () => {
+    // The doubt lives in the store now, so it is set while the failure panel
+    // that produced it is still on screen, and that panel already carries the
+    // same two taps. Two controls for one decision is the state a PM reads as
+    // "these must do different things". The suite catches this today only
+    // because the duplicate makes other queries ambiguous, which is an accident
+    // of those tests rather than a rule anyone stated.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+    await pickVideoAndProject(user, "walkthrough.mp4");
+
+    await user.click(generateButton());
+    await waitFor(() => expect(xhr.instances.length).toBe(1));
+    const req = xhr.instances[0];
+    if (!req) throw new Error("no request");
+    // The whole body went and then the link died: receipt-unknown, with the
+    // failure panel mounted to say so.
+    act(() => req.uploadComplete());
+    act(() => req.failTransport());
+
+    await screen.findByTestId("upload-failure");
+    expect(
+      screen.getAllByRole("button", { name: /send it again/i }),
+    ).toHaveLength(1);
+    expect(screen.queryByTestId("detached-resend")).toBeNull();
+  });
+
   it("keeps the resend warning across the navigation the upload survives", async () => {
     // THE GAP THE TESTS BESIDE THIS ONE LEAVE OPEN. They clear the statement by
     // picking a video, which keeps `Home` mounted the whole time. The gesture
