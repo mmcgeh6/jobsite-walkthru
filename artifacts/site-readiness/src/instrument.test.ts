@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  *
  * A mutation battery replaced its condition with `if (false)`, which does not
  * merely silence the warning: it deletes the `initSentry()` call, so a build
- * would ship with Sentry never initialised. The whole 1,627 test suite and the
+ * would ship with Sentry never initialised. The site-readiness suite and the
  * root typecheck both stayed green, because nothing imports this file except
  * `main.tsx` and the now-unused import is not an error.
  *

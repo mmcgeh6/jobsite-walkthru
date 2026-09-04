@@ -145,7 +145,7 @@ export function announcementBand(percent: number | null): number | null {
  */
 export type UploadMetrics = {
   startedAt: number;
-  bytesSent: number;
+  bytesSent: number | null;
   bytesTotal: number | null;
   percent: number | null;
   bodySentMs: number | null;
@@ -176,7 +176,7 @@ function now(): number {
 export function freshMetrics(): UploadMetrics {
   return {
     startedAt: now(),
-    bytesSent: 0,
+    bytesSent: null,
     bytesTotal: null,
     percent: null,
     bodySentMs: null,
@@ -186,15 +186,8 @@ export function freshMetrics(): UploadMetrics {
 }
 
 /**
- * The measured half of an outcome. `startedAt` is the one field that does not
- * cross over: it is an origin on this device's clock, and what the instrument
- * wants is the duration.
- */
-/**
- * Exported so a test can drive it, the way `percentOf` and `announcementBand`
- * are. The path that reaches the second call, an `onAccepted` that throws and
- * is turned into an `onError` by React Query, cannot be produced through the
- * screen's own harness, so the latch is measured here instead of pretended at.
+ * Exported so a test can drive it directly, the way `percentOf` and
+ * `announcementBand` are.
  */
 export function reportOnce(
   metrics: UploadMetrics,
@@ -205,6 +198,11 @@ export function reportOnce(
   reportUploadOutcome(outcome);
 }
 
+/**
+ * The measured half of an outcome. `startedAt` is the one field that does not
+ * cross over: it is an origin on this device's clock, and what the instrument
+ * wants is the duration.
+ */
 function measured(metrics: UploadMetrics) {
   return {
     bytesSent: metrics.bytesSent,
@@ -238,6 +236,10 @@ export function useWalkthroughUpload(options: {
     mutationFn: ({ input, attempt, metrics }: UploadAttempt) => {
       const controller = new AbortController();
       controllerRef.current = controller;
+      // Re-stamped here rather than trusted from `freshMetrics`, which had to
+      // supply the field back at `start()`. This is the authoritative one:
+      // React Query awaits `onMutate` before it runs a mutationFn, and that
+      // queueing delay is not time the jobsite link spent doing anything.
       metrics.startedAt = now();
       return uploadWalkthrough(input, {
         signal: controller.signal,
@@ -249,12 +251,25 @@ export function useWalkthroughUpload(options: {
           // that carries the FINAL byte count: a browser is not obliged to
           // deliver a last progress sample at loaded === total, so returning
           // early here used to leave a fully sent body reported as a short one.
-          metrics.bytesSent = progress.loaded;
           metrics.bytesTotal = progress.total;
           metrics.percent = progress.percent;
           if (progress.phase === "finishing") {
             metrics.bodyFullySent = true;
-            metrics.bodySentMs = now() - metrics.startedAt;
+            // FIRST finishing sample only. `onUploadProgress` derives the phase
+            // from the body-sent latch, so every sample the transport delivers
+            // after the body is gone also reports `finishing`; reassigning here
+            // would walk the body clock forward until it collapsed into
+            // `elapsedMs`, and the whole point of the second clock is to tell
+            // a slow link from a slow server.
+            metrics.bodySentMs ??= now() - metrics.startedAt;
+            // The finishing sample carries `bytesTotal ?? bytesSent`, so with a
+            // total it is the authoritative final count. With NEITHER a total
+            // nor a prior sample it carries a zero that means "nothing was ever
+            // reported", and writing that down as a measurement would put a
+            // hard 0 on a fully sent body and drag every average with it.
+            if (progress.total !== null) metrics.bytesSent = progress.total;
+          } else {
+            metrics.bytesSent = progress.loaded;
           }
           if (attempt !== attemptRef.current) return;
           if (progress.phase === "finishing") {
@@ -293,14 +308,17 @@ export function useWalkthroughUpload(options: {
       // still created a real report, and dropping it would leave the failure
       // count divided by a denominator that is missing exactly the successes
       // nobody watched.
+      // A 2xx with an empty body parses to null, and the transport casts that
+      // to this type, so `job` can be null however the signature reads. An
+      // earlier version guarded only the read on the next line, which was worth
+      // nothing: the two reads below still threw, the throw became an
+      // `onError`, and a genuinely accepted upload was recorded as a failure.
+      // Whatever else is true, the server accepted it.
+      const accepted = job as ReportJobAccepted | null;
       reportOnce(metrics, {
         ...measured(metrics),
         outcome: "succeeded",
-        // Optional-chained because a 2xx with an empty or null body parses to
-        // null and is cast to this type by the transport. Reading through it
-        // would throw here, and a throw in `onSuccess` becomes an `onError`,
-        // recording a genuinely accepted upload as a failure.
-        duplicate: (job as ReportJobAccepted | null)?.duplicate,
+        duplicate: accepted?.duplicate,
       });
       if (attempt !== attemptRef.current) return;
       setState({ status: "idle" });
@@ -310,11 +328,14 @@ export function useWalkthroughUpload(options: {
       // one fact worth hearing after a resend, that no second report was made,
       // is never spoken.
       setAnnouncement(
-        job.duplicate
+        accepted?.duplicate
           ? "Already received. The same walkthrough, so there is no second report."
           : "Upload received. The report is building.",
       );
-      onAccepted(job);
+      // Nothing to hand on without a body: there is no job id to open. The
+      // upload is booked and announced, and the report list picks it up on its
+      // next fetch.
+      if (accepted) onAccepted(accepted);
     },
     onError: (error, { attempt, metrics }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not

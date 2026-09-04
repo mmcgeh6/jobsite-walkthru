@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import * as Sentry from "@sentry/react";
-import { reportUploadOutcome, scrubEvent } from "./observability";
+import {
+  reportUploadOutcome,
+  scrubBreadcrumb,
+  scrubEvent,
+} from "./observability";
 
 /**
  * The one test in this repository that runs a REAL Sentry client.
@@ -47,9 +51,13 @@ function initRecordingClient(): Recorded {
   const recorded: Recorded = { events: [] };
   Sentry.init({
     dsn: "https://examplePublicKey@o0.ingest.sentry.io/0",
-    // The scrub the product ships, so an event that this chain would drop or
-    // mangle fails here rather than in production.
+    // BOTH scrubs the product ships, so an event this chain would drop or
+    // mangle fails here rather than in production. `beforeBreadcrumb` matters
+    // as much as `beforeSend`: the breadcrumb ring is the channel a filename
+    // was actually found leaking through, and wiring only the event scrub left
+    // this file's own teardown defending a path it never exercised.
     beforeSend: scrubEvent,
+    beforeBreadcrumb: scrubBreadcrumb,
     transport: () => ({
       send: async (envelope: unknown) => {
         recorded.events.push(envelope);
@@ -176,5 +184,31 @@ describe("upload telemetry against a real Sentry client", () => {
       "upload.outcome",
       "upload.status",
     ]);
+  });
+});
+
+describe("the breadcrumb ring every event carries", () => {
+  it("does not carry a filename out of a click on the file card", async () => {
+    // The end-to-end version of the leak fixed in 93ceeca, against a real
+    // client with the real DOM breadcrumb integration and the real scrub. The
+    // unit test asserts what the scrub function returns; this asserts what
+    // actually leaves the SDK, which is the thing that was wrong.
+    const recorded = initRecordingClient();
+
+    const card = document.createElement("p");
+    card.title = "sentinel-walkthrough-zqx.mp4";
+    document.body.appendChild(card);
+    card.dispatchEvent(new Event("click", { bubbles: true }));
+
+    reportUploadOutcome(OUTCOME);
+    await Sentry.flush(0);
+
+    const [event] = payloads(recorded);
+    const serialized = JSON.stringify(event);
+    // Positive control first: the breadcrumb has to BE there, or the absence
+    // below is measuring an empty ring.
+    expect(serialized).toContain("ui.click");
+    expect(serialized).not.toContain("sentinel-walkthrough-zqx.mp4");
+    card.remove();
   });
 });

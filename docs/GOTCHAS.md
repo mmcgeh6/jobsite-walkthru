@@ -1733,7 +1733,11 @@ instrument exists to support. `body_sent_ms` is stamped at the transport's
 `bytes_sent` is recorded from the `finishing` sample as well as the `sending`
 ones, because a browser is not obliged to deliver a progress sample at
 `loaded === total`; reading only the last `sending` sample reports a fully sent
-body as a short one.
+body as a short one. It is NULL rather than 0 when the transport delivered no
+sample at all, which a successful upload can do: a hard zero on a fully sent
+body contradicts `body_fully_sent` on the same event and would be averaged in as
+though it had been measured. This repo already has a documented environment that
+emits zero progress events, which is why `/lab/upload` exists.
 
 ## Upload metrics belong to the attempt, never to the hook
 
@@ -1774,3 +1778,60 @@ subset of `SUPPORTED_VIDEO_MIME_TYPES`, which lives in a different package;
 that module: the wildcard is first so the attribute can never be narrower than
 before, but whether the extension tokens make an unlabelled file selectable in
 the picker needs one run on a real handset.
+
+## The breadcrumb scrub truncates rather than parses, and that is deliberate
+
+`stripAttributeValues` in `artifacts/site-readiness/src/lib/observability.ts`
+removes attribute VALUES from the CSS selector Sentry uses as a DOM breadcrumb's
+message. It exists because the file picker puts the walkthrough filename in a
+`title` so the truncated label has a tooltip, and every event this app sends
+carries its breadcrumb ring, so a click on the file card put the filename in
+Sentry through a path with nothing to do with the upload.
+
+**The first version was a regex and it was wrong in two ways, both measured
+rather than argued.**
+
+It leaked. The SDK writes `[name="value"]` with NO escaping, so a value holding
+a quote makes the string genuinely ambiguous: there is no parse that separates
+the closing delimiter from a character somebody typed. Real shapes that got
+through: a person's name and email in one `title` came back with the email still
+attached, and `p[title="take "2" [final].mov"]` came back as `p[title].mov"]`.
+
+And it was quadratic, on the browser MAIN thread, inside `beforeBreadcrumb`,
+which this module's header records the SDK as feeding untruncated. Measured:
+3.85s at 192k characters and 30.8s at 262k. That is the same defect class, the
+same code position, and within one percent of the same wall time as the v1
+incident the module header already describes. The scan that replaced it is 2.4ms
+at 262k and 4.4ms at 512k.
+
+The cost is paid more than once per breadcrumb, which is what makes linear time
+non negotiable here: the scrub runs at capture through `beforeBreadcrumb` AND
+again over every retained breadcrumb when an event is sent, and nothing sets
+`maxBreadcrumbs`, so the SDK's default ring of 100 applies. One hostile
+breadcrumb would re-pay the cost on every event sent while it sat in that ring.
+
+**So it truncates.** Everything up to the first quoted attribute value survives,
+including the tag, the id, the classes and any valueless attribute; from the
+first value onward the message is dropped. A click trail is worth less than a
+guarantee.
+
+Two things about it that look like details and are not:
+
+- **An unquoted `=` inside brackets is left alone**, because the SDK always
+  writes `="`, so an unquoted one is a Tailwind arbitrary value inside a class
+  token. This app has twenty of them, including on the upload dropzone, and
+  truncating there would chop the trail on ordinary elements for no safety.
+- **The `#id` and `.class` tokens are not scrubbed at all.** Nothing leaks today
+  because the dynamic ids are `useId()` output and the classes are Tailwind, but
+  a single `id={`report-${report.id}`}` would reopen the channel silently, with
+  the fix and all its tests still green.
+
+`event.tags` now has a scrub step of its own. It had none, which was fine while
+nothing set tags and stopped being fine when the upload telemetry did.
+
+**What the scrub does NOT cover, and should be known before trusting it:**
+`stripUrl` removes a query string and keeps the PATH, and this app's ids live in
+paths (`/reports/:id`). Those travel in xhr and navigation breadcrumbs and in
+`event.request.url`. Before the upload telemetry, Sentry fired only on an error;
+an event per upload attempt makes that routine. Narrowing id-shaped path
+segments is its own piece of work.

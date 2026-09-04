@@ -149,11 +149,37 @@ describe("what a finished upload reports", () => {
     await startUpload(user);
     const req = await firstRequest(xhr);
     req.uploadComplete();
+    // A sample AFTER the body is gone. The transport reports these as
+    // `finishing` too, and stamping the body clock again on each one would walk
+    // it forward until it met `elapsedMs`, which is the exact distinction this
+    // pair of numbers exists to make.
+    req.uploadProgress(10000, 10000);
     req.respond(202, { job_id: 1, status: "queued" });
 
     const event = await outcome(1);
     expect(event.bodySentMs).not.toBeNull();
-    expect(event.elapsedMs).toBeGreaterThanOrEqual(event.bodySentMs as number);
+    expect(event.elapsedMs).toBeGreaterThan(event.bodySentMs as number);
+  });
+
+  it("reports no byte count at all when the transport never sampled", async () => {
+    // A success can arrive with zero progress events: this repo has a measured
+    // environment that produces exactly that, which is why `/lab/upload`
+    // exists. A hard 0 would say a fully sent body sent nothing, contradict
+    // `body_fully_sent` on the same event, and be averaged in as a measurement.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadComplete();
+    req.respond(202, { job_id: 1, status: "queued" });
+
+    const event = await outcome(1);
+    expect(event.outcome).toBe("succeeded");
+    expect(event.bodyFullySent).toBe(true);
+    expect(event.bytesSent).toBeNull();
   });
 
   it("leaves the body clock unset when the body never finished", async () => {
@@ -260,6 +286,85 @@ describe("what a failed upload reports", () => {
   });
 });
 
+describe("the outcomes nothing else drives", () => {
+  it("reports a lost answer as receipt-unknown, with the body clock set", async () => {
+    // The operationally important failure, and the only FAILED outcome where
+    // `body_sent_ms` is non-null, which is the pairing that separates a slow
+    // link from a slow server. Every other failure here leaves the body unsent,
+    // so without this the non-null case is only ever seen on the happy path.
+    // It is also the only test that drives `classify` with `bodyFullySent`
+    // true, which this change moved from a hook ref to per-attempt metrics.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadProgress(10000, 10000);
+    req.uploadComplete();
+    req.failTransport();
+
+    const event = await outcome(1);
+    expect(event.outcome).toBe("failed");
+    expect(event.failure).toBe("receipt-unknown");
+    expect(event.bodyFullySent).toBe(true);
+    expect(event.bodySentMs).not.toBeNull();
+    expect(reported).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a 202 with an empty body as the success it is", async () => {
+    // `parseBody("")` answers null and the transport casts it to the accepted
+    // job type, so `job` can be null however the signature reads. Every other
+    // test in the repo responds with a JSON object, so nothing drove this: the
+    // unguarded version threw inside `onSuccess`, React Query turned that into
+    // an `onError`, and an upload the server accepted was booked as failed.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadComplete();
+    req.respond(202, undefined);
+
+    const event = await outcome(1);
+    expect(event.outcome).toBe("succeeded");
+    expect(event.duplicate).toBeUndefined();
+    expect(reported).toHaveBeenCalledTimes(1);
+  });
+
+  it("times the upload off the monotonic clock, not the wall clock", async () => {
+    // The docblock on `now()` says a device correcting its time mid-upload must
+    // not be able to report a negative duration. Every assertion on the
+    // durations is a comparison both clocks satisfy, so swapping in `Date.now`
+    // left all of them green and the claim unmeasured.
+    //
+    // Asserting `Date.now` is never called does NOT work: React Query calls it
+    // hundreds of times per mutation. So the monotonic clock is driven to a
+    // value the wall clock cannot produce, and the duration has to come back
+    // carrying it.
+    let ticks = 10_000_000;
+    vi.spyOn(performance, "now").mockImplementation(() => (ticks += 1000));
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadComplete();
+    req.respond(202, { job_id: 1, status: "queued" });
+
+    const event = await outcome(1);
+    // A whole number of stubbed ticks. Real wall-clock elapsed for this test is
+    // single-digit milliseconds, so this fails on `Date.now`.
+    expect(event.elapsedMs).toBeGreaterThanOrEqual(1000);
+    expect(event.elapsedMs % 1000).toBe(0);
+  });
+});
+
 describe("which attempts report, and with whose numbers", () => {
   it("does not carry the previous attempt's bytes into the next one", async () => {
     // The regression this whole change is built around. The counts used to
@@ -283,7 +388,10 @@ describe("which attempts report, and with whose numbers", () => {
 
     const second = await outcome(2);
     expect(second.failure).toBe("unauthorized");
-    expect(second.bytesSent).toBe(0);
+    // Null rather than 0: the transport reported nothing at all, and a hard
+    // zero is a measurement claim this attempt has no basis for. It is also
+    // what distinguishes "sent nothing" from "never got a sample".
+    expect(second.bytesSent).toBeNull();
     expect(second.bytesTotal).toBeNull();
     expect(second.percent).toBeNull();
   });

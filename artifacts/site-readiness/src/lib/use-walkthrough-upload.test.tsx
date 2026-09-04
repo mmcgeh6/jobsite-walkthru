@@ -17,7 +17,7 @@ import { stubXhr, type XhrStub } from "@/test/utils";
  *
  * It was asserted in two comments and by nothing else. A mutation battery moved
  * the emission behind the fence and moved the metric recording behind it, and
- * both survived the whole 1,627 test suite: one made a superseded failure
+ * both survived the whole site-readiness suite: one made a superseded failure
  * report NOTHING, the other made it report stale short byte counts. Both bias
  * the count in the direction the module warns about, which is toward the
  * product looking healthier than it is.
@@ -43,10 +43,8 @@ function wrapper({ children }: { children: ReactNode }) {
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
-function renderUpload() {
-  return renderHook(() => useWalkthroughUpload({ onAccepted: () => {} }), {
-    wrapper,
-  });
+function renderUpload(onAccepted: () => void = () => {}) {
+  return renderHook(() => useWalkthroughUpload({ onAccepted }), { wrapper });
 }
 
 const video = () =>
@@ -130,5 +128,35 @@ describe("a superseded attempt", () => {
 
     await waitFor(() => expect(reported).toHaveBeenCalledTimes(1));
     expect(result.current.state.status).toBe("sending");
+  });
+});
+
+describe("one attempt, one event", () => {
+  it("books it once when the accepted callback throws", async () => {
+    // React Query treats a throw from `onSuccess` as a mutation failure and
+    // then runs `onError`, so without the latch one accepted upload is counted
+    // as both a success and a failure. The latch has a direct unit test, but
+    // that test cannot see whether the production call sites go through it:
+    // swapping `reportOnce` for a bare `reportUploadOutcome` in `onError`
+    // double-books and leaves every other test in the suite green.
+    const xhr = stubXhr();
+    const { result } = renderUpload(() => {
+      throw new Error("the consumer blew up");
+    });
+
+    act(() => result.current.start({ video: video(), projectId: 4 }));
+    await requestCount(xhr, 1);
+    const req = xhr.instances[0];
+    if (!req) throw new Error("no request");
+    act(() => req.uploadComplete());
+    act(() => req.respond(202, { job_id: 7, status: "queued" }));
+
+    await waitFor(() => expect(reported).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(result.current.state.status).not.toBe("starting"),
+    );
+    expect(reported.mock.calls.map((c) => c[0]?.outcome)).toEqual([
+      "succeeded",
+    ]);
   });
 });

@@ -250,14 +250,76 @@ function scrubTraceContext(event: Sentry.Event): void {
 // breadcrumbs, so the upload telemetry's promise not to name a file was false
 // through a path that has nothing to do with the upload.
 //
-// Anchored inside brackets and non-greedy so a selector with several attributes
-// loses each value separately, and so a stray quote in prose cannot swallow the
-// rest of a line.
-const SELECTOR_ATTRIBUTE_VALUE = /\[([^\]\s=]+)=("[^"]*"|'[^']*'|[^\]]*)\]/g;
-
+// IT TRUNCATES RATHER THAN PARSES, and both halves of that were learned the
+// expensive way from the regex this replaced.
+//
+// The SDK writes `[${name}="${value}"]` with NO escaping of the value, so a
+// value containing a quote makes the string genuinely ambiguous: there is no
+// parse that can tell the closing delimiter from a character somebody typed.
+// The regex tried, and leaked the tail. Measured on the real thing:
+// `p[title="take "2" [final].mov"]` came back as `p[title].mov"]`, and a
+// person's name and email in one `title` came back with the email still on the
+// end. A click trail is worth less than a guarantee, so the first attribute
+// VALUE ends the message: everything from there on is dropped.
+//
+// And it is a single forward scan, because the regex's `[^\]]*` fallback
+// backtracked over every unclosed `[` and put quadratic work on the browser
+// MAIN thread, inside `beforeBreadcrumb`, on input this module's own header
+// records the SDK as feeding untruncated. Measured before the rewrite: 3.85s at
+// 192k characters and 30.8s at 262k, which is the same defect, in the same
+// function position, and within one percent of the same wall time as the v1
+// incident the header describes. The scan is 2.4ms at 262k and 4.4ms at 512k.
+//
+// The cost is paid more than once per breadcrumb, which is what makes linearity
+// non negotiable here rather than tidy: this runs at capture through
+// `beforeBreadcrumb` AND again over every retained breadcrumb when an event is
+// sent, and no `maxBreadcrumbs` is set, so the SDK's default ring of 100
+// applies. One hostile breadcrumb would re-pay the whole cost on every event
+// sent while it sat in that ring. Phone CPUs are several times slower than the
+// machine those numbers came from, so they are a floor.
+//
+// Attributes with no value (`[disabled]`, `[data-state]`) carry nothing a
+// component bound, so they survive intact and so does everything before the
+// first valued one.
 export function stripAttributeValues(text: string): string {
-  if (!text.includes("[")) return text;
-  return text.replace(SELECTOR_ATTRIBUTE_VALUE, "[$1]");
+  const open = text.indexOf("[");
+  if (open === -1) return text;
+
+  let out = "";
+  let cursor = 0;
+  let i = open;
+  const n = text.length;
+
+  while (i !== -1 && i < n) {
+    // Bounded forward scan for this bracket's end or its `=`. Every character
+    // is visited once across the whole loop: `i` only ever moves forward.
+    let j = i + 1;
+    while (j < n && text[j] !== "]" && text[j] !== "=") j += 1;
+
+    if (j >= n) break;
+    if (text[j] === "]") {
+      // A valueless attribute. Keep it whole and carry on after it.
+      i = text.indexOf("[", j + 1);
+      continue;
+    }
+
+    // `[name=` with no quote after it is NOT an attribute value. The SDK always
+    // writes `[${name}="${value}"]`, so an unquoted one is a Tailwind arbitrary
+    // value inside a class token (`data-[state=open]:animate-accordion-down`,
+    // and this app has twenty of them, including on the upload dropzone).
+    // Truncating there would chop the trail on ordinary elements for no safety.
+    if (text[j + 1] !== '"') {
+      i = text.indexOf("[", j + 1);
+      continue;
+    }
+
+    // A quoted value starts here, and from here the string is ambiguous.
+    out = text.slice(cursor, i + 1) + text.slice(i + 1, j) + "]";
+    cursor = -1;
+    break;
+  }
+
+  return cursor === -1 ? out : text;
 }
 
 function scrubBreadcrumbInner(
@@ -307,6 +369,13 @@ type ScrubStep = [
   step: (event: Sentry.Event) => void,
   drop: (event: Sentry.Event) => void,
 ];
+
+/**
+ * Tag values are meant to be short, low cardinality labels. A long one is a
+ * sentence somebody put where a label goes, which is the shape client data
+ * arrives in.
+ */
+const TAG_VALUE_MAX = 64;
 
 const EVENT_SCRUB_STEPS: ScrubStep[] = [
   [
@@ -382,6 +451,26 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
       }
     },
     (event) => delete (event as Record<string, unknown>)["logentry"],
+  ],
+  [
+    // Tags were the one section with no scrubber at all, which was fine while
+    // nothing set them and stopped being fine the moment the upload telemetry
+    // did. The values it writes are safe by construction, a bounded failure
+    // discriminant and a status, but "safe by construction" is a property of
+    // one call site and this is the section with no backstop under it. Two
+    // `UploadFailure` kinds carry a server sentence and one of those names the
+    // jobsite, so a single careless line is all it would take.
+    "tags",
+    (event) => {
+      if (event.tags && typeof event.tags === "object") {
+        for (const [key, value] of Object.entries(event.tags)) {
+          if (typeof value === "string") {
+            event.tags[key] = stripUrlsInText(value).slice(0, TAG_VALUE_MAX);
+          }
+        }
+      }
+    },
+    (event) => delete event.tags,
   ],
   [
     "extra",
@@ -577,7 +666,14 @@ export type UploadOutcome = {
   status?: number;
   /** Successes only: the server replayed a report this key had already made. */
   duplicate?: boolean;
-  bytesSent: number;
+  /**
+   * Null when the transport delivered no progress sample at all, which a
+   * successful upload can do: reporting a hard 0 for "could not say" drags
+   * every average toward zero and contradicts `bodyFullySent` on the same
+   * event. Measured in this repo's own harness, and the reason `/lab/upload`
+   * exists is a real environment that emits zero progress events.
+   */
+  bytesSent: number | null;
   bytesTotal: number | null;
   percent: number | null;
   elapsedMs: number;
@@ -609,8 +705,14 @@ export type UploadOutcome = {
  * drives the REAL integration and fails if this stops holding, because a spy on
  * `captureMessage` passes against the broken version.
  *
- * WHAT IT CARRIES, AND WHAT IT MUST NEVER CARRY. No filename, no jobsite name,
- * no project id. The filename is the sharp one: `original_filename` is what the
+ * WHAT IT CARRIES, AND WHAT IT MUST NEVER CARRY. The tags and the extra below
+ * carry no filename, no jobsite name and no project id. That promise is about
+ * THIS payload, and it is worth being exact, because the envelope around it is
+ * not empty: Sentry attaches the breadcrumb ring and `event.request.url`, and
+ * `stripUrl` removes a query string but keeps the path, so a report or project
+ * id in a route still travels. Before this change Sentry only fired on an
+ * error; an event per upload attempt makes that routine. Narrowing the id-shaped
+ * path segments is its own piece of work and is written up in the gotchas. The filename is the sharp one: `original_filename` is what the
  * server declares to the analysis for a file the phone did not label, so it is
  * client data rather than decoration. Two `UploadFailure` kinds carry a server
  * SENTENCE, and the 409 sentence names the jobsite, so only the discriminant

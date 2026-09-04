@@ -573,18 +573,60 @@ describe("a DOM breadcrumb's selector carries attribute VALUES", () => {
     ).toBe("body > div > p[title]");
   });
 
-  it("strips every attribute on a selector, not just the first", () => {
+  it("stops at the first value rather than stripping each one", () => {
+    // The earlier version tried to strip every attribute separately, which
+    // means parsing where each value ends, which the SDK's unescaped output
+    // makes impossible. Losing the later attribute NAMES is the price of the
+    // guarantee, and it is the right side to err on.
     expect(
       stripAttributeValues('input[name="q"][placeholder="Perry\'s yard"]'),
-    ).toBe("input[name][placeholder]");
+    ).toBe("input[name]");
   });
 
   it("leaves a selector with no attribute value alone", () => {
     // The positive control for the guard: it must not eat ordinary selectors,
-    // which are the whole value of a click trail.
+    // which are the whole value of a click trail. The bracketed cases are the
+    // ones that reach the scan at all; the first returns at the no-bracket
+    // short circuit, so on its own it would be controlling the wrong thing.
     expect(stripAttributeValues("body > div#root > button.primary")).toBe(
       "body > div#root > button.primary",
     );
+    expect(stripAttributeValues("button[disabled]")).toBe("button[disabled]");
+    expect(stripAttributeValues("div[data-state][aria-hidden] > i")).toBe(
+      "div[data-state][aria-hidden] > i",
+    );
+  });
+
+  it("drops the whole tail once a value begins, because the rest is ambiguous", () => {
+    // The SDK does not escape the value, so a value containing a quote has no
+    // parse. Both of these are real shapes: the first is a person's name and
+    // email in one title, the second a filename with a quote and a bracket.
+    // The regex this replaced answered `span[title] · ryan@example.com"]` and
+    // `p[title].mov"]`, leaking the tail of the value it claimed to remove.
+    expect(
+      stripAttributeValues('span[title="Ryan "RJ" Doe [PM] · ryan@x.com"]'),
+    ).toBe("span[title]");
+    expect(stripAttributeValues('p[title="take "2" [final].mov"]')).toBe(
+      "p[title]",
+    );
+  });
+
+  it("keeps everything before the first value, and nothing after it", () => {
+    expect(
+      stripAttributeValues('body > div[hidden] > p[title="x.mp4"] > span'),
+    ).toBe("body > div[hidden] > p[title]");
+  });
+
+  it("stays linear on a long run of unclosed brackets", () => {
+    // The pairing test to the one this file already keeps for stripUrlsInText.
+    // The regex this replaced was quadratic on exactly this shape and ran on
+    // the browser main thread: 288ms at 48k characters, 3.85s at 192k, 18.3s
+    // at 384k. The bound is deliberately loose so it fails on a return of
+    // quadratic behaviour rather than on a slow machine.
+    const hostile = "[name=".repeat(64000);
+    const started = performance.now();
+    stripAttributeValues(hostile);
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   it("still strips URLs in the same message", () => {
