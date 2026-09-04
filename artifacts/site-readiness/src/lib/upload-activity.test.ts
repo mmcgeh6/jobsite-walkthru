@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   acknowledgeUploadOutcome,
+  nextUploadId,
   beginUpload,
   clearUploadActivity,
   getUploadActivity,
@@ -10,7 +11,7 @@ import {
 } from "./upload-activity";
 
 const started = (over: Partial<Parameters<typeof beginUpload>[0]> = {}) => ({
-  attempt: 1,
+  uploadId: 1,
   ownerId: 7,
   fileName: "walkthrough.mp4",
   projectLabel: "Willow Creek",
@@ -39,7 +40,7 @@ describe("what the store answers about an upload in flight", () => {
 
 describe("the attempt fence", () => {
   it("lets the attempt that owns the record retire it", () => {
-    beginUpload(started({ attempt: 4 }));
+    beginUpload(started({ uploadId: 4 }));
     settleUpload(4, { kind: "failed" });
     expect(getUploadActivity().status).toBe("settled");
   });
@@ -49,8 +50,8 @@ describe("the attempt fence", () => {
     // callback arrives holding the OLD token while a newer attempt is running.
     // Without the fence that late arrival retires the live upload's record, and
     // the returning screen stops saying anything is uploading.
-    beginUpload(started({ attempt: 4 }));
-    beginUpload(started({ attempt: 5 }));
+    beginUpload(started({ uploadId: 4 }));
+    beginUpload(started({ uploadId: 5 }));
     settleUpload(4, { kind: "stopped" });
     expect(getUploadActivity().status).toBe("uploading");
     expect(isUploadInFlight()).toBe(true);
@@ -59,6 +60,36 @@ describe("the attempt fence", () => {
   it("refuses a settle when nothing is uploading at all", () => {
     settleUpload(1, { kind: "failed" });
     expect(getUploadActivity().status).toBe("idle");
+  });
+
+  it("never hands the same id to two uploads", () => {
+    // THE FENCE IS ONLY AS GOOD AS THE ID'S UNIQUENESS, and the hook's own
+    // attempt counter cannot supply it: it is a ref initialised to zero per
+    // instance, so a remount hands the new hook attempt 1 while an old request
+    // is still on the wire owning attempt 1 too. The old one settling would
+    // then retire the LIVE record, releasing the unload guard and the wake lock
+    // mid-transfer.
+    const ids = new Set([
+      nextUploadId(),
+      nextUploadId(),
+      nextUploadId(),
+      nextUploadId(),
+    ]);
+    expect(ids.size).toBe(4);
+  });
+
+  it("keeps a remounted upload alive when the previous one settles", () => {
+    // The whole shape above, driven. Both would be "attempt 1" to the hook.
+    const first = nextUploadId();
+    beginUpload(started({ uploadId: first }));
+    const second = nextUploadId();
+    beginUpload(started({ uploadId: second }));
+
+    settleUpload(first, { kind: "failed" });
+
+    expect(isUploadInFlight()).toBe(true);
+    const current = getUploadActivity();
+    expect(current.status === "uploading" && current.uploadId).toBe(second);
   });
 });
 
@@ -109,7 +140,7 @@ describe("subscribers", () => {
     expect(listener).toHaveBeenCalledTimes(2);
 
     unsubscribe();
-    beginUpload(started({ attempt: 2 }));
+    beginUpload(started({ uploadId: 2 }));
     expect(listener).toHaveBeenCalledTimes(2);
   });
 

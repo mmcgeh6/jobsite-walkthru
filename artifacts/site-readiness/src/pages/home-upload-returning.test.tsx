@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { screen, waitFor, act } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import {
   renderSignedIn,
@@ -40,7 +41,7 @@ function stubAll(): FetchStub {
 }
 
 const record = (over: Record<string, unknown> = {}) => ({
-  attempt: 1,
+  uploadId: 1,
   ownerId: TEST_USER.id,
   fileName: "walkthrough.mp4",
   projectLabel: "Perry's - Cypress Wood",
@@ -166,6 +167,47 @@ describe("coming back after a walkthrough settled while away", () => {
     await waitFor(() => expect(document.activeElement).toBe(heading));
     // Programmatic destination only, never a stop in the tab order.
     expect(heading).toHaveAttribute("tabindex", "-1");
+  });
+
+  it("NEVER tells a PM a fully sent walkthrough was not sent", async () => {
+    // The body reached the server and only the answer was lost, so a report may
+    // already exist. "Your walkthrough was not sent, choose the video again" is
+    // the sentence that puts a second 300MB body on the wire and a second
+    // report in front of the general contractor, which is the exact outcome the
+    // idempotency key exists to prevent.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).not.toHaveTextContent(/was not sent/i);
+    expect(panel).toHaveTextContent(/did not hear back/i);
+    expect(panel).toHaveTextContent(/check uploads below before sending/i);
+  });
+
+  it("clears the statement once a new video is picked", async () => {
+    // Otherwise "that upload did not finish" sits above the new upload and
+    // survives its success, and the screen carries two contradictory verdicts.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    const input = document.querySelector('input[type="file"]');
+    if (!input) throw new Error("no file input rendered");
+    await user.upload(
+      input as HTMLInputElement,
+      new File([new Uint8Array(64)], "next.mp4", { type: "video/mp4" }),
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
   });
 
   it("says a success was received, and points at Uploads", async () => {

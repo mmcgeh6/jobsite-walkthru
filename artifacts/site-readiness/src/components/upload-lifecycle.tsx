@@ -102,18 +102,25 @@ function useScreenWakeLock(inFlight: boolean): void {
   useEffect(() => {
     if (!inFlight) return;
 
+    const releaseListeners = new Map<WakeLockSentinelLike, () => void>();
     let epoch = 0;
     let sentinel: WakeLockSentinelLike | null = null;
     let disposed = false;
 
-    const onRelease = () => {
-      sentinel = null;
-      setWakeLockHeld(false);
-    };
-
+    /**
+     * Let go, and make any request still in flight let go too.
+     *
+     * THE EPOCH MOVES EVEN WHEN THERE IS NO SENTINEL YET, which an earlier
+     * version got wrong by returning early. Hiding the page while a request was
+     * pending left the epoch untouched, so that request resolved, passed the
+     * fence, and claimed the screen would stay awake while the page was hidden
+     * and the system had already refused to keep it.
+     */
     const drop = () => {
+      epoch += 1;
       if (!sentinel) return;
-      sentinel.removeEventListener("release", onRelease);
+      sentinel.removeEventListener("release", releaseListeners.get(sentinel)!);
+      releaseListeners.delete(sentinel);
       releaseWakeLock(sentinel);
       sentinel = null;
       setWakeLockHeld(false);
@@ -125,12 +132,27 @@ function useScreenWakeLock(inFlight: boolean): void {
       const mine = ++epoch;
       const next = await requestWakeLock();
       if (!next) return;
-      // Settled, disposed or superseded while the request was in flight. Let go
-      // immediately rather than leaving an untracked lock behind.
-      if (disposed || mine !== epoch) {
+      // Settled, disposed, hidden or superseded while the request was in
+      // flight. Let go immediately rather than leaving an untracked lock behind,
+      // or claiming one the page is no longer visible enough to hold.
+      if (
+        disposed ||
+        mine !== epoch ||
+        document.visibilityState !== "visible"
+      ) {
         releaseWakeLock(next);
         return;
       }
+      // BOUND TO THIS SENTINEL, not shared. A single shared callback lets a
+      // stale sentinel's release event clear the flag for a newer one that is
+      // genuinely held.
+      const onRelease = () => {
+        if (sentinel !== next) return;
+        releaseListeners.delete(next);
+        sentinel = null;
+        setWakeLockHeld(false);
+      };
+      releaseListeners.set(next, onRelease);
       sentinel = next;
       next.addEventListener("release", onRelease);
       setWakeLockHeld(true);

@@ -7,8 +7,8 @@ import {
   clearUploadActivity,
 } from "@/lib/upload-activity";
 
-const started = (attempt = 1) => ({
-  attempt,
+const started = (uploadId = 1) => ({
+  uploadId,
   ownerId: 7,
   fileName: "walkthrough.mp4",
   projectLabel: "Willow Creek",
@@ -235,6 +235,53 @@ describe("the screen wake lock", () => {
 
     expect(getWakeLockHeld()).toBe(false);
     expect(sentinel.release).toHaveBeenCalled();
+  });
+
+  it("does not claim a lock whose request resolved while the page was hidden", async () => {
+    // Hiding while a request is pending used to leave the epoch untouched,
+    // because the drop path returned early with no sentinel to let go of. The
+    // request then resolved, passed the fence, and painted "your screen will
+    // stay on" over a page the system had already stopped keeping awake.
+    const sentinel = fakeSentinel();
+    let resolveRequest: (value: unknown) => void = () => {};
+    stubWakeLock(
+      () =>
+        new Promise((resolve) => {
+          resolveRequest = resolve;
+        }),
+    );
+    render(<UploadLifecycle />);
+    act(() => beginUpload(started()));
+
+    act(() => setVisibility("hidden"));
+    await act(async () => {
+      resolveRequest(sentinel);
+      await Promise.resolve();
+    });
+
+    expect(getWakeLockHeld()).toBe(false);
+    expect(sentinel.release).toHaveBeenCalled();
+  });
+
+  it("ignores a stale sentinel's release event", async () => {
+    // One shared release callback let an old sentinel's event clear the flag
+    // for a newer one that really was held, so the screen stopped claiming a
+    // lock it still had.
+    const first = fakeSentinel();
+    const second = fakeSentinel();
+    const queue = [first, second];
+    stubWakeLock(() => Promise.resolve(queue.shift()));
+    render(<UploadLifecycle />);
+    act(() => beginUpload(started()));
+    await waitFor(() => expect(getWakeLockHeld()).toBe(true));
+
+    act(() => setVisibility("hidden"));
+    act(() => setVisibility("visible"));
+    await waitFor(() => expect(getWakeLockHeld()).toBe(true));
+
+    // The first sentinel is long gone; its late event must change nothing.
+    act(() => first.fireRelease());
+    expect(getWakeLockHeld()).toBe(true);
   });
 
   it("releases the lock when the upload settles", async () => {

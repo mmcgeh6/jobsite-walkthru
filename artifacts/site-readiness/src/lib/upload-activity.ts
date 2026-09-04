@@ -35,25 +35,45 @@ export type SettledOutcome =
   /** Accepted and queued. `duplicate` means the server recognised a resend. */
   | { kind: "accepted"; duplicate: boolean }
   /**
-   * It did not finish. The failure KIND is deliberately not carried: the live
-   * failure panel's controls all need the `File` a remount has lost, so a
+   * It did not finish, and no bytes reached the server unanswered, so nothing
+   * can have been queued. Safe to send again.
+   *
+   * The failure KIND below this distinction is deliberately not carried: the
+   * live failure panel's controls all need the `File` a remount has lost, so a
    * returning reader gets a statement and one way forward, not that panel.
    */
   | { kind: "failed" }
+  /**
+   * THE BODY WAS FULLY SENT AND THE ANSWER WAS LOST, which is not the same as
+   * failing and must never be told as one.
+   *
+   * A job may already exist. Collapsing this into `failed` was a real defect in
+   * the first cut of this store: the returning statement said "your walkthrough
+   * was not sent, choose the video again", which invites a second 300MB
+   * transfer and a second report reaching the general contractor. That is the
+   * exact outcome the idempotency key exists to prevent, undone by a sentence.
+   */
+  | { kind: "receipt-unknown" }
   /** The person stopped it on purpose, or picked a different video. */
   | { kind: "stopped" };
 
 type Started = {
   /**
-   * The hook's attempt token, so a settle can only retire the attempt it
+   * An id from `nextUploadId()`, so a settle can only retire the attempt it
    * belongs to.
    *
-   * `stop()` and `reset()` both bump that token and then abort, and the abort's
-   * `onError` lands afterwards carrying the OLD token. Without this, a stop
-   * during one upload could retire the record of the next one, and a superseded
-   * attempt could clear an in-flight latch that is still true.
+   * `stop()` and `reset()` both bump the hook's own token and then abort, and
+   * the abort's `onError` lands afterwards carrying the OLD one. Without a
+   * fence, a stop during one upload could retire the record of the next.
+   *
+   * IT IS NOT THE HOOK'S ATTEMPT NUMBER, and that distinction is the whole
+   * reason this is allocated here. The hook's counter is a ref initialised to
+   * zero per instance, so a remount hands the new hook attempt 1 while an old
+   * request is still on the wire owning attempt 1 as well. The old one settling
+   * would then retire the LIVE record, releasing the unload guard and the wake
+   * lock mid-transfer and telling the screen an upload finished that had not.
    */
-  attempt: number;
+  uploadId: number;
   ownerId: number;
   fileName: string;
   projectLabel: string;
@@ -98,6 +118,18 @@ export function subscribeToUploadActivity(listener: () => void): () => void {
 
 export function getUploadActivity(): UploadActivity {
   return activity;
+}
+
+/**
+ * Monotonic for the life of the tab, and deliberately module scope.
+ *
+ * A per-hook counter cannot do this job: see `uploadId` above.
+ */
+let lastUploadId = 0;
+
+export function nextUploadId(): number {
+  lastUploadId += 1;
+  return lastUploadId;
 }
 
 export function beginUpload(started: Started): void {
@@ -145,13 +177,13 @@ export function isUploadInFlight(): boolean {
  * Publishing always and letting a COMMITTED effect acknowledge is the version
  * that cannot silently lose an outcome.
  */
-export function settleUpload(attempt: number, outcome: SettledOutcome): void {
+export function settleUpload(uploadId: number, outcome: SettledOutcome): void {
   if (activity.status !== "uploading") return;
-  if (activity.attempt !== attempt) return;
+  if (activity.uploadId !== uploadId) return;
   const { ownerId, fileName, projectLabel, startedAt } = activity;
   publish({
     status: "settled",
-    attempt,
+    uploadId,
     ownerId,
     fileName,
     projectLabel,
@@ -187,6 +219,7 @@ export function clearUploadActivity(): void {
 /** The whole store, for a test that needs a clean slate. */
 export function resetUploadActivityForTest(): void {
   activity = IDLE;
+  lastUploadId = 0;
   listeners.clear();
 }
 

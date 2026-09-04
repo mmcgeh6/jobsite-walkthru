@@ -13,7 +13,7 @@ import {
   clearHeldKeyIfMatches,
   keySurvivesFailure,
 } from "./walkthrough-idempotency";
-import { beginUpload, settleUpload } from "./upload-activity";
+import { beginUpload, nextUploadId, settleUpload } from "./upload-activity";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -180,6 +180,14 @@ type UploadAttempt = {
    * phone changing hands.
    */
   owner: UploadOwner;
+  /**
+   * The store's id for this attempt, allocated at `start()`.
+   *
+   * Separate from `attempt` above, which is the hook's own UI fence and is a
+   * ref initialised to zero per instance. Only a module-scoped id can tell two
+   * hook instances' first attempts apart.
+   */
+  uploadId: number;
 };
 
 export type UploadOwner = {
@@ -324,11 +332,11 @@ export function useWalkthroughUpload(options: {
         },
       });
     },
-    onSuccess: (job, { attempt, metrics, owner, input }) => {
+    onSuccess: (job, { attempt, metrics, owner, input, uploadId }) => {
       // BEFORE THE FENCE, like `reportOnce` below and for the same reason: an
       // attempt that settles after the person moved on still has to record what
       // it did. The store fences on the attempt token itself.
-      settleUpload(attempt, {
+      settleUpload(uploadId, {
         kind: "accepted",
         duplicate: (job as ReportJobAccepted | null)?.duplicate === true,
       });
@@ -375,7 +383,7 @@ export function useWalkthroughUpload(options: {
       // next fetch.
       if (accepted) onAccepted(accepted);
     },
-    onError: (error, { attempt, metrics, owner, input }) => {
+    onError: (error, { attempt, metrics, owner, input, uploadId }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not
       // treat a rejected promise as a cancellation whatever it rejects with. So
       // the stop path is mapped explicitly rather than hoped for, and it must
@@ -395,7 +403,7 @@ export function useWalkthroughUpload(options: {
         // behind here would latch "still uploading" for the life of the tab:
         // a permanent line on the dashboard and an unload prompt on every
         // navigation, with no unmount to clear either.
-        settleUpload(attempt, { kind: "stopped" });
+        settleUpload(uploadId, { kind: "stopped" });
         // The ONE settled attempt that reports nothing. A deliberate Stop, and
         // a `reset()` from picking a different video, are not failures, and
         // counting them would make the failure count a measure of how often
@@ -406,7 +414,17 @@ export function useWalkthroughUpload(options: {
         return;
       }
       const failure = classify(error, metrics.bodyFullySent);
-      settleUpload(attempt, { kind: "failed" });
+      // THE ONE DISTINCTION THAT CROSSES INTO THE STORE. A fully sent body with
+      // no answer may already have queued a report, so a returning reader must
+      // not be told the walkthrough was not sent: that sentence invites a second
+      // transfer and a second report to the general contractor. Every other kind
+      // collapses, because none of them can have queued anything.
+      settleUpload(
+        uploadId,
+        failure.kind === "receipt-unknown"
+          ? { kind: "receipt-unknown" }
+          : { kind: "failed" },
+      );
       // Only a refusal the SERVER gave spends the key, which is the rule
       // `keySurvivesFailure` already encodes. A transport failure leaves "did
       // they receive it" open, and that is the whole case the key exists for.
@@ -439,8 +457,9 @@ export function useWalkthroughUpload(options: {
       // Announced to the store BEFORE the mutation, so a screen mounting during
       // the request already sees an upload in flight, and so the unload guard
       // above the router is armed for the whole of it.
+      const uploadId = nextUploadId();
       beginUpload({
-        attempt: attemptRef.current,
+        uploadId,
         ownerId: owner.userId,
         fileName: owner.fileName,
         projectLabel: owner.projectLabel,
@@ -451,6 +470,7 @@ export function useWalkthroughUpload(options: {
         attempt: attemptRef.current,
         metrics: freshMetrics(),
         owner,
+        uploadId,
       });
     },
     [mutation],

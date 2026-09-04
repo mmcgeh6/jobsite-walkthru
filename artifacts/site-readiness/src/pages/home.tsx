@@ -387,6 +387,11 @@ export function Home() {
       // refusing. Found by review; the test drives that exact sequence.
       setRefusedForSize(null);
       setLastAccepted(null);
+      // The statement about the walkthrough they left behind. Picking a new
+      // video is the moment it stops being the answer to anything: without this
+      // "that upload did not finish" sits above the new one and survives its
+      // success, so the screen carries two contradictory verdicts at once.
+      setDetachedOutcome(null);
       resetUpload();
 
       if (
@@ -803,14 +808,22 @@ export function Home() {
                         : "Upload received while you were away."
                       : detachedOutcome.outcome.kind === "stopped"
                         ? "That upload was stopped."
-                        : "That upload did not finish."}
+                        : detachedOutcome.outcome.kind === "receipt-unknown"
+                          ? "That upload may have gone through."
+                          : "That upload did not finish."}
                   </p>
                   <p className="text-base text-balance">
                     {detachedOutcome.outcome.kind === "accepted"
                       ? detachedOutcome.outcome.duplicate
                         ? "The same walkthrough, so there is no second report."
                         : "The report is building. See Uploads below."
-                      : "Your walkthrough was not sent. Choose the video again to send it."}
+                      : detachedOutcome.outcome.kind === "receipt-unknown"
+                        ? // NEVER "was not sent" for this one. The whole body
+                          // reached the server and only the answer was lost, so
+                          // a report may already exist; telling the PM to send
+                          // it again is how the general contractor gets two.
+                          "The whole video was sent but the app did not hear back. Check Uploads below before sending it again."
+                        : "Your walkthrough was not sent. Choose the video again to send it."}
                   </p>
                 </div>
               )}
