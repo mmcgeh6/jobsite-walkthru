@@ -4,6 +4,7 @@ import {
   nextUploadId,
   beginUpload,
   clearUploadActivity,
+  clearUploadActivityExcept,
   getUploadActivity,
   isUploadInFlight,
   settleUpload,
@@ -154,5 +155,29 @@ describe("subscribers", () => {
     settleUpload(1, { kind: "failed" });
     acknowledgeUploadOutcome();
     expect(getUploadActivity()).toBe(first);
+  });
+});
+
+describe("the owner-aware sweep for a tab that changed hands", () => {
+  it("drops a record belonging to somebody else", () => {
+    beginUpload(started({ ownerId: 7 }));
+    clearUploadActivityExcept(9);
+    expect(getUploadActivity().status).toBe("idle");
+  });
+
+  it("KEEPS the confirmed person's own record", () => {
+    // A session expiring and the same person signing back in must not lose the
+    // upload they are watching. This is also why the sweep asks who the record
+    // belongs to rather than who held the tab: a 401 sets the remembered holder
+    // to null before the next sign in, so a "did somebody else hold this tab"
+    // guard is disarmed by exactly the sequence it was written for.
+    beginUpload(started({ ownerId: 7 }));
+    clearUploadActivityExcept(7);
+    expect(isUploadInFlight()).toBe(true);
+  });
+
+  it("does nothing when there is no record", () => {
+    clearUploadActivityExcept(7);
+    expect(getUploadActivity().status).toBe("idle");
   });
 });

@@ -129,12 +129,41 @@ export default function UploadStatesLab() {
           </p>
         </section>
 
+        <section data-lab="accepted">
+          <p className="text-base font-semibold">
+            Upload received. The report is building, see Uploads below.
+          </p>
+        </section>
+
+        {FAILURES.map(({ key, label, failure }) => (
+          <section key={key} data-lab={`failure-${key}`} className="space-y-2">
+            <h2 className="text-xs font-mono uppercase text-muted-foreground">
+              {label}
+            </h2>
+            <UploadFailurePanel
+              failure={failure}
+              projectLabel="Perry’s - Cypress Wood"
+              onRetry={noop}
+              onRemove={noop}
+              onCheckJobs={noop}
+            />
+          </section>
+        ))}
+
         {/*
           The three states a project manager reaches by LEAVING, which the
           browser gate cannot drive on the real screen: reaching them there
           needs an upload in flight and a route change, and route interception
           emits no upload progress at all. Static renders of the same markup, so
           the gate can measure their contrast and touch targets.
+
+          LAST ON THE PAGE, and that is load bearing rather than tidy. The gate
+          measures painted contrast by screenshotting a single pixel with a
+          viewport clip, which throws when the target has been pushed below the
+          fold. Adding these three above the failure sections moved
+          `failure-incomplete` off screen and the probe for its recovery
+          sentence stopped measuring anything, which the gate reports as a
+          failure rather than a pass. Anything new belongs at the bottom.
         */}
         <section data-lab="wake-lock-held">
           <p className="text-sm text-muted-foreground">
@@ -164,27 +193,6 @@ export default function UploadStatesLab() {
             Your walkthrough was not sent. Choose the video again to send it.
           </p>
         </section>
-
-        <section data-lab="accepted">
-          <p className="text-base font-semibold">
-            Upload received. The report is building, see Uploads below.
-          </p>
-        </section>
-
-        {FAILURES.map(({ key, label, failure }) => (
-          <section key={key} data-lab={`failure-${key}`} className="space-y-2">
-            <h2 className="text-xs font-mono uppercase text-muted-foreground">
-              {label}
-            </h2>
-            <UploadFailurePanel
-              failure={failure}
-              projectLabel="Perry’s - Cypress Wood"
-              onRetry={noop}
-              onRemove={noop}
-              onCheckJobs={noop}
-            />
-          </section>
-        ))}
       </div>
     </Layout>
   );

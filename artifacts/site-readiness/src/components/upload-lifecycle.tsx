@@ -205,6 +205,8 @@ export function getWakeLockHeld(): boolean {
 
 /** For a test that needs a clean slate; the flag is module state. */
 export function resetWakeLockHeldForTest(): void {
+  // The VALUE only, matching `resetUploadActivityForTest`. Clearing the
+  // listener set would silently unsubscribe any component that outlives the
+  // reset, which turns a real subscription bug into a green test.
   wakeLockHeld = false;
-  heldListeners.clear();
 }

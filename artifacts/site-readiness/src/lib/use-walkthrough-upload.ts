@@ -13,7 +13,12 @@ import {
   clearHeldKeyIfMatches,
   keySurvivesFailure,
 } from "./walkthrough-idempotency";
-import { beginUpload, nextUploadId, settleUpload } from "./upload-activity";
+import {
+  beginUpload,
+  nextUploadId,
+  settleUpload,
+  type SettledOutcome,
+} from "./upload-activity";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -117,6 +122,32 @@ function classify(error: unknown, bodyFullySent: boolean): UploadFailure {
   return bodyFullySent
     ? { kind: "receipt-unknown" }
     : { kind: "incomplete", percent: null };
+}
+
+/**
+ * How a failure reads to somebody who was not watching the screen.
+ *
+ * THREE OUTCOMES, NOT TWO, and each collapse below is deliberate while each
+ * split is load bearing.
+ *
+ * `receipt-unknown` splits because the body was fully sent and a report may
+ * already exist: calling that "not sent" invites a second transfer and a second
+ * report at the general contractor.
+ *
+ * A refusal splits because the server ANSWERED. Repeating the request earns the
+ * same answer after another full transfer, which is the reason `classify`
+ * separates the 409 for the live panel, and `keySurvivesFailure` has already
+ * spent the key, so a resend mints a fresh one and can queue a real duplicate.
+ *
+ * Everything else collapses, because none of it reached the server intact and
+ * sending it again is the right advice.
+ */
+export function detachedOutcomeFor(failure: UploadFailure): SettledOutcome {
+  if (failure.kind === "receipt-unknown") return { kind: "receipt-unknown" };
+  if (failure.kind === "refused" || failure.kind === "jobsite-conflict") {
+    return { kind: "refused" };
+  }
+  return { kind: "failed" };
 }
 
 /**
@@ -419,12 +450,7 @@ export function useWalkthroughUpload(options: {
       // not be told the walkthrough was not sent: that sentence invites a second
       // transfer and a second report to the general contractor. Every other kind
       // collapses, because none of them can have queued anything.
-      settleUpload(
-        uploadId,
-        failure.kind === "receipt-unknown"
-          ? { kind: "receipt-unknown" }
-          : { kind: "failed" },
-      );
+      settleUpload(uploadId, detachedOutcomeFor(failure));
       // Only a refusal the SERVER gave spends the key, which is the rule
       // `keySurvivesFailure` already encodes. A transport failure leaves "did
       // they receive it" open, and that is the whole case the key exists for.

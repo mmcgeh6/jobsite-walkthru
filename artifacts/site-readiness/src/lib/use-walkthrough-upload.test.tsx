@@ -2,7 +2,10 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { useWalkthroughUpload } from "./use-walkthrough-upload";
+import {
+  detachedOutcomeFor,
+  useWalkthroughUpload,
+} from "./use-walkthrough-upload";
 import { reportUploadOutcome } from "./observability";
 import { stubXhr, type XhrStub } from "@/test/utils";
 import {
@@ -172,5 +175,37 @@ describe("one attempt, one event", () => {
     expect(reported.mock.calls.map((c) => c[0]?.outcome)).toEqual([
       "succeeded",
     ]);
+  });
+});
+
+describe("how a failure reads to somebody who was not watching", () => {
+  it("keeps receipt-unknown apart, because a report may already exist", () => {
+    expect(detachedOutcomeFor({ kind: "receipt-unknown" })).toEqual({
+      kind: "receipt-unknown",
+    });
+  });
+
+  it("keeps a refusal apart, because repeating it earns the same answer", () => {
+    // Both refusal kinds. The 409 is the one `classify` separates for the live
+    // panel precisely so nothing offers to send the same body again.
+    expect(detachedOutcomeFor({ kind: "refused", message: "no" })).toEqual({
+      kind: "refused",
+    });
+    expect(
+      detachedOutcomeFor({ kind: "jobsite-conflict", message: "no" }),
+    ).toEqual({ kind: "refused" });
+  });
+
+  it("collapses everything that never reached the server", () => {
+    // These are the ones where "choose the video again" is the right advice.
+    expect(detachedOutcomeFor({ kind: "incomplete", percent: 62 })).toEqual({
+      kind: "failed",
+    });
+    expect(detachedOutcomeFor({ kind: "file-unavailable" })).toEqual({
+      kind: "failed",
+    });
+    expect(detachedOutcomeFor({ kind: "unauthorized" })).toEqual({
+      kind: "failed",
+    });
   });
 });

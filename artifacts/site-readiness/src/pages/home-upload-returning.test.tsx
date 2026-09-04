@@ -236,6 +236,65 @@ describe("coming back after a walkthrough settled while away", () => {
     );
   });
 
+  it("still lets the PM send, behind two taps, rather than stranding them", async () => {
+    // THE DEAD END THIS REPLACED. The warning blocks Generate, which is right,
+    // but after a navigation there is no failure panel to carry the live path's
+    // two-tap confirm, so there was no way through at all: not for that
+    // walkthrough and not for any other, for the life of the mount. The only
+    // escape a PM would find is navigating away, which drops the warning and
+    // hands them a ONE-tap Generate, so the dead end and the duplicate-report
+    // hole were the same bug.
+    stubAll();
+    const xhr = stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+    await pickVideoAndProject(user);
+
+    const resend = await screen.findByTestId("detached-resend");
+    // One tap arms, and sends nothing.
+    await user.click(resend);
+    expect(xhr.instances.length).toBe(0);
+    expect(resend).toHaveTextContent(/yes, send it again/i);
+    // The second tap is where the PM commits, and it is told what it costs.
+    expect(screen.getByText(/makes a second report/i)).toBeTruthy();
+
+    await user.click(resend);
+    await waitFor(() => expect(xhr.instances.length).toBe(1));
+  });
+
+  it("offers no way through when nothing is uncertain, which is the control", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+    await pickVideoAndProject(user);
+
+    expect(screen.queryByTestId("detached-resend")).toBeNull();
+  });
+
+  it("does not invite a resend of a walkthrough the server refused", async () => {
+    // The 409 is separated in `classify` because repeating it earns the same
+    // answer after another full transfer, and the key is already spent so a
+    // resend mints a fresh one and can queue a real duplicate. "Was not sent"
+    // is also simply false: the server received the body and declined it.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "refused" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/was not accepted/i);
+    expect(panel).not.toHaveTextContent(/was not sent/i);
+    expect(panel).not.toHaveTextContent(/choose the video again to send it/i);
+  });
+
   it("does NOT warn after an ordinary failure, which is the control", async () => {
     // Only a fully sent body earns the warning. Latching it on every failure
     // would put a permanent block in front of a PM whose upload provably never

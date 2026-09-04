@@ -54,6 +54,19 @@ export type SettledOutcome =
    * exact outcome the idempotency key exists to prevent, undone by a sentence.
    */
   | { kind: "receipt-unknown" }
+  /**
+   * THE SERVER RECEIVED IT AND SAID NO, which is not "it was not sent" and must
+   * never invite a resend.
+   *
+   * Covers a plain refusal and the 409 for a walkthrough already filed against
+   * a different jobsite. `classify` separates those two for the live panel
+   * because they need opposite controls, and this kind exists for the half of
+   * that reasoning which still applies once the video is gone: repeating the
+   * request earns the same answer, after another full transfer on a jobsite
+   * link. `keySurvivesFailure` already spends the key on both, so a resend
+   * mints a new one and can queue a genuine duplicate.
+   */
+  | { kind: "refused" }
   /** The person stopped it on purpose, or picked a different video. */
   | { kind: "stopped" };
 
@@ -221,6 +234,26 @@ export function acknowledgeUploadOutcome(): void {
  * See the memo for the open question of whether sign out should abort.
  */
 export function clearUploadActivity(): void {
+  publish(IDLE);
+}
+
+/**
+ * Drop the record unless it belongs to `userId`.
+ *
+ * THE SWEEP FOR A TAB THAT CHANGED HANDS, and it is owner-aware rather than
+ * conditional on the previous holder for a reason a red team found: a session
+ * expiring sets the tab's remembered person to null before the next person
+ * signs in, so a guard of the form "only sweep if somebody else held this tab"
+ * never fires on exactly the path it was written for. Asking who the RECORD
+ * belongs to cannot be disarmed that way, and it is the same shape
+ * `clearDraftsExcept` already uses one line above the call site.
+ *
+ * Keeping the confirmed person's own record is what lets a session expire and
+ * the same person sign back in without losing the upload they are watching.
+ */
+export function clearUploadActivityExcept(userId: number): void {
+  if (activity.status === "idle") return;
+  if (activity.ownerId === userId) return;
   publish(IDLE);
 }
 

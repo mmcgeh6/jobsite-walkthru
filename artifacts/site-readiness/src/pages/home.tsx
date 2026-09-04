@@ -224,6 +224,7 @@ export function Home() {
       // The server has answered, so the doubt a previous attempt left is
       // settled and the warning above Generate comes down.
       setDetachedReceiptUnknown(false);
+      setConfirmingDetachedResend(false);
       // The key is spent in the hook now, beside the outcome report, because
       // this callback only runs for a non-empty body and the server has
       // answered either way.
@@ -322,6 +323,9 @@ export function Home() {
    * settles the question.
    */
   const [detachedReceiptUnknown, setDetachedReceiptUnknown] = useState(false);
+  /** Second tap armed for the resend above. Same two-step as the live panel. */
+  const [confirmingDetachedResend, setConfirmingDetachedResend] =
+    useState(false);
   const detachedOutcomeRef = useRef<HTMLParagraphElement>(null);
 
   // Announced by MOVING FOCUS, not by trusting the region to speak on mount.
@@ -408,6 +412,9 @@ export function Home() {
       // "that upload did not finish" sits above the new one and survives its
       // success, so the screen carries two contradictory verdicts at once.
       setDetachedOutcome(null);
+      // Disarmed by a new pick, like the panel's own confirm: the second tap
+      // must commit to the submission the PM is looking at now.
+      setConfirmingDetachedResend(false);
       resetUpload();
 
       if (
@@ -840,7 +847,9 @@ export function Home() {
                         ? "That upload was stopped."
                         : detachedOutcome.outcome.kind === "receipt-unknown"
                           ? "That upload may have gone through."
-                          : "That upload did not finish."}
+                          : detachedOutcome.outcome.kind === "refused"
+                            ? "That upload was not accepted."
+                            : "That upload did not finish."}
                   </p>
                   <p className="text-base text-balance">
                     {detachedOutcome.outcome.kind === "accepted"
@@ -853,7 +862,14 @@ export function Home() {
                           // a report may already exist; telling the PM to send
                           // it again is how the general contractor gets two.
                           "The whole video was sent but the app did not hear back. Check Uploads below before sending it again."
-                        : "Your walkthrough was not sent. Choose the video again to send it."}
+                        : detachedOutcome.outcome.kind === "refused"
+                          ? // The server ANSWERED. Sending the same video again
+                            // earns the same answer after another full transfer,
+                            // which is why the live panel withholds Try again on
+                            // a 409. Saying "was not sent" here would be false
+                            // as well as expensive.
+                            "The server did not accept it. Sending the same video to the same jobsite again will be refused the same way."
+                          : "Your walkthrough was not sent. Choose the video again to send it."}
                   </p>
                 </div>
               )}
@@ -1220,6 +1236,56 @@ export function Home() {
                         {blockedReason}
                       </p>
                     )}
+                    {/*
+                      THE WAY THROUGH THE RESEND WARNING, and without it the
+                      warning is a dead end rather than friction.
+
+                      A walkthrough whose answer was lost blocks Generate,
+                      which is right: a report may already exist. On the LIVE
+                      path the failure panel carries a two-tap confirm that
+                      calls the same handler directly, so the project manager
+                      can still decide to send. After a navigation there is no
+                      panel, because the video the panel's controls need is
+                      gone with the remount, so this half had no exit at all: a
+                      red team found the PM could not send that walkthrough or
+                      any other for the life of the mount, and the only escape
+                      they would find is navigating away, which drops the
+                      warning and hands them a one-tap Generate. The dead end
+                      and the hole were the same bug.
+
+                      Two taps, same words and same shape as the panel's, and
+                      it bypasses `blockedReason` the way `onRetry` does.
+                    */}
+                    {detachedReceiptUnknown &&
+                      !isUploading &&
+                      file &&
+                      project && (
+                        <div className="mt-3 space-y-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => {
+                              if (!confirmingDetachedResend) {
+                                setConfirmingDetachedResend(true);
+                                return;
+                              }
+                              handleGenerate();
+                            }}
+                            aria-describedby="detached-resend-note"
+                            className="w-full rounded-none font-mono text-xs uppercase"
+                            data-testid="detached-resend"
+                          >
+                            {confirmingDetachedResend
+                              ? "Yes, Send It Again"
+                              : "Send It Again"}
+                          </Button>
+                          <p id="detached-resend-note" className="text-sm">
+                            {confirmingDetachedResend
+                              ? "Sends the whole video again from the beginning. If the first one did reach the server, this makes a second report."
+                              : "Check Uploads below first. That walkthrough may already be building."}
+                          </p>
+                        </div>
+                      )}
                     {/*
                       THE UPLOAD STATE LIVES HERE, directly under the control
                       that starts it, and that placement was reversed during
