@@ -532,3 +532,106 @@ export function initSentry(): boolean {
     return false;
   }
 }
+
+/**
+ * What one walkthrough upload attempt did.
+ *
+ * `bytesTotal` is the whole multipart body as the transport counted it, and it
+ * is null when the transport could not say. The video's own `File.size` is
+ * deliberately never substituted: two different units under one field name is a
+ * worse number than a missing one.
+ *
+ * `bodySentMs` is null when the body never finished leaving the device, and it
+ * is what separates a slow link from a slow server. `elapsedMs` alone cannot:
+ * it spans the transfer AND the server storing several hundred megabytes, so on
+ * its own a slow API reads as a slow jobsite connection.
+ */
+export type UploadOutcome = {
+  outcome: "succeeded" | "failed";
+  /** The `UploadFailure` discriminant. The failure MESSAGE never appears here. */
+  failure?: string;
+  /** Present when the server answered at all. */
+  status?: number;
+  /** Successes only: the server replayed a report this key had already made. */
+  duplicate?: boolean;
+  bytesSent: number;
+  bytesTotal: number | null;
+  percent: number | null;
+  elapsedMs: number;
+  bodySentMs: number | null;
+  bodyFullySent: boolean;
+};
+
+/**
+ * The upload's only instrument.
+ *
+ * WHY THIS EXISTS. `report_jobs` gets a row only after the video is stored, so
+ * an upload that fails leaves no trace in any table, log or screen. Nothing in
+ * the product could say how often an upload fails, how far it got, or how long a
+ * jobsite link takes, and two other decisions are parked on that missing number.
+ *
+ * WHY THE MESSAGE IS PARAMETERIZED, which is the load bearing line in this
+ * function. Sentry's browser defaults include the Dedupe integration and this
+ * module passes no `integrations`, so it is on. Dedupe drops an event whose
+ * `message`, `fingerprint` and stack frames match the previously KEPT event, and
+ * it reads neither tags nor extra, which is exactly the shape a counter with a
+ * constant message has. `previousEvent` only advances on a keep, so a run of
+ * identical outcomes ships ONE: three retries of one failing upload would count
+ * as one failure, in the direction that makes the product look healthier than it
+ * is. `_isSameMessageEvent` returns false the moment both events lack
+ * `event.message`, and a parameterized string populates `logentry` instead, so
+ * these events are never candidates. A per-event fingerprint would also work and
+ * would scatter every upload into an issue of its own; dropping Dedupe would
+ * weaken the error stream to fix a counter. `upload-telemetry-dedupe.test.ts`
+ * drives the REAL integration and fails if this stops holding, because a spy on
+ * `captureMessage` passes against the broken version.
+ *
+ * WHAT IT CARRIES, AND WHAT IT MUST NEVER CARRY. No filename, no jobsite name,
+ * no project id. The filename is the sharp one: `original_filename` is what the
+ * server declares to the analysis for a file the phone did not label, so it is
+ * client data rather than decoration. Two `UploadFailure` kinds carry a server
+ * SENTENCE, and the 409 sentence names the jobsite, so only the discriminant
+ * kind is ever put on a tag. Nothing in the scrub chain reads `tags`, so that
+ * rule has no backstop in the scrubbers and is asserted directly instead.
+ *
+ * These are `info` level events on the error quota, which is the cost of reusing
+ * the sink that is already armed rather than building a second one. One event
+ * per upload attempt, against a product that has produced a single-digit number
+ * of reports to date.
+ *
+ * Safe uninitialized, and never throws: an upload must not fail because
+ * monitoring did.
+ */
+export function reportUploadOutcome(report: UploadOutcome): void {
+  try {
+    Sentry.captureMessage(
+      Sentry.parameterize`walkthrough upload ${report.outcome}`,
+      {
+        level: "info",
+        tags: {
+          "upload.outcome": report.outcome,
+          ...(report.failure === undefined
+            ? {}
+            : { "upload.failure": report.failure }),
+          ...(report.status === undefined
+            ? {}
+            : { "upload.status": String(report.status) }),
+          ...(report.duplicate === undefined
+            ? {}
+            : { "upload.duplicate": String(report.duplicate) }),
+        },
+        extra: {
+          bytes_sent: report.bytesSent,
+          bytes_total: report.bytesTotal,
+          percent: report.percent,
+          elapsed_ms: report.elapsedMs,
+          body_sent_ms: report.bodySentMs,
+          body_fully_sent: report.bodyFullySent,
+        },
+      },
+    );
+  } catch (err) {
+    // A monitoring failure must not change what the upload screen does.
+    console.warn("monitoring: upload outcome capture failed", err);
+  }
+}

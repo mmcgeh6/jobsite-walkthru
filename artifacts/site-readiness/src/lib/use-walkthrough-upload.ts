@@ -8,6 +8,7 @@ import {
   UploadTransportError,
   type WalkthroughUploadInput,
 } from "./upload-walkthrough";
+import { reportUploadOutcome } from "./observability";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -131,6 +132,67 @@ export function announcementBand(percent: number | null): number | null {
   return band <= 0 ? null : Math.min(band, 4);
 }
 
+/**
+ * What one attempt measured about itself.
+ *
+ * MUTABLE, AND OWNED BY THAT ATTEMPT ALONE. It used to be a set of refs on the
+ * hook, which is one slot written by whichever attempt ran most recently, so a
+ * late callback read the numbers of a different upload: an attempt that failed
+ * at 62% followed by one refused instantly would report the first attempt's
+ * 6200 bytes for a request that sent nothing. React Query hands the original
+ * variables back to `onSuccess` and `onError`, so hanging the numbers there
+ * makes every callback read the attempt that actually settled.
+ */
+type UploadMetrics = {
+  startedAt: number;
+  bytesSent: number;
+  bytesTotal: number | null;
+  percent: number | null;
+  bodySentMs: number | null;
+  bodyFullySent: boolean;
+};
+
+type UploadAttempt = {
+  input: WalkthroughUploadInput;
+  attempt: number;
+  metrics: UploadMetrics;
+};
+
+/**
+ * Monotonic, never the wall clock: a device correcting its time mid-upload
+ * would otherwise be able to report a negative duration.
+ */
+function now(): number {
+  return performance.now();
+}
+
+function freshMetrics(): UploadMetrics {
+  return {
+    startedAt: now(),
+    bytesSent: 0,
+    bytesTotal: null,
+    percent: null,
+    bodySentMs: null,
+    bodyFullySent: false,
+  };
+}
+
+/**
+ * The measured half of an outcome. `startedAt` is the one field that does not
+ * cross over: it is an origin on this device's clock, and what the instrument
+ * wants is the duration.
+ */
+function measured(metrics: UploadMetrics) {
+  return {
+    bytesSent: metrics.bytesSent,
+    bytesTotal: metrics.bytesTotal,
+    percent: metrics.percent,
+    elapsedMs: now() - metrics.startedAt,
+    bodySentMs: metrics.bodySentMs,
+    bodyFullySent: metrics.bodyFullySent,
+  };
+}
+
 export function useWalkthroughUpload(options: {
   onAccepted: (job: ReportJobAccepted) => void;
 }) {
@@ -147,30 +209,32 @@ export function useWalkthroughUpload(options: {
   // person has started a second attempt. A handler whose token is stale returns
   // without touching anything.
   const attemptRef = useRef(0);
-  // Which attempt the mutation currently in flight belongs to. The token above
-  // fenced the transport's own handlers; this fences REACT QUERY's, which land
-  // separately and just as late. Without it a superseded attempt's onError can
-  // paint a failure over the attempt started after it.
-  const inFlightAttemptRef = useRef(-1);
-  // The raw counts the classification reads. Deliberately NOT the rendered
-  // percentage: that is floored and throttled, and a rounded 99.6% would read
-  // as a completed body and warn about a duplicate that cannot exist.
-  const bodyFullySentRef = useRef(false);
 
   const mutation = useMutation({
     ...walkthroughUploadMutationOptions,
-    mutationFn: (input: WalkthroughUploadInput) => {
+    mutationFn: ({ input, attempt, metrics }: UploadAttempt) => {
       const controller = new AbortController();
       controllerRef.current = controller;
-      const attempt = attemptRef.current;
-      inFlightAttemptRef.current = attempt;
-      bodyFullySentRef.current = false;
+      metrics.startedAt = now();
       return uploadWalkthrough(input, {
         signal: controller.signal,
         onProgress: (progress) => {
+          // RECORDED BEFORE THE FENCE AND BEFORE THE PHASE BRANCH, both
+          // deliberately. Before the fence, because a superseded attempt still
+          // reports its own outcome and its numbers have to be right. Before
+          // the branch, because the transport's `finishing` sample is the one
+          // that carries the FINAL byte count: a browser is not obliged to
+          // deliver a last progress sample at loaded === total, so returning
+          // early here used to leave a fully sent body reported as a short one.
+          metrics.bytesSent = progress.loaded;
+          metrics.bytesTotal = progress.total;
+          metrics.percent = progress.percent;
+          if (progress.phase === "finishing") {
+            metrics.bodyFullySent = true;
+            metrics.bodySentMs = now() - metrics.startedAt;
+          }
           if (attempt !== attemptRef.current) return;
           if (progress.phase === "finishing") {
-            bodyFullySentRef.current = true;
             setState({ status: "finishing" });
             setAnnouncement("Upload sent. Confirming receipt.");
             return;
@@ -199,8 +263,19 @@ export function useWalkthroughUpload(options: {
         },
       });
     },
-    onSuccess: (job, _input, _ctx) => {
-      if (inFlightAttemptRef.current !== attemptRef.current) return;
+    onSuccess: (job, { attempt, metrics }) => {
+      // OUTSIDE the fence, on purpose, and it is the only thing here that is.
+      // The fence stops a stale attempt painting the screen; this paints
+      // nothing. A success that lands after the person picked a different video
+      // still created a real report, and dropping it would leave the failure
+      // count divided by a denominator that is missing exactly the successes
+      // nobody watched.
+      reportUploadOutcome({
+        ...measured(metrics),
+        outcome: "succeeded",
+        duplicate: job.duplicate,
+      });
+      if (attempt !== attemptRef.current) return;
       setState({ status: "idle" });
       // The ONLY thing a project manager using VoiceOver gets out of this. The
       // panel that appears is visual; without a sentence here the screen goes
@@ -214,11 +289,7 @@ export function useWalkthroughUpload(options: {
       );
       onAccepted(job);
     },
-    onError: (error) => {
-      // A superseded attempt has nothing to say. `stop()` and `reset()` both
-      // bump the token and both set the state they want, so dropping this
-      // callback loses nothing.
-      if (inFlightAttemptRef.current !== attemptRef.current) return;
+    onError: (error, { attempt, metrics }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not
       // treat a rejected promise as a cancellation whatever it rejects with. So
       // the stop path is mapped explicitly rather than hoped for, and it must
@@ -232,14 +303,27 @@ export function useWalkthroughUpload(options: {
       // assumed: jsdom 30 reports `instanceof Error` false for
       // `new DOMException("Aborted", "AbortError")`.
       if ((error as { name?: string })?.name === "AbortError") {
+        // The ONE settled attempt that reports nothing. A deliberate Stop, and
+        // a `reset()` from picking a different video, are not failures, and
+        // counting them would make the failure count a measure of how often
+        // somebody changed their mind. It is why the count is a floor.
+        if (attempt !== attemptRef.current) return;
         setState({ status: "stopped" });
         setAnnouncement("Upload stopped. Your video is still attached.");
         return;
       }
-      setState({
-        status: "failed",
-        failure: classify(error, bodyFullySentRef.current),
+      const failure = classify(error, metrics.bodyFullySent);
+      reportUploadOutcome({
+        ...measured(metrics),
+        outcome: "failed",
+        failure: failure.kind,
+        ...(error instanceof ApiError ? { status: error.status } : {}),
       });
+      // A superseded attempt has nothing to SAY. `stop()` and `reset()` both
+      // bump the token and both set the state they want, so dropping the paint
+      // loses nothing. The measurement above is not dropped with it.
+      if (attempt !== attemptRef.current) return;
+      setState({ status: "failed", failure });
       // The panel itself carries role="alert", so this stays polite rather
       // than announcing the same thing twice with two different urgencies.
       setAnnouncement("The upload did not finish.");
@@ -252,7 +336,11 @@ export function useWalkthroughUpload(options: {
       bandRef.current = null;
       setState({ status: "starting" });
       setAnnouncement("Upload starting.");
-      mutation.mutate(input);
+      mutation.mutate({
+        input,
+        attempt: attemptRef.current,
+        metrics: freshMetrics(),
+      });
     },
     [mutation],
   );

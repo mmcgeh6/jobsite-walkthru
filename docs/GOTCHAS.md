@@ -1668,3 +1668,109 @@ no modification time, Chrome substitutes the current time, every re-pick of one
 video mints a new key, and the fence is inert on exactly the Remove File and
 choose again recovery it was built for. One run on a real handset settles it;
 nothing in the code can.
+
+## The upload counter is parameterized, and that is what keeps it counting
+
+`reportUploadOutcome` in `artifacts/site-readiness/src/lib/observability.ts` is
+the product's only instrument for the walkthrough upload. It exists because
+`report_jobs` gets a row only after the video is stored, so an upload that fails
+leaves no trace in any table, log or screen.
+
+It sends its message through `Sentry.parameterize`, and that is load bearing
+rather than stylistic. Sentry's browser defaults include the Dedupe integration
+and `initSentry` passes no `integrations`, so Dedupe is on in production. It
+drops an event whose `message`, `fingerprint` and stack frames match the
+previously KEPT event, and it reads neither tags nor extra, which is exactly the
+shape of a counter with a constant message and the varying data beside it. Its
+`previousEvent` only advances on a keep, so a RUN of identical outcomes ships
+one: three retries of a single failing upload would count as one failure, in the
+direction that makes the product look healthier than it is.
+
+`_isSameMessageEvent` returns false the moment both events lack `event.message`,
+and a parameterized string populates `logentry` instead, so these events are
+never candidates. A per-event fingerprint would also work and would scatter every
+upload into an issue of its own. Dropping Dedupe would weaken the error stream to
+fix a counter.
+
+**Two tests hold this up and neither is sufficient alone.**
+`lib/upload-telemetry-dedupe.test.ts` runs a REAL Sentry client with a recording
+transport and proves a parameterized message survives the real integration; it
+carries a positive control that an unparameterized twin IS dropped, because
+otherwise it would pass just as well against a chain with no Dedupe in it. And
+`observability.test.ts` asserts `initSentry` ships no `integrations` override,
+which is what puts Dedupe in the production chain at all. Pinning an explicit
+integration list would make the first test true and irrelevant at the same time.
+
+A spy on `captureMessage` proves none of this: it sees every call and passes
+against the version that shipped one event in three.
+
+## What the upload numbers do and do not support
+
+The instrument answers how long uploads take, how far they get, and which
+failures happen. It does **not** answer an attempt failure rate, and a reader
+deciding whether to build resumable uploads off a ratio would be reading
+something that is not there.
+
+Both sides are incomplete, in different ways. A failure that kills the tab, the
+browser closing, the phone dying, sends nothing, so the failure count is a floor.
+A deliberate Stop is excluded by design, because counting it would make the
+number a measure of how often somebody changed their mind. So the ratio can move
+without either real quantity moving.
+
+Two things were done to stop it being worse than that. The emission sits OUTSIDE
+the hook's attempt fence, deliberately, so a success that lands after the person
+picked a different video is still counted: the fence exists to stop a stale
+attempt painting the screen, and telemetry paints nothing. And `duplicate` rides
+on the success event, so a resend that replayed an existing report is not
+counted as a second walkthrough.
+
+`elapsed_ms` and `body_sent_ms` are separate on purpose. One timer from start to
+settle spans the transfer AND the server storing several hundred megabytes, so
+a slow API reads as a slow jobsite link, which inverts the diagnosis the
+instrument exists to support. `body_sent_ms` is stamped at the transport's
+`finishing` transition; without the split there is no throughput figure at all.
+
+`bytes_sent` is recorded from the `finishing` sample as well as the `sending`
+ones, because a browser is not obliged to deliver a progress sample at
+`loaded === total`; reading only the last `sending` sample reports a fully sent
+body as a short one.
+
+## Upload metrics belong to the attempt, never to the hook
+
+`use-walkthrough-upload.ts` carries the byte counts, the clock and
+`bodyFullySent` on the mutation's own variables (`UploadAttempt`), not in refs on
+the hook. A ref is one slot written by whichever attempt ran most recently, and
+React Query genuinely delivers a superseded attempt's callbacks: an attempt that
+failed at 62% followed by one refused before any progress event would report the
+first attempt's 6200 bytes for a request that sent nothing.
+
+That also fixed the fence itself. It used to compare `inFlightAttemptRef`, a
+slot, against `attemptRef`, a counter, so after a stop and a restart a stale
+callback could pass the fence and paint `stopped` over a live upload. The attempt
+id now travels with the mutation that owns it, and the id is allocated in
+`start()` rather than re-read inside `mutationFn`, which React Query may run a
+tick later.
+
+`home-upload-telemetry.test.tsx` pins the cross-attempt case directly: a failure
+at 62%, then a 401 with no progress, asserting the second event reports zero.
+
+## An upload is judged by its type label, and by its file name
+
+**An upload is judged by its type label, and by its FILE NAME when the phone
+supplied no label.** One rule in `lib/video-upload`, read by three places that
+must agree: the picker gate in `home.tsx`, the multer `fileFilter` in
+`reports.ts`, and `resolveVideoMimeType`, which reads the name to decide what
+the analysis is told the file is. Two consequences that are invisible from any
+one of them. `report_jobs.original_filename` is NOT cosmetic any more:
+truncating or normalising that column changes what is declared to Gemini for a
+file whose phone labelled nothing. And `VIDEO_EXTENSION_MIME_TYPES` must stay a
+subset of `SUPPORTED_VIDEO_MIME_TYPES`, which lives in a different package;
+`video-upload.test.ts` fails if it drifts, and that closure is what keeps
+`.mkv` out rather than mapped to a container it is not.
+
+**Size is judged separately from that rule, and the comparison is `>=`.** [Full entry](#size-is-judged-separately-from-type)
+
+**The `accept` attribute half is UNVERIFIED on Android** and is written up in
+that module: the wildcard is first so the attribute can never be narrower than
+before, but whether the extension tokens make an unlabelled file selectable in
+the picker needs one run on a real handset.

@@ -6,11 +6,26 @@ import type * as SentryTypes from "@sentry/react";
  * nothing, and it lets the init-wiring tests assert what actually ships. */
 const sentryMock = vi.hoisted(() => ({
   init: vi.fn(),
+  captureMessage: vi.fn(),
+  /**
+   * Enough of the real tag to be driven: it records the template and the
+   * substitutions so a test can read them back. The REAL one's behaviour, that
+   * it leaves `event.message` unset and so escapes Dedupe, cannot be mocked
+   * and is measured against a live client in
+   * `upload-telemetry-dedupe.test.ts`.
+   */
+  parameterize: vi.fn(
+    (strings: TemplateStringsArray, ...values: unknown[]) => ({
+      template: strings.join("%s"),
+      values,
+    }),
+  ),
 }));
 vi.mock("@sentry/react", () => sentryMock);
 
 import {
   initSentry,
+  reportUploadOutcome,
   scrubBreadcrumb,
   scrubEvent,
   scrubTransaction,
@@ -21,6 +36,9 @@ import {
 afterEach(() => {
   vi.unstubAllEnvs();
   sentryMock.init.mockReset();
+  // mockReset, never clearAllMocks: a throwing implementation left behind by
+  // the fail-open test would otherwise poison every test after it.
+  sentryMock.captureMessage.mockReset();
 });
 
 /** Mirrors the API's observability tests — one scrub contract across the
@@ -418,5 +436,123 @@ describe("cross-review fixes", () => {
 describe("empty-host shapes", () => {
   it("scrubs scheme://?query instead of skipping it", () => {
     expect(stripUrlsInText("x https://?token=t y")).toBe("x https:// y");
+  });
+});
+
+describe("reportUploadOutcome", () => {
+  /** The context object `captureMessage` was handed. */
+  function lastContext(): {
+    level?: string;
+    tags?: Record<string, unknown>;
+    extra?: Record<string, unknown>;
+  } {
+    const call = sentryMock.captureMessage.mock.calls.at(-1);
+    if (!call) throw new Error("captureMessage was never called");
+    return call[1] as ReturnType<typeof lastContext>;
+  }
+
+  const FAILED = {
+    outcome: "failed" as const,
+    failure: "receipt-unknown",
+    bytesSent: 500,
+    bytesTotal: 500,
+    percent: 100,
+    elapsedMs: 24000,
+    bodySentMs: 21000,
+    bodyFullySent: true,
+  };
+
+  it("sends the outcome through parameterize, not as a plain string", () => {
+    // The plain string is what Dedupe collapses. This asserts the call SHAPE;
+    // that the shape actually survives the real integration is measured
+    // against a live client in upload-telemetry-dedupe.test.ts.
+    reportUploadOutcome(FAILED);
+    expect(sentryMock.parameterize).toHaveBeenCalled();
+    expect(sentryMock.captureMessage.mock.calls[0]?.[0]).toEqual({
+      template: "walkthrough upload %s",
+      values: ["failed"],
+    });
+  });
+
+  it("carries exactly these extras, at info level", () => {
+    reportUploadOutcome(FAILED);
+    expect(lastContext().level).toBe("info");
+    expect(lastContext().extra).toEqual({
+      bytes_sent: 500,
+      bytes_total: 500,
+      percent: 100,
+      elapsed_ms: 24000,
+      body_sent_ms: 21000,
+      body_fully_sent: true,
+    });
+  });
+
+  it("omits the optional tags rather than sending them undefined", () => {
+    // An `upload.status` of the literal string "undefined" is a tag value that
+    // sorts and filters like any other, so a Sentry search for uploads with no
+    // server answer would silently match nothing.
+    reportUploadOutcome({ ...FAILED, failure: undefined });
+    expect(Object.keys(lastContext().tags ?? {}).sort()).toEqual([
+      "upload.outcome",
+    ]);
+  });
+
+  it("puts the failure KIND on the tag and never a failure message", () => {
+    // `refused` and `jobsite-conflict` both carry a sentence from the server,
+    // and the 409 sentence names the jobsite. Nothing in the scrub chain reads
+    // `tags`, so this rule has no backstop anywhere else.
+    reportUploadOutcome({
+      ...FAILED,
+      failure: "jobsite-conflict",
+      status: 409,
+    });
+    expect(lastContext().tags).toEqual({
+      "upload.outcome": "failed",
+      "upload.failure": "jobsite-conflict",
+      "upload.status": "409",
+    });
+  });
+
+  it("records a duplicate success as its own tag value", () => {
+    // Without this, a resend that replayed an existing report counts as a
+    // second submission and the denominator stops meaning walkthroughs.
+    reportUploadOutcome({
+      outcome: "succeeded",
+      duplicate: true,
+      bytesSent: 500,
+      bytesTotal: 500,
+      percent: 100,
+      elapsedMs: 100,
+      bodySentMs: 90,
+      bodyFullySent: true,
+    });
+    expect(lastContext().tags?.["upload.duplicate"]).toBe("true");
+  });
+
+  it("swallows a monitoring failure instead of failing the upload", () => {
+    sentryMock.captureMessage.mockImplementation(() => {
+      throw new Error("sdk exploded");
+    });
+    expect(() => reportUploadOutcome(FAILED)).not.toThrow();
+  });
+});
+
+describe("what makes Dedupe present in production", () => {
+  it("ships no integrations override, so the browser defaults apply", () => {
+    // The other half of the Dedupe argument, and it can only be seen here.
+    // upload-telemetry-dedupe.test.ts proves a parameterized message survives
+    // the real Dedupe integration; that only matters for THIS app if the
+    // integration is actually in the shipped chain, and it is in the chain
+    // precisely because this call passes no `integrations` key. Someone
+    // pinning an explicit integration list would make that test true and
+    // irrelevant at the same time.
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
+    expect(initSentry()).toBe(true);
+    const options = sentryMock.init.mock.calls[0]?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect("integrations" in options).toBe(false);
+    expect("defaultIntegrations" in options).toBe(false);
   });
 });

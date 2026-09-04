@@ -472,6 +472,9 @@ the long entries were 65% of it when the split was made.
 - **The retention purge is the only code in the product that DELETES from the client's Dropbox, and it addresses files by id rather than by path.** [Full entry](docs/GOTCHAS.md#the-retention-purge-addresses-files-by-id-never-by-path)
 - **The walkthrough upload is the one request that does not use `fetch`, because only XHR reports bytes sent.** [Full entry](docs/GOTCHAS.md#the-walkthrough-upload-is-the-one-request-that-does-not-use-fetch)
 
+- **The upload counter is parameterized, its metrics ride on the attempt, and its
+  numbers are a floor rather than a rate.** [Full entry](docs/GOTCHAS.md#the-upload-counter-is-parameterized-and-that-is-what-keeps-it-counting)
+
 - **A cancelled upload is classified by a typed error, not by a message: multer raises three different ones.** [Full entry](docs/GOTCHAS.md#a-cancelled-upload-is-classified-by-a-typed-error-not-by-a-message)
 
 - **The browser gate cannot see upload progress at all, so `/lab/upload` renders the states instead.** [Full entry](docs/GOTCHAS.md#the-browser-gate-cannot-see-upload-progress-so-labupload-exists)
@@ -482,23 +485,8 @@ the long entries were 65% of it when the split was made.
   (`gemini.ts` `resolveVideoMimeType`).
 
 - **An upload is judged by its type label, and by its FILE NAME when the phone
-  supplied no label.** One rule in `lib/video-upload`, read by three places that
-  must agree: the picker gate in `home.tsx`, the multer `fileFilter` in
-  `reports.ts`, and `resolveVideoMimeType`, which reads the name to decide what
-  the analysis is told the file is. Two consequences that are invisible from any
-  one of them. `report_jobs.original_filename` is NOT cosmetic any more:
-  truncating or normalising that column changes what is declared to Gemini for a
-  file whose phone labelled nothing. And `VIDEO_EXTENSION_MIME_TYPES` must stay a
-  subset of `SUPPORTED_VIDEO_MIME_TYPES`, which lives in a different package;
-  `video-upload.test.ts` fails if it drifts, and that closure is what keeps
-  `.mkv` out rather than mapped to a container it is not.
-
-  **Size is judged separately from that rule, and the comparison is `>=`.** [Full entry](docs/GOTCHAS.md#size-is-judged-separately-from-type)
-
-  **The `accept` attribute half is UNVERIFIED on Android** and is written up in
-  that module: the wildcard is first so the attribute can never be narrower than
-  before, but whether the extension tokens make an unlabelled file selectable in
-  the picker needs one run on a real handset.
+  supplied no label. One rule in `lib/video-upload`, read by three places that
+  must agree.** [Full entry](docs/GOTCHAS.md#an-upload-is-judged-by-its-type-label-and-by-its-file-name)
 
 - **The video upload is bounded only by the SDK, and nothing in CI checks that.**
   `gemini.ts` hands `ai.files.upload` the file _path_ rather than bytes, because
