@@ -294,6 +294,13 @@ describe("when the upload does not get through", () => {
     // manager is most likely to be pressing this button.
     expect(panel).toHaveTextContent(/same walkthrough/i);
     expect(panel).toHaveTextContent(/same jobsite/i);
+    // NAMES UPLOADS, still. The fence does not make this redundant: a retry or
+    // a dismiss frees the key and a second tab holds none, so this list is how
+    // somebody sees whether their walkthrough is already building. It is also
+    // the whole of the fix that shipped one commit before this card, which
+    // rewriting the sentence around it quietly undid until the browser gate
+    // said so.
+    expect(panel).toHaveTextContent(/check uploads/i);
     expect(panel).not.toHaveTextContent(/recent inspections/i);
     // It must not claim the percentage story, which would read as safe.
     expect(panel).not.toHaveTextContent(/check your signal/i);

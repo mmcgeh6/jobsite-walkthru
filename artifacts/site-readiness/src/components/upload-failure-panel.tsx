@@ -133,8 +133,9 @@ export function UploadFailurePanel({
                 The whole video was sent, but we did not hear back.
               </p>
               <p className="text-base">
-                It may already have been received. Sending the same walkthrough
-                to the same jobsite again will not create a second report.
+                It may already have been received. Check Uploads below. Sending
+                the same walkthrough to the same jobsite again will not create a
+                second report.
               </p>
             </>
           )}
