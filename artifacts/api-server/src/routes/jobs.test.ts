@@ -542,7 +542,7 @@ describe("POST /:jobId/retry", () => {
     // provider on every retry with nothing in either suite to say so.
     expect(path.basename(String(inserts[0].videoPath))).not.toContain("walk");
     expect(path.basename(String(inserts[0].videoPath))).toMatch(
-      /^[0-9a-f-]{36}$/,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
     );
     expect(fs.existsSync(String(inserts[0].videoPath))).toBe(true);
     expect(videosOnDisk()).toHaveLength(1);
