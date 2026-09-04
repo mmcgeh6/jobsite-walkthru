@@ -10,7 +10,8 @@ import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { errorHandler } from "../middlewares/error-handler";
 
 const receipt = vi.hoisted(() => ({ report: vi.fn() }));
-vi.mock("../lib/observability", () => ({
+vi.mock("../lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/observability")>()),
   reportWalkthroughReceipt: receipt.report,
 }));
 
@@ -195,6 +196,11 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
       } else {
         expect(res.status).toBe(400);
         expect(res.body).toEqual(REJECTION);
+        // Refused by the type filter before a file was stored: in neither
+        // count. The decision record's "a refused full body still counts"
+        // is about the HANDLER refusing; multer refusing is not a body that
+        // arrived as a walkthrough.
+        expect(receipt.report).not.toHaveBeenCalled();
       }
     });
   }
@@ -294,6 +300,7 @@ describe("the size limit multer actually enforces", () => {
   }
 
   it("refuses a file of EXACTLY the limit, which is why the client uses >=", async () => {
+    receipt.report.mockReset();
     const payload = Buffer.alloc(TINY_LIMIT);
     // The payload is pinned to the limit, and that assertion is the test.
     // Without it this case says only "a big file fails", which is true of any
@@ -309,6 +316,8 @@ describe("the size limit multer actually enforces", () => {
       });
 
     expect(res.status).toBe(400);
+    // Oversized and refused by multer: not a received walkthrough either.
+    expect(receipt.report).not.toHaveBeenCalled();
     // Identity with the shared constant, not a shape match. `/upload limit$/`
     // is satisfied by the PHOTO refusal too, so it would pass against a handler
     // that answered the wrong one, and it would pass against a retyped copy

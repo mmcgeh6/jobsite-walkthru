@@ -1,9 +1,5 @@
 import { Router, Request, Response } from "express";
 import multer from "multer";
-import {
-  markWalkthroughBody,
-  reportWalkthroughBodyReceived,
-} from "../middlewares/walkthrough-body";
 import path from "path";
 import fs from "fs";
 import type { FileHandle } from "fs/promises";
@@ -49,6 +45,10 @@ import {
   validateQuery,
   readValidatedQuery,
 } from "../middlewares/validate-query";
+import {
+  markWalkthroughBody,
+  reportWalkthroughBodyReceived,
+} from "../middlewares/walkthrough-body";
 import { alias } from "drizzle-orm/pg-core";
 import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";

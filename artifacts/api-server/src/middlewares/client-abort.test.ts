@@ -1,4 +1,12 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import express from "express";
 import http from "node:http";
 import net from "node:net";
@@ -18,7 +26,8 @@ import {
 } from "./walkthrough-body";
 
 const receipt = vi.hoisted(() => ({ report: vi.fn() }));
-vi.mock("../lib/observability", () => ({
+vi.mock("../lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/observability")>()),
   reportWalkthroughReceipt: receipt.report,
 }));
 
@@ -141,6 +150,14 @@ describe("a genuinely destroyed upload, through real multer", () => {
     fs.rmSync(uploadDir, { recursive: true, force: true });
   });
 
+  afterEach(() => {
+    // A completed upload is stored, as it should be; the leftover check in
+    // the aborted case must not inherit it from a case that failed earlier.
+    for (const f of fs.readdirSync(uploadDir)) {
+      fs.unlinkSync(path.join(uploadDir, f));
+    }
+  });
+
   const boundary = "----abortprobe";
   const partHead =
     `--${boundary}\r\n` +
@@ -173,12 +190,12 @@ describe("a genuinely destroyed upload, through real multer", () => {
         socket.write(sent);
         setTimeout(() => {
           socket.destroy();
-          setTimeout(resolve, 250);
+          resolve();
         }, 60);
       });
       socket.on("error", () => resolve());
     });
-    expect(receipt.report).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(receipt.report).toHaveBeenCalledTimes(1));
     const reported = receipt.report.mock.calls[0][0];
     expect(reported).toMatchObject({
       outcome: "aborted",
@@ -209,13 +226,13 @@ describe("a genuinely destroyed upload, through real multer", () => {
           socket.write(secondPartial);
           setTimeout(() => {
             socket.destroy();
-            setTimeout(resolve, 250);
+            resolve();
           }, 60);
         });
       });
       socket.on("error", () => resolve());
     });
-    expect(receipt.report).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(receipt.report).toHaveBeenCalledTimes(2));
     expect(receipt.report.mock.calls[0][0]).toMatchObject({
       outcome: "received",
       bytesReceived: first.length,
@@ -226,31 +243,17 @@ describe("a genuinely destroyed upload, through real multer", () => {
       bytesReceived: secondPartial.length,
       bytesDeclared: 9_000_000,
     });
-    // The completed first upload is stored, as it should be; the leftover
-    // check below belongs to the aborted case alone.
-    for (const f of fs.readdirSync(uploadDir)) {
-      fs.unlinkSync(path.join(uploadDir, f));
-    }
   });
 
   it("is classified as a client fault, logged as info, and leaves no file behind", async () => {
     seen.length = 0;
-    const boundary = "----abortprobe";
-    const head =
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="video"; filename="w.mov"\r\n` +
-      `Content-Type: video/quicktime\r\n\r\n`;
 
     await new Promise<void>((resolve) => {
       const socket = net.connect(port, "127.0.0.1", () => {
         // A content-length far larger than what will actually be sent, so the
         // server is still reading the body when the socket dies.
-        socket.write(
-          `POST /upload HTTP/1.1\r\nHost: localhost\r\n` +
-            `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
-            `Content-Length: 5000000\r\n\r\n`,
-        );
-        socket.write(head);
+        socket.write(requestHead(5_000_000));
+        socket.write(partHead);
         socket.write(Buffer.alloc(64 * 1024, 1));
         setTimeout(() => {
           socket.destroy();

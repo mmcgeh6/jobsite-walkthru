@@ -1,6 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { EventEmitter } from "node:events";
-import type { Request, Response } from "express";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Response } from "express";
 import {
   markWalkthroughBody,
   noteWalkthroughBodyAborted,
@@ -8,36 +7,52 @@ import {
 } from "./walkthrough-body";
 
 const receipt = vi.hoisted(() => ({ report: vi.fn() }));
-vi.mock("../lib/observability", () => ({
+vi.mock("../lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/observability")>()),
   reportWalkthroughReceipt: receipt.report,
 }));
 
-function fakeRequest(headers: Record<string, string> = {}, userId?: number) {
-  const req = Object.assign(new EventEmitter(), {
-    headers,
-    user:
-      userId === undefined ? undefined : { id: userId, email: "", name: "" },
-  });
-  return req as unknown as Request & EventEmitter;
-}
+import { MULTIPART, fakeRequest } from "./walkthrough-body.fake-request";
+
 const res = {} as Response;
 
+beforeEach(() => {
+  receipt.report.mockReset();
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe("markWalkthroughBody", () => {
-  it("counts every body chunk that arrives after the mark", () => {
+  it("counts every body chunk that arrives after the mark, in bytes", () => {
     const req = fakeRequest();
     const next = vi.fn();
     markWalkthroughBody(req, res, next);
     expect(next).toHaveBeenCalledTimes(1);
     req.emit("data", Buffer.alloc(100));
-    req.emit("data", "abc");
-    expect(req.walkthroughBody).toMatchObject({ bytes: 103, reported: false });
+    req.emit("data", "é");
+    expect(req.walkthroughBody).toMatchObject({ bytes: 102, reported: false });
+  });
+
+  it("leaves a request that is not multipart unmarked and unread", () => {
+    // multer passes such a request straight through without reading it; a
+    // listener here would be the only thing draining an uncapped body.
+    const req = fakeRequest({ "content-type": "application/json" });
+    const next = vi.fn();
+    markWalkthroughBody(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.walkthroughBody).toBeUndefined();
+    expect(req.listenerCount("data")).toBe(0);
   });
 });
 
 describe("reportWalkthroughBodyReceived", () => {
-  it("reports the counted bytes against the declared length, once, and calls next", () => {
-    receipt.report.mockReset();
-    const req = fakeRequest({ "content-length": "500" }, 4);
+  it("reports the counted bytes against the declared length, once, logs them, and calls next", () => {
+    const req = fakeRequest(
+      { "content-type": MULTIPART, "content-length": "500" },
+      4,
+      { size: 480 },
+    );
     markWalkthroughBody(req, res, () => {});
     req.emit("data", Buffer.alloc(500));
     const next = vi.fn();
@@ -51,34 +66,75 @@ describe("reportWalkthroughBodyReceived", () => {
       bytesReceived: 500,
       bytesDeclared: 500,
     });
-    expect(typeof receipt.report.mock.calls[0][0].elapsedMs).toBe("number");
+    expect(req.log.info).toHaveBeenCalledWith(
+      { bytesReceived: 500, bytesDeclared: 500 },
+      "Walkthrough body received",
+    );
+  });
+
+  it("reports nothing when multer stored no file", () => {
+    // A multipart body with no video part reaches here too and is answered
+    // 400 by the handler; counting it would put an empty request in the
+    // denominator and on the monitoring quota.
+    const req = fakeRequest(
+      { "content-type": MULTIPART, "content-length": "20" },
+      4,
+    );
+    markWalkthroughBody(req, res, () => {});
+    req.emit("data", Buffer.alloc(20));
+    const next = vi.fn();
+    reportWalkthroughBodyReceived(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(receipt.report).not.toHaveBeenCalled();
+    expect(req.walkthroughBody?.reported).toBe(false);
   });
 
   it("does nothing on a request that was never marked", () => {
-    receipt.report.mockReset();
     const next = vi.fn();
-    reportWalkthroughBodyReceived(fakeRequest(), res, next);
+    reportWalkthroughBodyReceived(fakeRequest({}, 1, { size: 1 }), res, next);
     expect(next).toHaveBeenCalledTimes(1);
     expect(receipt.report).not.toHaveBeenCalled();
+  });
+
+  it("measures the elapsed time from the mark on a monotonic clock", () => {
+    const now = vi.spyOn(performance, "now");
+    now.mockReturnValue(10_000);
+    const req = fakeRequest(
+      { "content-type": MULTIPART, "content-length": "1" },
+      1,
+      {},
+    );
+    markWalkthroughBody(req, res, () => {});
+    now.mockReturnValue(11_234.4);
+    reportWalkthroughBodyReceived(req, res, () => {});
+    expect(receipt.report.mock.calls[0][0].elapsedMs).toBe(1234);
   });
 });
 
 describe("noteWalkthroughBodyAborted", () => {
   it("is null on an unmarked request and on a request already reported", () => {
-    receipt.report.mockReset();
-    expect(noteWalkthroughBodyAborted(fakeRequest())).toBeNull();
-    const req = fakeRequest({ "content-length": "10" });
+    expect(noteWalkthroughBodyAborted(fakeRequest({}))).toBeNull();
+    const req = fakeRequest(
+      { "content-type": MULTIPART, "content-length": "10" },
+      1,
+      {},
+    );
     markWalkthroughBody(req, res, () => {});
     reportWalkthroughBodyReceived(req, res, () => {});
     expect(noteWalkthroughBodyAborted(req)).toBeNull();
     expect(receipt.report).toHaveBeenCalledTimes(1);
   });
 
-  it("reports the partial count and returns it for the log line", () => {
-    receipt.report.mockReset();
-    const req = fakeRequest({ "content-length": "1000" }, 2);
+  it("reports the partial count and elapsed time, and returns the counts for the log line", () => {
+    const now = vi.spyOn(performance, "now");
+    now.mockReturnValue(500);
+    const req = fakeRequest(
+      { "content-type": MULTIPART, "content-length": "1000" },
+      2,
+    );
     markWalkthroughBody(req, res, () => {});
     req.emit("data", Buffer.alloc(250));
+    now.mockReturnValue(12_500);
     expect(noteWalkthroughBodyAborted(req)).toEqual({
       bytesReceived: 250,
       bytesDeclared: 1000,
@@ -88,15 +144,18 @@ describe("noteWalkthroughBodyAborted", () => {
       userId: 2,
       bytesReceived: 250,
       bytesDeclared: 1000,
+      elapsedMs: 12_000,
     });
   });
 
   it("treats a missing or malformed Content-Length as undeclared", () => {
-    receipt.report.mockReset();
-    const req = fakeRequest({ "content-length": "12abc" });
+    const req = fakeRequest({
+      "content-type": MULTIPART,
+      "content-length": "12abc",
+    });
     markWalkthroughBody(req, res, () => {});
     expect(noteWalkthroughBodyAborted(req)?.bytesDeclared).toBeNull();
-    const bare = fakeRequest();
+    const bare = fakeRequest({ "content-type": MULTIPART });
     markWalkthroughBody(bare, res, () => {});
     expect(noteWalkthroughBodyAborted(bare)?.bytesDeclared).toBeNull();
   });

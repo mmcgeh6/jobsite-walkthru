@@ -578,24 +578,33 @@ export function captureJobError(
   }
 }
 
+/** The quarter count. The trigger query in the decision record depends on it. */
+const QUARTERS = 4;
+type WalkthroughQuarter = "0" | "1" | "2" | "3" | "4";
+
 /**
  * Which quarter of a declared walkthrough body arrived, as a tag value, or
- * undefined when either count is unknown so the key is omitted rather than
- * sent as the string "undefined", which a search would match like any other.
+ * undefined when the length was not declared so the key is omitted rather
+ * than sent as the string "undefined", which a search would match like any
+ * other. A received body reads 4 because the count equals the declared
+ * length; a received body with no quarter, or one below 4, is the host's
+ * proxy re-chunking or altering the body, which is exactly what the
+ * production verification of the decision record looks for.
  *
  * Quarters rather than the byte count because tags are what Sentry indexes
  * and they are strings: a search can ask for `[1,2,3]`, it cannot ask for
  * `>= 25%`. The exact counts ride in `extra` for reading.
  */
 export function walkthroughQuarter(
-  bytesReceived: number | null,
+  bytesReceived: number,
   bytesDeclared: number | null,
-): "0" | "1" | "2" | "3" | "4" | undefined {
-  if (bytesReceived === null || bytesDeclared === null || bytesDeclared <= 0) {
-    return undefined;
-  }
-  const quarter = Math.min(4, Math.floor((4 * bytesReceived) / bytesDeclared));
-  return String(quarter) as "0" | "1" | "2" | "3" | "4";
+): WalkthroughQuarter | undefined {
+  if (bytesDeclared === null || bytesDeclared <= 0) return undefined;
+  const quarter = Math.min(
+    QUARTERS,
+    Math.floor((QUARTERS * bytesReceived) / bytesDeclared),
+  );
+  return String(quarter) as WalkthroughQuarter;
 }
 
 /** What the API saw of one walkthrough body. */
@@ -605,7 +614,7 @@ export type WalkthroughReceipt = {
   /** The signed-in person, when the request carried one. */
   userId: number | undefined;
   /** Body bytes the API consumed, in the same unit as `bytesDeclared`. */
-  bytesReceived: number | null;
+  bytesReceived: number;
   /** The request's Content-Length, or null when the client did not send one. */
   bytesDeclared: number | null;
   /** From the moment the route started reading the body. */
@@ -614,14 +623,9 @@ export type WalkthroughReceipt = {
 
 /**
  * The count that decides whether an interrupted upload is worth resuming.
- *
- * WHY THE SERVER AND NOT THE UPLOAD SCREEN. The screen reports one event per
- * settled attempt and cannot see the way a transfer ends on a jobsite: the
- * tab dies or the phone locks the page away and nothing fires. Here every
- * body that ends early arrives as a `ClientAbortError`, whichever of the
- * three ways the connection died, with the person already attached. What
- * this cannot tell apart is a dropped link from a deliberate Stop: both end
- * the body the same way, and the record that reads this count says so.
+ * Why it is taken on the server, and what it cannot see, is in the decision
+ * record on interrupted uploads under docs/adr; the traps that live in this
+ * function are below.
  *
  * A CONSTANT MESSAGE, on purpose. The browser SDK enables the Dedupe
  * integration by default, and there a counter needs `Sentry.parameterize`
@@ -639,10 +643,10 @@ export type WalkthroughReceipt = {
  */
 export function reportWalkthroughReceipt(receipt: WalkthroughReceipt): void {
   try {
-    const quarter =
-      receipt.outcome === "received"
-        ? "4"
-        : walkthroughQuarter(receipt.bytesReceived, receipt.bytesDeclared);
+    const quarter = walkthroughQuarter(
+      receipt.bytesReceived,
+      receipt.bytesDeclared,
+    );
     Sentry.captureMessage(`walkthrough body ${receipt.outcome}`, {
       level: "info",
       ...(receipt.userId === undefined

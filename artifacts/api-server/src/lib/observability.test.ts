@@ -547,8 +547,7 @@ describe("walkthroughQuarter", () => {
     expect(walkthroughQuarter(150, 100)).toBe("4");
   });
 
-  it("is undefined, so the key is omitted, when either count is unknown", () => {
-    expect(walkthroughQuarter(null, 100)).toBeUndefined();
+  it("is undefined, so the key is omitted, when the length was not declared", () => {
     expect(walkthroughQuarter(10, null)).toBeUndefined();
     expect(walkthroughQuarter(10, 0)).toBeUndefined();
   });
@@ -594,6 +593,30 @@ describe("reportWalkthroughReceipt", () => {
       bytes_declared: 1000,
       elapsed_ms: 240,
     });
+  });
+
+  it("reports a received body with no quarter when the length was not declared", () => {
+    // The count equals the declared length on an untouched body, so 4 falls
+    // out of the ratio; forcing it would hide a proxy that re-chunked the
+    // body, which is what the production verification looks for.
+    reportWalkthroughReceipt({
+      outcome: "received",
+      userId: 7,
+      bytesReceived: 900,
+      bytesDeclared: null,
+      elapsedMs: 5,
+    });
+    expect("walkthrough.quarter" in (lastCall().context.tags ?? {})).toBe(
+      false,
+    );
+    reportWalkthroughReceipt({
+      outcome: "received",
+      userId: 7,
+      bytesReceived: 900,
+      bytesDeclared: 1000,
+      elapsedMs: 5,
+    });
+    expect(lastCall().context.tags?.["walkthrough.quarter"]).toBe("3");
   });
 
   it("reports an aborted body with the quarter it reached", () => {

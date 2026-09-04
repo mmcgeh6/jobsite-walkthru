@@ -153,8 +153,14 @@ refuses still counts as a body that arrived; and an event when the client
 goes away before the body finishes. Each carries the opaque id of the
 signed-in person (an integer; the scrub reduces the user field to that id
 and nothing else about the person travels), an indexed `walkthrough.quarter`
-tag for the quarter of the declared body that arrived (a received body is
-always 4), the byte counts, and the time since the route started reading.
+tag for the quarter of the declared body that arrived, the byte counts, and
+the time since the route started reading. A received body reads 4 because
+the count equals the declared length; a received body with no quarter, or
+one below 4, means the host's proxy re-chunked or altered the body. A
+received body is one multer stored a file from: a multipart request with no
+video part, or a body multer refused for its type or size, is in neither
+count, and a client that hangs up while the API drains a body it has
+already refused is not an interrupted walkthrough either.
 The bytes are counted on the request as they arrive, in the same unit as
 Content-Length, because the host's proxy carries many requests over one
 upstream connection and a socket-level count would include other people's
@@ -170,6 +176,15 @@ What the instrument cannot see, so a reader does not mistake a zero:
 - A stall killed by the host's idle timeout or the API's own 15 minute
   response timeout arrives as an abort. The elapsed time on the event is
   how a cluster at that timeout is told apart from a link that dropped.
+- Node also bounds the time to receive an entire request, body included,
+  and its default is five minutes, checked every thirty seconds. Until this
+  record every full-size walkthrough on a link under about 14 Mbit/s was
+  answered 408 at that mark, silently, and the count would have read each
+  one as the field dropping the link. The API now sets that bound from the
+  upload cap and a 2 Mbit/s floor, so a full-size walkthrough has 35
+  minutes to arrive; a cluster of aborted events at that elapsed time is
+  the floor being too high for the site, not a dropped link. Whether the
+  host's proxy carries its own ceiling is not measured.
 - Quarter 0 also carries a server fault raised after the client had already
   left, which is why the query below excludes it.
 - The count is of attempts, not of walkthroughs: a link that drops twice
@@ -187,9 +202,9 @@ that reads the whole body before forwarding it would mean a phone that dies
 mid-transfer never reaches the API at all, and the aborted count could
 never rise. The production verification of this record is therefore a
 falsification test: a large upload stopped part way must produce an aborted
-event with a quarter below 4, and a received body must carry a declared
-length (a proxy that re-chunks upstream would blank every quarter, and the
-query below would read zero for ever). The outcome of that verification is
+event with a quarter below 4, and a received body must carry quarter 4 (a
+proxy that re-chunks upstream would leave every received body without a
+quarter, and the query below would read zero for ever). The outcome of that verification is
 recorded on the Status line of this record once it has run.
 
 ### The trigger, as a query

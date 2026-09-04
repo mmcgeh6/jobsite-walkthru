@@ -107,7 +107,13 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
     // Counted here because this is the one place every interrupted
     // walkthrough body passes through, whatever ended it. The same numbers
     // ride on the log line so the count can be read from the host's logs.
-    const walkthrough = noteWalkthroughBodyAborted(req);
+    // Not counted when the body had already been refused: multer drains a
+    // refused body before it errors, and a client that hangs up during that
+    // drain is re-typed as an abort here. The server refused first, so it
+    // is not an interrupted walkthrough, whatever the quarter reads.
+    const refusedFirst =
+      err.cause !== undefined && isClientFaultError(err.cause);
+    const walkthrough = refusedFirst ? null : noteWalkthroughBodyAborted(req);
     req.log.info(
       { err, ...(walkthrough ?? {}) },
       "Client closed the request before it finished",

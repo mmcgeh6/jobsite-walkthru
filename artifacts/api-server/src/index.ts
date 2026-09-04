@@ -2,6 +2,7 @@
 // before express and the job runner load. (ClickUp 86bba0335)
 import "./instrument";
 import app from "./app";
+import { applyServerTimeouts } from "./lib/server-timeouts";
 import { logger } from "./lib/logger";
 import { resolveResetDelivery, resetLinkBase } from "./lib/reset-delivery";
 import { captureJobError } from "./lib/observability";
@@ -35,13 +36,16 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
-app.listen(port, (err) => {
+const server = app.listen(port, (err) => {
   if (err) {
     logger.error({ err }, "Error listening on port");
     process.exit(1);
   }
 
-  logger.info({ port }, "Server listening");
+  logger.info(
+    { port, requestTimeoutMs: server.requestTimeout },
+    "Server listening",
+  );
 
   // Password reset ships disarmed. Say which state this deployment is in, once,
   // because "the link never arrived" and "nothing sends links here" look
@@ -237,3 +241,4 @@ app.listen(port, (err) => {
       kickJobRunner();
     });
 });
+applyServerTimeouts(server);

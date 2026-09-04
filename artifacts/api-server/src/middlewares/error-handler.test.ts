@@ -9,9 +9,11 @@ import {
   isClientFaultError,
 } from "./error-handler";
 import { markWalkthroughBody } from "./walkthrough-body";
+import { fakeRequest } from "./walkthrough-body.fake-request";
 
 const receipt = vi.hoisted(() => ({ report: vi.fn() }));
-vi.mock("../lib/observability", () => ({
+vi.mock("../lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/observability")>()),
   reportWalkthroughReceipt: receipt.report,
 }));
 
@@ -156,26 +158,25 @@ describe("errorHandler on a client abort", () => {
 
   it("reports an aborted walkthrough body once, with the counts on the log line", () => {
     receipt.report.mockReset();
-    const { req, res, next } = fakeReqRes();
-    const marked = Object.assign(
-      new (require("node:events").EventEmitter)(),
-      req,
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
       {
-        headers: { "content-length": "1000" },
-        user: { id: 9, email: "x", name: "y" },
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
       },
+      9,
     );
-    markWalkthroughBody(marked as never, res, () => {});
+    markWalkthroughBody(marked, res, () => {});
     marked.emit("data", Buffer.alloc(300));
     errorHandler(
       new ClientAbortError(new Error("Request closed")),
-      marked as never,
+      marked,
       res,
       next,
     );
     errorHandler(
       new ClientAbortError(new Error("Request closed")),
-      marked as never,
+      marked,
       res,
       next,
     );
@@ -186,7 +187,33 @@ describe("errorHandler on a client abort", () => {
       bytesReceived: 300,
       bytesDeclared: 1000,
     });
-    const logged = marked.log.info.mock.calls[0][0];
-    expect(logged).toMatchObject({ bytesReceived: 300, bytesDeclared: 1000 });
+    expect(marked.log.info.mock.calls[0][0]).toMatchObject({
+      bytesReceived: 300,
+      bytesDeclared: 1000,
+    });
+  });
+
+  it("does not count a body the server had already refused", () => {
+    // multer drains a refused body before it errors; a client that hangs up
+    // during the drain is re-typed as an abort with the refusal as its cause.
+    receipt.report.mockReset();
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
+      {
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
+      },
+      9,
+    );
+    markWalkthroughBody(marked, res, () => {});
+    marked.emit("data", Buffer.alloc(900));
+    errorHandler(
+      new ClientAbortError(new MulterError("LIMIT_FILE_SIZE", "video")),
+      marked,
+      res,
+      next,
+    );
+    expect(receipt.report).not.toHaveBeenCalled();
+    expect(marked.log.info).toHaveBeenCalledTimes(1);
   });
 });
