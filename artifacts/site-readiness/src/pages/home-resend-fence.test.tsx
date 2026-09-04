@@ -3,7 +3,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import {
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
   stubXhr,
   jsonResponse,
@@ -104,7 +104,7 @@ describe("the key the client sends", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     await firstRequest(xhr);
 
@@ -117,7 +117,7 @@ describe("the key the client sends", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
 
     const first = await firstRequest(xhr);
@@ -142,7 +142,7 @@ describe("the key the client sends", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
 
     const first = await firstRequest(xhr);
@@ -178,7 +178,7 @@ describe("the key the client sends", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const first = await firstRequest(xhr);
     first.uploadComplete();
@@ -203,7 +203,7 @@ describe("the key the client sends", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const first = await firstRequest(xhr);
     first.uploadComplete();
@@ -229,7 +229,7 @@ describe("the key the client sends", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const first = await firstRequest(xhr);
     first.uploadComplete();
@@ -256,7 +256,7 @@ describe("the two-tap confirm", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const first = await firstRequest(xhr);
     first.uploadComplete();
@@ -290,7 +290,7 @@ describe("what the screen says about a replay", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const req = await firstRequest(xhr);
     req.uploadComplete();
@@ -364,7 +364,7 @@ describe("what the screen says about a replay", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const req = await firstRequest(xhr);
     req.uploadComplete();
@@ -381,7 +381,7 @@ describe("what the screen says about a replay", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const req = await firstRequest(xhr);
     req.uploadComplete();
@@ -402,7 +402,7 @@ describe("when the key is already filed against another jobsite", () => {
     stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await startUpload(user);
     const req = await firstRequest(xhr);
     req.uploadComplete();

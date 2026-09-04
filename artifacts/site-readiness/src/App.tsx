@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
 import { Toaster } from "@/components/ui/toaster";
+import { UploadLifecycle } from "@/components/upload-lifecycle";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
@@ -211,6 +212,14 @@ function App() {
             <Router />
           </AppErrorBoundary>
         </WouterRouter>
+        {/*
+          BESIDE `Toaster`, and outside the router for the same reason it is:
+          both belong to something that outlives the screen that started it. It
+          owns the unload guard and the screen wake lock for an upload's whole
+          life, so navigating away from the dashboard mid-upload no longer
+          disarms either.
+        */}
+        <UploadLifecycle />
         <Toaster />
       </TooltipProvider>
     </QueryClientProvider>

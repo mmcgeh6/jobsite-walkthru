@@ -2,9 +2,16 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { useWalkthroughUpload } from "./use-walkthrough-upload";
+import {
+  detachedOutcomeFor,
+  useWalkthroughUpload,
+} from "./use-walkthrough-upload";
 import { reportUploadOutcome } from "./observability";
 import { stubXhr, type XhrStub } from "@/test/utils";
+import {
+  getUploadActivity,
+  resetUploadActivityForTest,
+} from "./upload-activity";
 
 /**
  * The one invariant this screen cannot reach, driven at the hook instead.
@@ -54,8 +61,18 @@ async function requestCount(xhr: XhrStub, n: number) {
   await waitFor(() => expect(xhr.instances.length).toBe(n));
 }
 
+/** The owner every attempt now carries, captured at start rather than read live. */
+const owner = () => ({
+  userId: 7,
+  fileName: "walkthrough.mp4",
+  projectLabel: "Willow Creek",
+});
+
 beforeEach(() => {
   reported.mockClear();
+  // Module state, so it survives between tests in this file. A latched record
+  // would make a later absence assertion pass for the wrong reason.
+  resetUploadActivityForTest();
 });
 
 describe("a superseded attempt", () => {
@@ -63,7 +80,7 @@ describe("a superseded attempt", () => {
     const xhr = stubXhr();
     const { result } = renderUpload();
 
-    act(() => result.current.start({ video: video(), projectId: 4 }));
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 1);
     const first = xhr.instances[0];
     if (!first) throw new Error("no first request");
@@ -71,7 +88,7 @@ describe("a superseded attempt", () => {
 
     // A second attempt starts while the first is still open. `start()` does not
     // abort, so the first is superseded rather than cancelled.
-    act(() => result.current.start({ video: video(), projectId: 4 }));
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 2);
 
     // The superseded attempt keeps recording, then fails on its own.
@@ -92,12 +109,12 @@ describe("a superseded attempt", () => {
     const xhr = stubXhr();
     const { result } = renderUpload();
 
-    act(() => result.current.start({ video: video(), projectId: 4 }));
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 1);
     const first = xhr.instances[0];
     if (!first) throw new Error("no first request");
 
-    act(() => result.current.start({ video: video(), projectId: 4 }));
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 2);
 
     act(() => first.uploadComplete());
@@ -113,12 +130,12 @@ describe("a superseded attempt", () => {
     const xhr = stubXhr();
     const { result } = renderUpload();
 
-    act(() => result.current.start({ video: video(), projectId: 4 }));
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 1);
     const first = xhr.instances[0];
     if (!first) throw new Error("no first request");
 
-    act(() => result.current.start({ video: video(), projectId: 4 }));
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 2);
     const second = xhr.instances[1];
     if (!second) throw new Error("no second request");
@@ -144,7 +161,7 @@ describe("one attempt, one event", () => {
       throw new Error("the consumer blew up");
     });
 
-    act(() => result.current.start({ video: video(), projectId: 4 }));
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 1);
     const req = xhr.instances[0];
     if (!req) throw new Error("no request");
@@ -158,5 +175,37 @@ describe("one attempt, one event", () => {
     expect(reported.mock.calls.map((c) => c[0]?.outcome)).toEqual([
       "succeeded",
     ]);
+  });
+});
+
+describe("how a failure reads to somebody who was not watching", () => {
+  it("keeps receipt-unknown apart, because a report may already exist", () => {
+    expect(detachedOutcomeFor({ kind: "receipt-unknown" })).toEqual({
+      kind: "receipt-unknown",
+    });
+  });
+
+  it("keeps a refusal apart, because repeating it earns the same answer", () => {
+    // Both refusal kinds. The 409 is the one `classify` separates for the live
+    // panel precisely so nothing offers to send the same body again.
+    expect(detachedOutcomeFor({ kind: "refused", message: "no" })).toEqual({
+      kind: "refused",
+    });
+    expect(
+      detachedOutcomeFor({ kind: "jobsite-conflict", message: "no" }),
+    ).toEqual({ kind: "refused" });
+  });
+
+  it("collapses everything that never reached the server", () => {
+    // These are the ones where "choose the video again" is the right advice.
+    expect(detachedOutcomeFor({ kind: "incomplete", percent: 62 })).toEqual({
+      kind: "failed",
+    });
+    expect(detachedOutcomeFor({ kind: "file-unavailable" })).toEqual({
+      kind: "failed",
+    });
+    expect(detachedOutcomeFor({ kind: "unauthorized" })).toEqual({
+      kind: "failed",
+    });
   });
 });

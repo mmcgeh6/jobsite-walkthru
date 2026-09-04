@@ -9,6 +9,16 @@ import {
   type WalkthroughUploadInput,
 } from "./upload-walkthrough";
 import { reportUploadOutcome, type UploadOutcome } from "./observability";
+import {
+  clearHeldKeyIfMatches,
+  keySurvivesFailure,
+} from "./walkthrough-idempotency";
+import {
+  beginUpload,
+  nextUploadId,
+  settleUpload,
+  type SettledOutcome,
+} from "./upload-activity";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -115,6 +125,32 @@ function classify(error: unknown, bodyFullySent: boolean): UploadFailure {
 }
 
 /**
+ * How a failure reads to somebody who was not watching the screen.
+ *
+ * THREE OUTCOMES, NOT TWO, and each collapse below is deliberate while each
+ * split is load bearing.
+ *
+ * `receipt-unknown` splits because the body was fully sent and a report may
+ * already exist: calling that "not sent" invites a second transfer and a second
+ * report at the general contractor.
+ *
+ * A refusal splits because the server ANSWERED. Repeating the request earns the
+ * same answer after another full transfer, which is the reason `classify`
+ * separates the 409 for the live panel, and `keySurvivesFailure` has already
+ * spent the key, so a resend mints a fresh one and can queue a real duplicate.
+ *
+ * Everything else collapses, because none of it reached the server intact and
+ * sending it again is the right advice.
+ */
+export function detachedOutcomeFor(failure: UploadFailure): SettledOutcome {
+  if (failure.kind === "receipt-unknown") return { kind: "receipt-unknown" };
+  if (failure.kind === "refused" || failure.kind === "jobsite-conflict") {
+    return { kind: "refused" };
+  }
+  return { kind: "failed" };
+}
+
+/**
  * Which announcement band a percentage falls in, or null when there is nothing
  * to announce.
  *
@@ -163,6 +199,32 @@ type UploadAttempt = {
   input: WalkthroughUploadInput;
   attempt: number;
   metrics: UploadMetrics;
+  /**
+   * Who started it and what they were sending, CAPTURED HERE rather than read
+   * live in a callback.
+   *
+   * Same rule, and the same reason, as `UploadMetrics` above. `RequireAuth` has
+   * no identity boundary, so a session that changes person re-renders the same
+   * mounted tree; `useDraftStash` documents that trap at length. A callback
+   * reading the current user would spend one person's idempotency key under
+   * another's name, and a 401 is exactly the outcome that co-occurs with a
+   * phone changing hands.
+   */
+  owner: UploadOwner;
+  /**
+   * The store's id for this attempt, allocated at `start()`.
+   *
+   * Separate from `attempt` above, which is the hook's own UI fence and is a
+   * ref initialised to zero per instance. Only a module-scoped id can tell two
+   * hook instances' first attempts apart.
+   */
+  uploadId: number;
+};
+
+export type UploadOwner = {
+  userId: number;
+  fileName: string;
+  projectLabel: string;
 };
 
 /**
@@ -301,7 +363,22 @@ export function useWalkthroughUpload(options: {
         },
       });
     },
-    onSuccess: (job, { attempt, metrics }) => {
+    onSuccess: (job, { attempt, metrics, owner, input, uploadId }) => {
+      // BEFORE THE FENCE, like `reportOnce` below and for the same reason: an
+      // attempt that settles after the person moved on still has to record what
+      // it did. The store fences on the attempt token itself.
+      settleUpload(uploadId, {
+        kind: "accepted",
+        duplicate: (job as ReportJobAccepted | null)?.duplicate === true,
+      });
+      // SPENT HERE, not in a component effect, and not inside `onAccepted`.
+      // `home.tsx` used to do this and it stopped happening the moment that
+      // page unmounted; `onAccepted` only runs for a non-empty body, so a 2xx
+      // with no body never spent the key at all. The server has answered
+      // either way, so the question the key exists to answer is settled.
+      if (input.idempotencyKey) {
+        clearHeldKeyIfMatches(owner.userId, input.idempotencyKey);
+      }
       // OUTSIDE the fence, on purpose, and it is the only thing here that is.
       // The fence stops a stale attempt painting the screen; this paints
       // nothing. A success that lands after the person picked a different video
@@ -337,7 +414,7 @@ export function useWalkthroughUpload(options: {
       // next fetch.
       if (accepted) onAccepted(accepted);
     },
-    onError: (error, { attempt, metrics }) => {
+    onError: (error, { attempt, metrics, owner, input, uploadId }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not
       // treat a rejected promise as a cancellation whatever it rejects with. So
       // the stop path is mapped explicitly rather than hoped for, and it must
@@ -351,6 +428,13 @@ export function useWalkthroughUpload(options: {
       // assumed: jsdom 30 reports `instanceof Error` false for
       // `new DOMException("Aborted", "AbortError")`.
       if ((error as { name?: string })?.name === "AbortError") {
+        // RETIRED BEFORE THE FENCE RETURNS. `stop()` and `reset()` both bump
+        // the token and then abort, so this callback arrives holding the OLD
+        // token and the fence below sends it home. Leaving the store's record
+        // behind here would latch "still uploading" for the life of the tab:
+        // a permanent line on the dashboard and an unload prompt on every
+        // navigation, with no unmount to clear either.
+        settleUpload(uploadId, { kind: "stopped" });
         // The ONE settled attempt that reports nothing. A deliberate Stop, and
         // a `reset()` from picking a different video, are not failures, and
         // counting them would make the failure count a measure of how often
@@ -361,6 +445,26 @@ export function useWalkthroughUpload(options: {
         return;
       }
       const failure = classify(error, metrics.bodyFullySent);
+      // THE ONE DISTINCTION THAT CROSSES INTO THE STORE. A fully sent body with
+      // no answer may already have queued a report, so a returning reader must
+      // not be told the walkthrough was not sent: that sentence invites a second
+      // transfer and a second report to the general contractor. Every other kind
+      // collapses, because none of them can have queued anything.
+      settleUpload(uploadId, detachedOutcomeFor(failure));
+      // Only a refusal the SERVER gave spends the key, which is the rule
+      // `keySurvivesFailure` already encodes. A transport failure leaves "did
+      // they receive it" open, and that is the whole case the key exists for.
+      // NOT FROM A SUPERSEDED ATTEMPT. A resend of the SAME video carries the
+      // SAME key, so a late refusal from attempt 1 compares equal to the key
+      // attempt 2 is relying on and spends it out from under a request still on
+      // the wire. Attempt 2 will spend it itself when its own answer arrives.
+      if (
+        attempt === attemptRef.current &&
+        !keySurvivesFailure(failure.kind) &&
+        input.idempotencyKey
+      ) {
+        clearHeldKeyIfMatches(owner.userId, input.idempotencyKey);
+      }
       reportOnce(metrics, {
         ...measured(metrics),
         outcome: "failed",
@@ -379,15 +483,28 @@ export function useWalkthroughUpload(options: {
   });
 
   const start = useCallback(
-    (input: WalkthroughUploadInput) => {
+    (input: WalkthroughUploadInput, owner: UploadOwner) => {
       attemptRef.current += 1;
       bandRef.current = null;
       setState({ status: "starting" });
       setAnnouncement("Upload starting.");
+      // Announced to the store BEFORE the mutation, so a screen mounting during
+      // the request already sees an upload in flight, and so the unload guard
+      // above the router is armed for the whole of it.
+      const uploadId = nextUploadId();
+      beginUpload({
+        uploadId,
+        ownerId: owner.userId,
+        fileName: owner.fileName,
+        projectLabel: owner.projectLabel,
+        startedAt: Date.now(),
+      });
       mutation.mutate({
         input,
         attempt: attemptRef.current,
         metrics: freshMetrics(),
+        owner,
+        uploadId,
       });
     },
     [mutation],

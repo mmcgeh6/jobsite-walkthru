@@ -3,7 +3,7 @@ import { screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import {
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
   stubXhr,
   jsonResponse,
@@ -111,7 +111,7 @@ describe("the Generate Report button", () => {
     stubHome();
     stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await readyToGenerate(user);
 
     const generate = generateButton();
@@ -130,7 +130,7 @@ describe("the Generate Report button", () => {
     const fetchStub = stubHome();
     const xhr = stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await readyToGenerate(user);
 
     const generate = generateButton();
@@ -159,7 +159,7 @@ describe("the Generate Report button", () => {
   it("sends nothing when it is blocked, and says so without claiming to be busy", async () => {
     const fetchStub = stubHome();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
 
     // No video attached, so the button is blocked. Before this change the
     // `disabled` attribute made this unreachable for free; now only the guard
@@ -194,7 +194,7 @@ describe("the Generate Report button", () => {
     stubHome();
     stubXhr();
     const user = userEvent.setup();
-    renderWithClient(<Home />);
+    renderSignedIn(<Home />);
     await readyToGenerate(user);
 
     const generate = generateButton();

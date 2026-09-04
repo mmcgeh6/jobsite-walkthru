@@ -1,0 +1,406 @@
+import { describe, it, expect } from "vitest";
+import { screen, waitFor, act } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Home } from "./home";
+import {
+  renderSignedIn,
+  stubFetch,
+  stubXhr,
+  jsonResponse,
+  TEST_USER,
+  type FetchStub,
+} from "@/test/utils";
+import { beginUpload, settleUpload } from "@/lib/upload-activity";
+
+/**
+ * What the dashboard says to a project manager who left mid-upload and came
+ * back.
+ *
+ * The upload itself survives the navigation, which is measured elsewhere. What
+ * used to happen on the way back is the subject here: a fresh `Home` mounts
+ * with a fresh hook whose state is idle, so the screen painted an empty
+ * dropzone whether the walkthrough was still going out or had failed ten
+ * minutes ago. An empty dropzone reads as "it cancelled", and the reasonable
+ * next move is to send the whole video again.
+ */
+
+function stubAll(): FetchStub {
+  return stubFetch((url) => {
+    if (url.startsWith("/api/auth/me"))
+      return jsonResponse({ user: TEST_USER });
+    if (url.startsWith("/api/projects"))
+      return jsonResponse([
+        { id: 4, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+      ]);
+    if (url.startsWith("/api/reports/owners"))
+      return jsonResponse({ owners: [], has_unowned: false });
+    if (url.startsWith("/api/reports/stats"))
+      return jsonResponse({ total: 0, ready: 0, needs_attention: 0 });
+    return jsonResponse([]);
+  });
+}
+
+const record = (over: Record<string, unknown> = {}) => ({
+  uploadId: 1,
+  ownerId: TEST_USER.id,
+  fileName: "walkthrough.mp4",
+  projectLabel: "Perry's - Cypress Wood",
+  startedAt: 1000,
+  ...over,
+});
+
+/** The one control the dashboard offers for a new walkthrough. */
+const generateButton = () =>
+  screen.getByRole("button", { name: /generate report|uploading|finishing/i });
+
+/**
+ * Wait for something only a signed-in render paints before asserting an
+ * ABSENCE.
+ *
+ * The auth answer arrives asynchronously even with the cache seeded, and an
+ * absence assertion resolves at t=0. Without an anchor, "no returning statement
+ * is shown" passes on the very first frame, before the component could have
+ * shown one, and would keep passing with the whole feature deleted.
+ */
+/** Attach a video and pick the jobsite, without pressing Generate. */
+async function pickVideoAndProject(
+  user: ReturnType<typeof userEvent.setup>,
+  filename = "next.mp4",
+) {
+  const input = document.querySelector('input[type="file"]');
+  if (!input) throw new Error("no file input rendered");
+  await user.upload(
+    input as HTMLInputElement,
+    new File([new Uint8Array(64)], filename, { type: "video/mp4" }),
+  );
+  await screen.findByText(filename);
+  const picker = document.querySelector("#project-picker");
+  if (!picker) throw new Error("no project picker rendered");
+  await user.click(picker);
+  await user.click(
+    await screen.findByRole("option", { name: /Cypress Wood/i }),
+  );
+}
+
+async function signedInAnchor() {
+  await screen.findByRole("button", { name: /choose or drag a video here/i });
+}
+
+describe("coming back while a walkthrough is still uploading", () => {
+  it("says so, rather than painting an empty dropzone", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    renderSignedIn(<Home />);
+
+    expect(
+      await screen.findByTestId("detached-upload-in-flight"),
+    ).toHaveTextContent(/still uploading/i);
+  });
+
+  it("refuses to start a second walkthrough while that one is on the wire", async () => {
+    // Without this the PM re-picks the video and puts a second 300MB body on a
+    // jobsite uplink beside the first. The held key fences a duplicate REPORT;
+    // it does not fence a duplicate TRANSFER, and two concurrent bodies halve
+    // the throughput of an upload they have already waited on.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    renderSignedIn(<Home />);
+
+    await screen.findByTestId("detached-upload-in-flight");
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+    expect(
+      await screen.findByText(/a walkthrough is still uploading\. wait/i),
+    ).toBeTruthy();
+  });
+
+  it("says nothing when nothing is uploading, which is the control", async () => {
+    stubAll();
+    stubXhr();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-in-flight")).toBeNull();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+    // Blocked for the ORDINARY reason, not the upload one. Asserting only that
+    // the button is disabled would pass either way.
+    expect(screen.getByText(/add a video to continue/i)).toBeTruthy();
+  });
+
+  it("ignores an upload belonging to somebody else", async () => {
+    // A shared jobsite phone. The record outlives a sign out only until the
+    // sweep runs, and a consumer that trusted it would show one person's
+    // walkthrough to the next.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record({ ownerId: TEST_USER.id + 1 })));
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-in-flight")).toBeNull();
+  });
+});
+
+describe("coming back after a walkthrough settled while away", () => {
+  it("says a failure did not finish, and how to send it again", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/did not finish/i);
+    expect(panel).toHaveTextContent(/choose the video again/i);
+  });
+
+  it("offers no control that needs the video the remount lost", async () => {
+    // The live failure panel's Try Again and Choose Video Again both read the
+    // `File` in component state, which a remount cleared. Reusing that panel
+    // here ships a button that does nothing when pressed, which this screen has
+    // already shipped twice.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel.querySelector("button")).toBeNull();
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+  });
+
+  it("moves focus to the statement, which is what actually announces it", async () => {
+    // A `role="status"` that is already populated when it mounts is announced
+    // inconsistently, and `error-panel.tsx` records iOS VoiceOver as the case
+    // that misses it silently. iOS Safari is most of this fleet and this
+    // statement is shown exactly once, so the region alone is not enough.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    const heading = panel.querySelector("p");
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    // Programmatic destination only, never a stop in the tab order.
+    expect(heading).toHaveAttribute("tabindex", "-1");
+  });
+
+  it("NEVER tells a PM a fully sent walkthrough was not sent", async () => {
+    // The body reached the server and only the answer was lost, so a report may
+    // already exist. "Your walkthrough was not sent, choose the video again" is
+    // the sentence that puts a second 300MB body on the wire and a second
+    // report in front of the general contractor, which is the exact outcome the
+    // idempotency key exists to prevent.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).not.toHaveTextContent(/was not sent/i);
+    expect(panel).toHaveTextContent(/did not hear back/i);
+    expect(panel).toHaveTextContent(/check uploads below before sending/i);
+  });
+
+  it("keeps the resend warning after a receipt-unknown, past picking a video", async () => {
+    // The statement is one-shot and clears when the PM moves on. The DOUBT is
+    // not: a report may exist on the server for the rest of the session. Before
+    // this, "upload, walk away, answer lost, come back, re-pick" reached a
+    // one-tap Generate with nothing on screen, while the same failure without
+    // walking away made the PM clear an explicit block first. The held key only
+    // fences an identical resend, so a different jobsite queues a second report
+    // at the general contractor.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    await pickVideoAndProject(user);
+
+    // The statement goes; the warning above Generate stays.
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        document.querySelector("#generate-blocked-reason")?.textContent ?? "",
+      ).toMatch(/check uploads below first/i),
+    );
+  });
+
+  it("still lets the PM send, behind two taps, rather than stranding them", async () => {
+    // THE DEAD END THIS REPLACED. The warning blocks Generate, which is right,
+    // but after a navigation there is no failure panel to carry the live path's
+    // two-tap confirm, so there was no way through at all: not for that
+    // walkthrough and not for any other, for the life of the mount. The only
+    // escape a PM would find is navigating away, which drops the warning and
+    // hands them a ONE-tap Generate, so the dead end and the duplicate-report
+    // hole were the same bug.
+    stubAll();
+    const xhr = stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+    await pickVideoAndProject(user);
+
+    const resend = await screen.findByTestId("detached-resend");
+    // One tap arms, and sends nothing.
+    await user.click(resend);
+    expect(xhr.instances.length).toBe(0);
+    expect(resend).toHaveTextContent(/yes, send it again/i);
+    // The second tap is where the PM commits, and it is told what it costs.
+    expect(screen.getByText(/makes a second report/i)).toBeTruthy();
+
+    await user.click(resend);
+    await waitFor(() => expect(xhr.instances.length).toBe(1));
+  });
+
+  it("offers no way through when nothing is uncertain, which is the control", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+    await pickVideoAndProject(user);
+
+    expect(screen.queryByTestId("detached-resend")).toBeNull();
+  });
+
+  it("does not invite a resend of a walkthrough the server refused", async () => {
+    // The 409 is separated in `classify` because repeating it earns the same
+    // answer after another full transfer, and the key is already spent so a
+    // resend mints a fresh one and can queue a real duplicate. "Was not sent"
+    // is also simply false: the server received the body and declined it.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "refused" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/was not accepted/i);
+    expect(panel).not.toHaveTextContent(/was not sent/i);
+    expect(panel).not.toHaveTextContent(/choose the video again to send it/i);
+  });
+
+  it("does NOT warn after an ordinary failure, which is the control", async () => {
+    // Only a fully sent body earns the warning. Latching it on every failure
+    // would put a permanent block in front of a PM whose upload provably never
+    // reached the server.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    await pickVideoAndProject(user);
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
+    expect(screen.queryByText(/check uploads below first/i)).toBeNull();
+  });
+
+  it("clears the statement once a new video is picked", async () => {
+    // Otherwise "that upload did not finish" sits above the new upload and
+    // survives its success, and the screen carries two contradictory verdicts.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    const input = document.querySelector('input[type="file"]');
+    if (!input) throw new Error("no file input rendered");
+    await user.upload(
+      input as HTMLInputElement,
+      new File([new Uint8Array(64)], "next.mp4", { type: "video/mp4" }),
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
+  });
+
+  it("says a success was received, and points at Uploads", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "accepted", duplicate: false }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/received while you were away/i);
+    expect(panel).toHaveTextContent(/uploads below/i);
+  });
+
+  it("distinguishes a resend the server recognised", async () => {
+    // The duplicate wording is the whole point of the resend fence: telling a
+    // PM "the report is building" about a walkthrough the server already had
+    // sends them hunting in Uploads, or ringing the general contractor.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "accepted", duplicate: true }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/already received/i);
+    expect(panel).toHaveTextContent(/no second report/i);
+  });
+
+  it("shows nothing when no upload settled, which is the control", async () => {
+    stubAll();
+    stubXhr();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-outcome")).toBeNull();
+  });
+
+  it("shows the outcome once, then not again on the next visit", async () => {
+    // Consumed by a committed effect. A record that survived being read would
+    // repaint on every navigation back to the dashboard for the rest of the
+    // session.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const { unmount } = renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    unmount();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
+  });
+
+  it("ignores an outcome belonging to somebody else", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record({ ownerId: TEST_USER.id + 1 })));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-outcome")).toBeNull();
+  });
+});

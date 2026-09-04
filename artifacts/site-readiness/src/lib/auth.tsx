@@ -15,6 +15,10 @@ import {
   shouldRetryQuery,
 } from "@/lib/query-retry";
 import { clearAllDrafts, clearDraftsExcept } from "./draft-stash";
+import {
+  clearUploadActivity,
+  clearUploadActivityExcept,
+} from "./upload-activity";
 
 /**
  * How long the session probe waits before giving up, and how long the whole
@@ -478,6 +482,22 @@ export function noteSessionConfirmed(userId: number): void {
    * signing back in sweeps, and keeps their draft.
    */
   clearDraftsExcept(userId);
+  // BESIDE THE DRAFT SWEEP, unconditional and owner-aware for the same reason
+  // that one is. This is the path that matters rather than the sign out one:
+  // `draft-stash.ts` states it, a session expiring followed by somebody else
+  // signing in passes through no sign out at all, and a second tab can change
+  // this tab's person with no sign in here either. On that path the previous
+  // person's upload record would survive for the life of the tab, and
+  // `UploadLifecycle` does not filter by owner, so it would keep a wake lock
+  // and an unload prompt alive for an upload the person holding the phone
+  // cannot see and cannot stop.
+  //
+  // NOT GUARDED ON `tabUserId`. A red team found that a 401 sets it to null
+  // before the next person signs in, so any guard of the form "only sweep if
+  // somebody else held this tab" is disarmed by exactly the sequence it was
+  // written for. Asking who the RECORD belongs to cannot be disarmed that way,
+  // and it keeps the confirmed person's own upload when they sign back in.
+  clearUploadActivityExcept(userId);
   if (tabUserId !== userId) identityEpoch += 1;
   tabUserId = userId;
   signOutRequestedFor = null;
@@ -817,6 +837,12 @@ export function useLogoutAction() {
         // recorded to clear. Both are pinned separately, since either one alone
         // keeps the suite green while the other is deleted.
         clearReturnTarget();
+        // The module-level upload record, which neither `queryClient.clear()`
+        // nor the sessionStorage sweep above can see. A walkthrough that
+        // settles after a sign out still runs its hook-level callbacks, so
+        // without this the previous person's outcome, and the jobsite it names,
+        // is latched in front of whoever signs in next on a shared phone.
+        clearUploadActivity();
       },
     },
   });

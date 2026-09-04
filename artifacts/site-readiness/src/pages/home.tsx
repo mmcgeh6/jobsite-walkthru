@@ -1,4 +1,10 @@
-import { useState, useRef, useCallback, useEffect } from "react";
+import {
+  useState,
+  useRef,
+  useCallback,
+  useEffect,
+  useSyncExternalStore,
+} from "react";
 import { useSearchParams } from "wouter";
 import {
   ceilMibLabel,
@@ -14,10 +20,17 @@ import { Progress } from "@/components/ui/progress";
 import { UploadFailurePanel } from "@/components/upload-failure-panel";
 import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
 import {
-  clearHeldKey,
+  acknowledgeUploadOutcome,
+  useUploadActivity,
+  type SettledOutcome,
+} from "@/lib/upload-activity";
+import {
+  getWakeLockHeld,
+  subscribeToWakeLockHeld,
+} from "@/components/upload-lifecycle";
+import {
   keyForSubmission,
   mintKey,
-  keySurvivesFailure,
   readHeldKey,
   submissionSignature,
   writeHeldKey,
@@ -208,7 +221,13 @@ export function Home() {
       // unsendable from this tab for ever: same file, same site, same key, and
       // the server would keep answering with the first job while the screen
       // insisted it was already done.
-      if (currentUser) clearHeldKey(currentUser.id);
+      // The server has answered, so the doubt a previous attempt left is
+      // settled and the warning above Generate comes down.
+      setDetachedReceiptUnknown(false);
+      setConfirmingDetachedResend(false);
+      // The key is spent in the hook now, beside the outcome report, because
+      // this callback only runs for a non-empty body and the server has
+      // answered either way.
       // The upload is stored and queued; the report does not exist yet. Say
       // that, rather than "analysis complete", and say the part that is the
       // whole point: they can leave.
@@ -251,6 +270,97 @@ export function Home() {
     },
   });
   const isUploading = upload.isBusy;
+
+  /**
+   * Did THIS mount start the upload whose outcome is in the store?
+   *
+   * The store is published to unconditionally, so an upload that starts and
+   * finishes with this page on screen lands there too. Without this flag the
+   * project manager would get the live panel and the returning statement at
+   * once, saying the same thing twice. When this mount started it, the live UI
+   * has already spoken and the record is consumed silently.
+   */
+  const startedHereRef = useRef(false);
+
+  const activity = useUploadActivity(currentUser?.id ?? null);
+
+  /**
+   * An upload this page did not start is still going out.
+   *
+   * The case is ordinary: tap How To mid-upload, read it, come back. Before
+   * this the page painted an empty dropzone, which reads as "it cancelled", and
+   * the reasonable next move is to pick the video again and put a second body
+   * on a jobsite uplink beside the first.
+   */
+  const detachedInFlight =
+    activity.status === "uploading" && !startedHereRef.current
+      ? activity
+      : null;
+
+  /**
+   * The outcome of an upload whose screen was not there to hear it, COPIED into
+   * this component before the store's copy is retired.
+   *
+   * Reading it straight off the store does not work, and the tests for this are
+   * what proved it: the effect below runs on the same commit that would paint
+   * the record, so retiring it there took the statement off the screen in the
+   * same frame it arrived. The project manager saw nothing at all, which is the
+   * defect this whole card exists to remove, reintroduced one layer up.
+   *
+   * Local state also settles the ownership question. Once copied, the statement
+   * belongs to this mount and no later publish can move it.
+   */
+  const [detachedOutcome, setDetachedOutcome] = useState<{
+    outcome: SettledOutcome;
+  } | null>(null);
+  /**
+   * LATCHED SEPARATELY FROM THE STATEMENT, and it outlives picking a new video.
+   *
+   * The statement is a one-shot report and is cleared the moment the project
+   * manager moves on. The doubt is not: a report may exist on the server for
+   * the rest of this session, so the warning above Generate has to survive
+   * exactly the gesture that clears the statement. Cleared only by a send that
+   * settles the question.
+   */
+  const [detachedReceiptUnknown, setDetachedReceiptUnknown] = useState(false);
+  /** Second tap armed for the resend above. Same two-step as the live panel. */
+  const [confirmingDetachedResend, setConfirmingDetachedResend] =
+    useState(false);
+  const detachedOutcomeRef = useRef<HTMLParagraphElement>(null);
+
+  // Announced by MOVING FOCUS, not by trusting the region to speak on mount.
+  // See the block's own comment: a populated `role="status"` is the case
+  // `error-panel.tsx` records iOS VoiceOver missing, and this statement is
+  // shown exactly once.
+  useEffect(() => {
+    if (!detachedOutcome) return;
+    detachedOutcomeRef.current?.focus();
+  }, [detachedOutcome]);
+
+  // Consumed in an EFFECT, never during render. React 19 can finish a render
+  // and reject it before commit when a `useSyncExternalStore` snapshot moves
+  // underneath, which is how this store is read; consuming during render would
+  // retire an outcome nobody ever saw. `auth.tsx` documents the same trap at
+  // length for the session probe.
+  useEffect(() => {
+    if (activity.status !== "settled") return;
+    // Started here, so the live panel and the success statement have already
+    // said it. Retire the record without painting a second copy of the same
+    // sentence beside the first.
+    if (!startedHereRef.current) {
+      setDetachedOutcome({ outcome: activity.outcome });
+      if (activity.outcome.kind === "receipt-unknown") {
+        setDetachedReceiptUnknown(true);
+      }
+    }
+    acknowledgeUploadOutcome();
+  }, [activity]);
+
+  const wakeLockHeld = useSyncExternalStore(
+    subscribeToWakeLockHeld,
+    getWakeLockHeld,
+    getWakeLockHeld,
+  );
   // Pulled out because the hook returns a fresh object every render, so
   // depending on `upload` itself would rebuild `acceptVideoFile` and the drop
   // handlers on every render and defeat their memoisation entirely. `reset` is
@@ -297,6 +407,14 @@ export function Home() {
       // refusing. Found by review; the test drives that exact sequence.
       setRefusedForSize(null);
       setLastAccepted(null);
+      // The statement about the walkthrough they left behind. Picking a new
+      // video is the moment it stops being the answer to anything: without this
+      // "that upload did not finish" sits above the new one and survives its
+      // success, so the screen carries two contradictory verdicts at once.
+      setDetachedOutcome(null);
+      // Disarmed by a new pick, like the panel's own confirm: the second tap
+      // must commit to the submission the PM is looking at now.
+      setConfirmingDetachedResend(false);
       resetUpload();
 
       if (
@@ -423,9 +541,23 @@ export function Home() {
   // this button sits three inches away with the file and project still
   // selected: without this it re-sends in ONE tap and the confirmation guards
   // nothing. Raised by cross-model review against the confirmation itself.
+  /**
+   * A walkthrough whose body was fully sent with the answer lost, from EITHER
+   * the live attempt or one that settled while this page was gone.
+   *
+   * The returning half is not decoration. On a fresh mount the hook is idle, so
+   * the live half is permanently false, and without this the sequence "upload,
+   * navigate away, answer lost, come back, pick the video again" reaches an
+   * enabled one-tap Generate with nothing on screen, while the same failure
+   * without navigating makes the project manager clear an explicit block first.
+   * The held key only fences an IDENTICAL resend: a different jobsite, or a
+   * re-encoded file, mints a new key and queues a second report at the general
+   * contractor.
+   */
   const receiptUncertain =
-    upload.state.status === "failed" &&
-    upload.state.failure.kind === "receipt-unknown";
+    (upload.state.status === "failed" &&
+      upload.state.failure.kind === "receipt-unknown") ||
+    detachedReceiptUnknown;
 
   // A REFUSAL SPENDS THE KEY TOO, and only a refusal the SERVER gave. A
   // transport failure is the one outcome that leaves "did they receive it"
@@ -435,24 +567,19 @@ export function Home() {
   // file, the PM picks the same video for the same jobsite, the signature
   // rebuilds identically, the held key goes out again and earns the same 409,
   // at the cost of the whole upload each time.
-  const failureKind =
-    upload.state.status === "failed" ? upload.state.failure.kind : null;
-  useEffect(() => {
-    if (!failureKind || !currentUser) return;
-    if (!keySurvivesFailure(failureKind)) clearHeldKey(currentUser.id);
-  }, [failureKind, currentUser]);
-
   // The single reason the generate button is disabled, or null when it is
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
   // button with no explanation is the most common way a PM gets stuck on a
   // jobsite with no idea what the app wants from them.
-  const blockedReason = !file
-    ? "Add a video to continue."
-    : !project
-      ? "Pick a project, or create one, to continue."
-      : receiptUncertain
-        ? "Check Uploads below first. That walkthrough may already be building."
-        : null;
+  const blockedReason = detachedInFlight
+    ? "A walkthrough is still uploading. Wait for it to finish."
+    : !file
+      ? "Add a video to continue."
+      : !project
+        ? "Pick a project, or create one, to continue."
+        : receiptUncertain
+          ? "Check Uploads below first. That walkthrough may already be building."
+          : null;
 
   // The dropzone renders as a real <button> when it is empty and a plain <div>
   // once a file is chosen, rather than as one <div> with an onClick in both
@@ -588,7 +715,11 @@ export function Home() {
   };
 
   const handleGenerate = () => {
-    if (!file || !project) return;
+    // `currentUser` cannot actually be missing here: `RequireAuth` renders this
+    // page only once the probe has answered with a user. It is in the guard
+    // because the upload now carries the owner's id, and a silent no-op is a
+    // better failure than starting an upload nobody owns.
+    if (!file || !project || !currentUser) return;
 
     // Reads `file` and `project` at PRESS time rather than replaying whatever
     // the first attempt captured. The project picker is interactive again the
@@ -620,15 +751,26 @@ export function Home() {
     );
     if (currentUser) writeHeldKey(currentUser.id, minted);
 
-    upload.start({
-      video: file,
-      // Exactly one of the two, matching the API contract. Sending both, or
-      // neither, is a 400.
-      ...(project.kind === "existing"
-        ? { projectId: project.id }
-        : { newProjectName: project.name }),
-      idempotencyKey: minted.key,
-    });
+    upload.start(
+      {
+        video: file,
+        // Exactly one of the two, matching the API contract. Sending both, or
+        // neither, is a 400.
+        ...(project.kind === "existing"
+          ? { projectId: project.id }
+          : { newProjectName: project.name }),
+        idempotencyKey: minted.key,
+      },
+      // Read once, HERE, and carried on the attempt from now on. A callback
+      // that read the signed-in person live could spend one person's key under
+      // another's name; `use-walkthrough-upload.ts` states the trap in full.
+      {
+        userId: currentUser.id,
+        fileName: file.name,
+        projectLabel: project.name,
+      },
+    );
+    startedHereRef.current = true;
   };
 
   return (
@@ -657,6 +799,95 @@ export function Home() {
 
           <Card className="border-2 shadow-none border-primary/20">
             <CardContent className="p-6 md:p-8">
+              {/*
+                ABOVE THE GRID, so it is the first thing read on a phone.
+
+                A project manager who navigated away and came back is here to
+                find out what happened; the answer cannot sit below the
+                dropzone, the picker and the protocol box, which is where the
+                live failure panel lives and is fifth on a stacked layout. It is
+                also a STATEMENT rather than that panel: every control on the
+                panel needs the `File` the remount lost, so Try again would do
+                nothing when pressed, which is the exact defect this screen has
+                already shipped twice.
+
+                FOCUS MOVES TO IT, rather than trusting the live region alone.
+                A `role="status"` that is already populated when it mounts is
+                announced inconsistently, and `error-panel.tsx` records iOS
+                VoiceOver as the case where it is silently missed. iOS Safari is
+                most of this fleet, and this statement is one-shot: it reports
+                something that happened while the project manager was away and
+                it is never shown again. The role stays for the readers it does
+                reach; the focus move is what makes it deterministic.
+
+                It does not race this page's other focus owner. `restoreFocusRef`
+                fires on a file pick, which is an event, and this fires on mount.
+                The in-flight block below gets no focus move, because it
+                describes a state that persists and can simply be read.
+              */}
+              {detachedOutcome && (
+                <div
+                  data-testid="detached-upload-outcome"
+                  role="status"
+                  className="mb-6 border-2 border-foreground p-4 space-y-2"
+                >
+                  <p
+                    ref={detachedOutcomeRef}
+                    // Focusable only programmatically: a destination for the
+                    // focus move, never a stop in the tab order. Same shape as
+                    // `error-panel.tsx`.
+                    tabIndex={-1}
+                    className="text-base font-semibold text-balance"
+                  >
+                    {detachedOutcome.outcome.kind === "accepted"
+                      ? detachedOutcome.outcome.duplicate
+                        ? "Already received while you were away."
+                        : "Upload received while you were away."
+                      : detachedOutcome.outcome.kind === "stopped"
+                        ? "That upload was stopped."
+                        : detachedOutcome.outcome.kind === "receipt-unknown"
+                          ? "That upload may have gone through."
+                          : detachedOutcome.outcome.kind === "refused"
+                            ? "That upload was not accepted."
+                            : "That upload did not finish."}
+                  </p>
+                  <p className="text-base text-balance">
+                    {detachedOutcome.outcome.kind === "accepted"
+                      ? detachedOutcome.outcome.duplicate
+                        ? "The same walkthrough, so there is no second report."
+                        : "The report is building. See Uploads below."
+                      : detachedOutcome.outcome.kind === "receipt-unknown"
+                        ? // NEVER "was not sent" for this one. The whole body
+                          // reached the server and only the answer was lost, so
+                          // a report may already exist; telling the PM to send
+                          // it again is how the general contractor gets two.
+                          "The whole video was sent but the app did not hear back. Check Uploads below before sending it again."
+                        : detachedOutcome.outcome.kind === "refused"
+                          ? // The server ANSWERED. Sending the same video again
+                            // earns the same answer after another full transfer,
+                            // which is why the live panel withholds Try again on
+                            // a 409. Saying "was not sent" here would be false
+                            // as well as expensive.
+                            "The server did not accept it. Sending the same video to the same jobsite again will be refused the same way."
+                          : "Your walkthrough was not sent. Choose the video again to send it."}
+                  </p>
+                </div>
+              )}
+              {detachedInFlight && (
+                <div
+                  data-testid="detached-upload-in-flight"
+                  role="status"
+                  className="mb-6 border-2 border-foreground p-4 space-y-2"
+                >
+                  <p className="text-base font-semibold text-balance">
+                    A walkthrough is still uploading.
+                  </p>
+                  <p className="text-base text-balance">
+                    Leave this page open or move around the app, either is fine.
+                    Do not close the tab.
+                  </p>
+                </div>
+              )}
               <div className="grid md:grid-cols-2 gap-8">
                 {/*
                   The left column is a wrapper rather than the dropzone
@@ -1006,6 +1237,56 @@ export function Home() {
                       </p>
                     )}
                     {/*
+                      THE WAY THROUGH THE RESEND WARNING, and without it the
+                      warning is a dead end rather than friction.
+
+                      A walkthrough whose answer was lost blocks Generate,
+                      which is right: a report may already exist. On the LIVE
+                      path the failure panel carries a two-tap confirm that
+                      calls the same handler directly, so the project manager
+                      can still decide to send. After a navigation there is no
+                      panel, because the video the panel's controls need is
+                      gone with the remount, so this half had no exit at all: a
+                      red team found the PM could not send that walkthrough or
+                      any other for the life of the mount, and the only escape
+                      they would find is navigating away, which drops the
+                      warning and hands them a one-tap Generate. The dead end
+                      and the hole were the same bug.
+
+                      Two taps, same words and same shape as the panel's, and
+                      it bypasses `blockedReason` the way `onRetry` does.
+                    */}
+                    {detachedReceiptUnknown &&
+                      !isUploading &&
+                      file &&
+                      project && (
+                        <div className="mt-3 space-y-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => {
+                              if (!confirmingDetachedResend) {
+                                setConfirmingDetachedResend(true);
+                                return;
+                              }
+                              handleGenerate();
+                            }}
+                            aria-describedby="detached-resend-note"
+                            className="w-full rounded-none font-mono text-xs uppercase"
+                            data-testid="detached-resend"
+                          >
+                            {confirmingDetachedResend
+                              ? "Yes, Send It Again"
+                              : "Send It Again"}
+                          </Button>
+                          <p id="detached-resend-note" className="text-sm">
+                            {confirmingDetachedResend
+                              ? "Sends the whole video again from the beginning. If the first one did reach the server, this makes a second report."
+                              : "Check Uploads below first. That walkthrough may already be building."}
+                          </p>
+                        </div>
+                      )}
+                    {/*
                       THE UPLOAD STATE LIVES HERE, directly under the control
                       that starts it, and that placement was reversed during
                       review. It was going to sit on the chosen-file card, which
@@ -1088,6 +1369,31 @@ export function Home() {
                         */
                         <p className="text-base font-semibold">
                           Upload sent. Confirming receipt…
+                        </p>
+                      )}
+
+                      {/*
+                        CLAIMED ONLY WHEN A SENTINEL IS ACTUALLY HELD, and the
+                        flag is derived from the lock rather than from having
+                        asked for one. Several browsers have no wake lock, the
+                        request is refused on a low battery, and the system
+                        takes it back on every page hide. A line promising the
+                        screen will stay on while it will not is worse than no
+                        line.
+
+                        Quieter than the status above it on purpose: muted and
+                        text-sm against the 16px foreground percentage. This is
+                        reassurance, and the percentage is the status. It is
+                        also deliberately kept out of `upload.announcement`,
+                        because the announcement budget is four quarter marks
+                        plus the phase changes and this is not worth one.
+                      */}
+                      {isUploading && wakeLockHeld && (
+                        <p
+                          data-testid="wake-lock-claim"
+                          className="text-sm text-muted-foreground"
+                        >
+                          Your screen will stay on while this uploads.
                         </p>
                       )}
 
