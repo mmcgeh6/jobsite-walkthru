@@ -1,0 +1,134 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { renderHook, act, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { useWalkthroughUpload } from "./use-walkthrough-upload";
+import { reportUploadOutcome } from "./observability";
+import { stubXhr, type XhrStub } from "@/test/utils";
+
+/**
+ * The one invariant this screen cannot reach, driven at the hook instead.
+ *
+ * A SUPERSEDED ATTEMPT STILL REPORTS ITS OWN OUTCOME, with its own numbers.
+ * That is the argument the denominator rests on: the attempt fence exists to
+ * stop a stale attempt painting the screen, and telemetry paints nothing, so
+ * dropping a superseded attempt's event would leave the failure count divided
+ * by a denominator missing exactly the outcomes nobody was watching.
+ *
+ * It was asserted in two comments and by nothing else. A mutation battery moved
+ * the emission behind the fence and moved the metric recording behind it, and
+ * both survived the whole 1,627 test suite: one made a superseded failure
+ * report NOTHING, the other made it report stale short byte counts. Both bias
+ * the count in the direction the module warns about, which is toward the
+ * product looking healthier than it is.
+ *
+ * It needs `renderHook` because the only way to supersede an attempt WITHOUT
+ * aborting it is a second `start()` while the first is in flight: `stop()` and
+ * `reset()` both abort, and an abort is the one settled attempt that reports
+ * nothing on purpose. Home disables Generate while an upload is busy, so that
+ * sequence is unreachable through the screen and the invariant is unreachable
+ * with it.
+ */
+vi.mock("./observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./observability")>()),
+  reportUploadOutcome: vi.fn(),
+}));
+
+const reported = vi.mocked(reportUploadOutcome);
+
+function wrapper({ children }: { children: ReactNode }) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+
+function renderUpload() {
+  return renderHook(() => useWalkthroughUpload({ onAccepted: () => {} }), {
+    wrapper,
+  });
+}
+
+const video = () =>
+  new File([new Uint8Array(8)], "w.mp4", { type: "video/mp4" });
+
+async function requestCount(xhr: XhrStub, n: number) {
+  await waitFor(() => expect(xhr.instances.length).toBe(n));
+}
+
+beforeEach(() => {
+  reported.mockClear();
+});
+
+describe("a superseded attempt", () => {
+  it("still reports its failure, with its own byte counts", async () => {
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }));
+    await requestCount(xhr, 1);
+    const first = xhr.instances[0];
+    if (!first) throw new Error("no first request");
+    act(() => first.uploadProgress(6200, 10000));
+
+    // A second attempt starts while the first is still open. `start()` does not
+    // abort, so the first is superseded rather than cancelled.
+    act(() => result.current.start({ video: video(), projectId: 4 }));
+    await requestCount(xhr, 2);
+
+    // The superseded attempt keeps recording, then fails on its own.
+    act(() => first.uploadProgress(8000, 10000));
+    act(() => first.failTransport());
+
+    await waitFor(() => expect(reported).toHaveBeenCalledTimes(1));
+    const event = reported.mock.calls[0]?.[0];
+    expect(event?.outcome).toBe("failed");
+    expect(event?.failure).toBe("incomplete");
+    // 8000 rather than 6200: the recording did not stop when the attempt was
+    // superseded. Behind the fence it would report the stale figure.
+    expect(event?.bytesSent).toBe(8000);
+    expect(event?.percent).toBe(80);
+  });
+
+  it("still reports its success, so the denominator keeps it", async () => {
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }));
+    await requestCount(xhr, 1);
+    const first = xhr.instances[0];
+    if (!first) throw new Error("no first request");
+
+    act(() => result.current.start({ video: video(), projectId: 4 }));
+    await requestCount(xhr, 2);
+
+    act(() => first.uploadComplete());
+    act(() => first.respond(202, { job_id: 7, status: "queued" }));
+
+    await waitFor(() => expect(reported).toHaveBeenCalledTimes(1));
+    expect(reported.mock.calls[0]?.[0]?.outcome).toBe("succeeded");
+  });
+
+  it("does not paint over the attempt that replaced it", async () => {
+    // The other half, and the reason the fence stays where it is. The
+    // measurement above escapes the fence; the SCREEN must not.
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }));
+    await requestCount(xhr, 1);
+    const first = xhr.instances[0];
+    if (!first) throw new Error("no first request");
+
+    act(() => result.current.start({ video: video(), projectId: 4 }));
+    await requestCount(xhr, 2);
+    const second = xhr.instances[1];
+    if (!second) throw new Error("no second request");
+    act(() => second.uploadProgress(500, 10000));
+
+    act(() => first.failTransport());
+
+    await waitFor(() => expect(reported).toHaveBeenCalledTimes(1));
+    expect(result.current.state.status).toBe("sending");
+  });
+});
