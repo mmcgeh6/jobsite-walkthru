@@ -3,15 +3,26 @@ import type { NextFunction, Request, Response } from "express";
 import { MulterError } from "multer";
 import { MAX_WALKTHROUGH_LABEL } from "@workspace/video-upload";
 import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
-import { errorHandler, isClientFaultError } from "./error-handler";
+import {
+  ClientAbortError,
+  errorHandler,
+  isClientFaultError,
+} from "./error-handler";
+import { markWalkthroughBody } from "./walkthrough-body";
+
+const receipt = vi.hoisted(() => ({ report: vi.fn() }));
+vi.mock("../lib/observability", () => ({
+  reportWalkthroughReceipt: receipt.report,
+}));
 
 function fakeReqRes(headersSent = false) {
   const res = {
     headersSent,
     status: vi.fn().mockReturnThis(),
     json: vi.fn().mockReturnThis(),
+    end: vi.fn(),
   };
-  const req = { log: { error: vi.fn() } };
+  const req = { log: { error: vi.fn(), info: vi.fn() } };
   const next = vi.fn();
   return {
     req: req as unknown as Request,
@@ -117,5 +128,65 @@ describe("errorHandler responses", () => {
     errorHandler(err, req, res, next);
     expect(next).toHaveBeenCalledWith(err);
     expect(resSpies.status).not.toHaveBeenCalled();
+  });
+});
+
+describe("errorHandler on a client abort", () => {
+  it("ends the response and reports nothing on a request that was never a walkthrough", () => {
+    // The fake carries no socket, no headers and no marker: the shape the
+    // handler meets for an abort on any other route. Throwing here would turn
+    // every cancelled request into an unhandled error inside the error
+    // handler, which is the one failure that pages at 2am.
+    receipt.report.mockReset();
+    const { req, res, resSpies, next } = fakeReqRes();
+    errorHandler(
+      new ClientAbortError(new Error("Request aborted")),
+      req,
+      res,
+      next,
+    );
+    expect(resSpies.end).toHaveBeenCalledTimes(1);
+    expect(resSpies.status).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    expect(receipt.report).not.toHaveBeenCalled();
+    expect(
+      (req as unknown as { log: { info: ReturnType<typeof vi.fn> } }).log.info,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports an aborted walkthrough body once, with the counts on the log line", () => {
+    receipt.report.mockReset();
+    const { req, res, next } = fakeReqRes();
+    const marked = Object.assign(
+      new (require("node:events").EventEmitter)(),
+      req,
+      {
+        headers: { "content-length": "1000" },
+        user: { id: 9, email: "x", name: "y" },
+      },
+    );
+    markWalkthroughBody(marked as never, res, () => {});
+    marked.emit("data", Buffer.alloc(300));
+    errorHandler(
+      new ClientAbortError(new Error("Request closed")),
+      marked as never,
+      res,
+      next,
+    );
+    errorHandler(
+      new ClientAbortError(new Error("Request closed")),
+      marked as never,
+      res,
+      next,
+    );
+    expect(receipt.report).toHaveBeenCalledTimes(1);
+    expect(receipt.report.mock.calls[0][0]).toMatchObject({
+      outcome: "aborted",
+      userId: 9,
+      bytesReceived: 300,
+      bytesDeclared: 1000,
+    });
+    const logged = marked.log.info.mock.calls[0][0];
+    expect(logged).toMatchObject({ bytesReceived: 300, bytesDeclared: 1000 });
   });
 });

@@ -9,6 +9,11 @@ import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
 import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { errorHandler } from "../middlewares/error-handler";
 
+const receipt = vi.hoisted(() => ({ report: vi.fn() }));
+vi.mock("../lib/observability", () => ({
+  reportWalkthroughReceipt: receipt.report,
+}));
+
 /**
  * The API half of "the two ends agree".
  *
@@ -154,6 +159,7 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
     const verb = testCase.accept ? "accepts" : "refuses";
     it(`${verb} ${testCase.filename} labelled "${testCase.label}" — ${testCase.why}`, async () => {
       insertedValues.length = 0;
+      receipt.report.mockReset();
       const res = await request(app)
         .post("/generate")
         .field("new_project_name", "Austin Cafe")
@@ -168,6 +174,14 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
         // filename the analysis will later read the extension from.
         expect(res.body).not.toEqual(REJECTION);
         expect(res.status).toBe(202);
+        // The body count fired once the file was stored, through the REAL
+        // route chain, with the whole multipart body against its declared
+        // length. This is the denominator the resumable-upload decision reads.
+        expect(receipt.report).toHaveBeenCalledTimes(1);
+        const reported = receipt.report.mock.calls[0][0];
+        expect(reported.outcome).toBe("received");
+        expect(reported.bytesDeclared).toBeGreaterThan(0);
+        expect(reported.bytesReceived).toBe(reported.bytesDeclared);
         const queued = insertedValues.find((v) => "videoPath" in v);
         expect(queued).toBeDefined();
         expect(queued!.originalFilename).toBe(testCase.filename);

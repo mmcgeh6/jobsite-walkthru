@@ -1,5 +1,9 @@
 import { Router, Request, Response } from "express";
 import multer from "multer";
+import {
+  markWalkthroughBody,
+  reportWalkthroughBodyReceived,
+} from "../middlewares/walkthrough-body";
 import path from "path";
 import fs from "fs";
 import type { FileHandle } from "fs/promises";
@@ -422,7 +426,12 @@ router.get(
 // POST /api/reports/generate
 router.post(
   "/generate",
+  // The pair around multer is the walkthrough body count: the mark must be
+  // the last thing before the body is read and the receipt the first thing
+  // after it is stored. See walkthrough-body.ts for why the order is fixed.
+  markWalkthroughBody,
   upload.single("video"),
+  reportWalkthroughBodyReceived,
   async (req: Request, res: Response) => {
     const videoFile = req.file;
     if (!videoFile) {

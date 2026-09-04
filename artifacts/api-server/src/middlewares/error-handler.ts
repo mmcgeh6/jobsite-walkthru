@@ -2,6 +2,7 @@ import type { ErrorRequestHandler } from "express";
 import { MulterError } from "multer";
 import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
+import { noteWalkthroughBodyAborted } from "./walkthrough-body";
 
 // The fileFilter rejects non-video uploads with this exact message, defined at
 // artifacts/api-server/src/routes/reports.ts. The two MUST stay in sync: if that
@@ -103,7 +104,14 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
   // its own: that predicate gates only Sentry (see app.ts), while this line
   // runs for every error either way.
   if (err instanceof ClientAbortError) {
-    req.log.info({ err }, "Client closed the request before it finished");
+    // Counted here because this is the one place every interrupted
+    // walkthrough body passes through, whatever ended it. The same numbers
+    // ride on the log line so the count can be read from the host's logs.
+    const walkthrough = noteWalkthroughBodyAborted(req);
+    req.log.info(
+      { err, ...(walkthrough ?? {}) },
+      "Client closed the request before it finished",
+    );
   } else {
     req.log.error({ err }, "Unhandled error");
   }
