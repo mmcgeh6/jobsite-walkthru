@@ -24,14 +24,25 @@ export function UploadFailurePanel({
   onRetry,
   onRemove,
   onCheckJobs,
+  uncertain: uncertainProp,
 }: {
   failure: UploadFailure;
   projectLabel: string | null;
+  /**
+   * Doubt this attempt cannot see on its own.
+   *
+   * A receipt-unknown leaves a report possibly building on the server. If the
+   * NEXT attempt is refused, `failure.kind` is `refused` and the panel used to
+   * downgrade itself to a one-tap "Try Again" with no duplicate warning, while
+   * the refusal had just spent the key that was fencing the first attempt. The
+   * caller holds the only value that spans attempts.
+   */
+  uncertain?: boolean;
   onRetry: () => void;
   onRemove: () => void;
   onCheckJobs: () => void;
 }) {
-  const uncertain = failure.kind === "receipt-unknown";
+  const uncertain = uncertainProp ?? failure.kind === "receipt-unknown";
   const noteId = useId();
   // A CONFIRM STEP ON THIS BRANCH ONLY. It used to be the only fence there was;
   // the server now refuses to queue a second report for a key it has already

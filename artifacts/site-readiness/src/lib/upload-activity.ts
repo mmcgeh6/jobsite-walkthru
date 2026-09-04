@@ -117,10 +117,33 @@ const IDLE: UploadActivity = { status: "idle" };
 
 let activity: UploadActivity = IDLE;
 
-function publish(next: UploadActivity): void {
-  activity = next;
+function notify(): void {
   listeners.forEach((listener) => listener());
 }
+
+function publish(next: UploadActivity): void {
+  activity = next;
+  notify();
+}
+
+/**
+ * Who is owed an answer to "did a previous attempt reach the server", or null.
+ *
+ * SEPARATE FROM THE ACTIVITY ABOVE, and separate on purpose. The activity is a
+ * one-shot statement: a screen shows it, acknowledges it, and it is gone. The
+ * doubt is not one-shot, because a report may exist on the server for the rest
+ * of the session, and it has to outlive both the acknowledgement AND the page
+ * that made it. Holding it in a page's own state looks equivalent and is not:
+ * this card's whole subject is a project manager leaving the dashboard, which
+ * unmounts that state, so the doubt died on exactly the gesture it was written
+ * to survive and the PM came back to a one-tap Generate with nothing on screen.
+ *
+ * Cleared only by an answer from the server, or by a handover. The held
+ * idempotency key fences an IDENTICAL resend and nothing more, so a different
+ * jobsite or a re-encoded file still queues a second report at the general
+ * contractor.
+ */
+let receiptDoubtOwner: number | null = null;
 
 export function subscribeToUploadActivity(listener: () => void): () => void {
   listeners.add(listener);
@@ -194,6 +217,9 @@ export function settleUpload(uploadId: number, outcome: SettledOutcome): void {
   if (activity.status !== "uploading") return;
   if (activity.uploadId !== uploadId) return;
   const { ownerId, fileName, projectLabel, startedAt } = activity;
+  // Recorded whether or not the screen that started it is still mounted: the
+  // doubt belongs to the person, not to a render.
+  if (outcome.kind === "receipt-unknown") receiptDoubtOwner = ownerId;
   publish({
     status: "settled",
     uploadId,
@@ -234,7 +260,20 @@ export function acknowledgeUploadOutcome(): void {
  * See the memo for the open question of whether sign out should abort.
  */
 export function clearUploadActivity(): void {
+  receiptDoubtOwner = null;
   publish(IDLE);
+}
+
+/**
+ * The server answered, so the question the doubt asks is settled.
+ *
+ * A refusal does NOT settle it: that is this attempt's answer, not the previous
+ * attempt's, and the two are different questions.
+ */
+export function clearReceiptDoubt(): void {
+  if (receiptDoubtOwner === null) return;
+  receiptDoubtOwner = null;
+  notify();
 }
 
 /**
@@ -252,6 +291,14 @@ export function clearUploadActivity(): void {
  * the same person sign back in without losing the upload they are watching.
  */
 export function clearUploadActivityExcept(userId: number): void {
+  // The doubt is swept on its own terms rather than inside the guard below.
+  // It outlives the activity by design, so an idle store is exactly the state
+  // in which a previous holder's doubt is still sitting here, and an early
+  // return on `idle` would hand it to whoever signs in next.
+  if (receiptDoubtOwner !== null && receiptDoubtOwner !== userId) {
+    receiptDoubtOwner = null;
+    notify();
+  }
   if (activity.status === "idle") return;
   if (activity.ownerId === userId) return;
   publish(IDLE);
@@ -261,6 +308,7 @@ export function clearUploadActivityExcept(userId: number): void {
 export function resetUploadActivityForTest(): void {
   activity = IDLE;
   lastUploadId = 0;
+  receiptDoubtOwner = null;
   // The VALUE only. Clearing the listener set would silently unsubscribe any
   // component that outlives the reset, which turns a real subscription bug into
   // a green test rather than a red one.
@@ -282,4 +330,20 @@ export function useUploadActivity(ownerId: number | null): UploadActivity {
   if (current.status === "idle") return current;
   if (ownerId === null || current.ownerId !== ownerId) return IDLE;
   return current;
+}
+
+/**
+ * Whether `ownerId` is owed an answer about a walkthrough that may already have
+ * been received.
+ *
+ * A boolean rather than the id, so the snapshot is a primitive and
+ * `useSyncExternalStore` has nothing to complain about.
+ */
+export function useReceiptDoubt(ownerId: number | null): boolean {
+  const doubted = useSyncExternalStore(
+    subscribeToUploadActivity,
+    () => receiptDoubtOwner,
+    () => receiptDoubtOwner,
+  );
+  return ownerId !== null && doubted === ownerId;
 }

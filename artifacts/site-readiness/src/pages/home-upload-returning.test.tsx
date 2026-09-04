@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { screen, waitFor, act } from "@testing-library/react";
+import { screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import {
@@ -234,6 +234,165 @@ describe("coming back after a walkthrough settled while away", () => {
         document.querySelector("#generate-blocked-reason")?.textContent ?? "",
       ).toMatch(/check uploads below first/i),
     );
+  });
+
+  it("keeps the resend warning across the navigation the upload survives", async () => {
+    // THE GAP THE TESTS BESIDE THIS ONE LEAVE OPEN. They clear the statement by
+    // picking a video, which keeps `Home` mounted the whole time. The gesture
+    // this card exists to permit is the other one: leave the dashboard, come
+    // back. That unmounts `Home`, and a doubt held in component state cannot
+    // survive it, so the PM lands on a one-tap Generate with nothing on screen
+    // and a report that may already be building. The held key only fences an
+    // IDENTICAL resend, so a different jobsite or a re-encoded file queues a
+    // second report at the general contractor.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+
+    const first = renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    // Leave the dashboard and come back, which is the whole point of the card.
+    first.unmount();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+    await pickVideoAndProject(user);
+
+    await waitFor(() =>
+      expect(
+        document.querySelector("#generate-blocked-reason")?.textContent ?? "",
+      ).toMatch(/check uploads below first/i),
+    );
+    expect(await screen.findByTestId("detached-resend")).toBeTruthy();
+  });
+
+  it("re-arms the resend confirm once that resend has been dispatched", async () => {
+    // The live panel does not have this hole for a structural reason: it
+    // unmounts the moment a retry starts, so its confirm re-arms from scratch.
+    // This control is inline in the page, so the armed state outlived the
+    // dispatch. Stopping is the way back to it that leaves the doubt standing:
+    // `stopped` is not `failed`, so no panel takes over, the control returns,
+    // and it used to return already reading "Yes, Send It Again". One tap then
+    // puts a whole second body on the wire under a key the server has never
+    // seen, which is the second report this control exists to prevent.
+    stubAll();
+    const xhr = stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+    await pickVideoAndProject(user);
+
+    const resend = await screen.findByTestId("detached-resend");
+    await user.click(resend);
+    await user.click(resend);
+    await waitFor(() => expect(xhr.instances.length).toBe(1));
+
+    await user.click(
+      await screen.findByRole("button", { name: /stop upload/i }),
+    );
+
+    // Back to one tap that only arms. The assertion is on the ARMED WORDS
+    // rather than on a request count, because a count of one is also what a
+    // button that silently did nothing would produce.
+    await waitFor(() =>
+      expect(screen.getByTestId("detached-resend")).toHaveTextContent(
+        /^send it again$/i,
+      ),
+    );
+  });
+
+  it("disarms the resend confirm when the jobsite changes underneath it", async () => {
+    // The same rule the failure panel already carries, and the same reason: the
+    // picker stays live while this is armed, and the armed note names the
+    // jobsite, which is what sends the PM's eye to the picker. Arming for A and
+    // correcting to B spends A's confirmation on B, and the signature change
+    // mints a fresh key, so that tap really does queue a second report.
+    stubFetch((url) => {
+      if (url.startsWith("/api/auth/me"))
+        return jsonResponse({ user: TEST_USER });
+      if (url.startsWith("/api/projects"))
+        return jsonResponse([
+          { id: 4, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+          {
+            id: 5,
+            name: "Hudson House - River Oaks",
+            created_at: "2026-07-02",
+          },
+        ]);
+      if (url.startsWith("/api/reports/owners"))
+        return jsonResponse({ owners: [], has_unowned: false });
+      if (url.startsWith("/api/reports/stats"))
+        return jsonResponse({ total: 0, ready: 0, needs_attention: 0 });
+      return jsonResponse([]);
+    });
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+    await pickVideoAndProject(user);
+
+    const resend = await screen.findByTestId("detached-resend");
+    await user.click(resend);
+    expect(resend).toHaveTextContent(/yes, send it again/i);
+
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(
+      await screen.findByRole("option", { name: /River Oaks/i }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("detached-resend")).toHaveTextContent(
+        /^send it again$/i,
+      ),
+    );
+  });
+
+  it("keeps the duplicate warning on the failure panel after a refusal", async () => {
+    // The panel decides "uncertain" from the CURRENT attempt, which cannot see
+    // that an earlier one may already have been received. A refusal arriving
+    // after a receipt-unknown downgraded it to a one-tap "Try Again" with no
+    // duplicate warning at all, and that same refusal had just spent the key
+    // fencing the earlier attempt. The page holds the only value that spans
+    // attempts, so it has to hand it over.
+    stubAll();
+    const xhr = stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+    await pickVideoAndProject(user);
+
+    const resend = await screen.findByTestId("detached-resend");
+    await user.click(resend);
+    await user.click(resend);
+    await waitFor(() => expect(xhr.instances.length).toBe(1));
+
+    await act(async () => {
+      xhr.last().respond(400, { error: "that jobsite is closed" });
+    });
+
+    const panel = await screen.findByTestId("upload-failure");
+    // The substance is the number of taps, not the wording: a refusal alone
+    // renders a one-tap "Try Again", and one tap is all it takes to queue the
+    // duplicate once the key is spent.
+    const button = within(panel).getByRole("button", {
+      name: /again/i,
+    });
+    expect(button).toHaveTextContent(/send it again/i);
+
+    await user.click(button);
+    // Still one request: that tap armed, it did not send.
+    expect(xhr.instances.length).toBe(1);
+    expect(button).toHaveTextContent(/yes, send it again/i);
   });
 
   it("still lets the PM send, behind two taps, rather than stranding them", async () => {
