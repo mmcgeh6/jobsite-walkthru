@@ -106,10 +106,11 @@ export const reportJobsTable = pgTable(
     // path, because a retry links the file under a new name and the route
     // unlinks the old one after it commits.
     videoPath: text("video_path").notNull(),
-    // A display name for the Gemini upload, and NOT only that any more: since
-    // the upload gates accept a walkthrough whose phone attached no type label,
-    // this column's extension decides the MIME type declared to Gemini for those
-    // files. Truncating or normalizing it would silently change analysis.
+    // Load-bearing, not cosmetic: since the upload gates accept a walkthrough
+    // whose phone attached no type label, this column's extension decides the
+    // MIME type declared to Gemini for those files. Truncating or normalizing it
+    // would silently change analysis. It is no longer sent to Gemini as the
+    // file's display name; `gemini.ts` has why that stopped.
     originalFilename: text("original_filename").notNull(),
     // Whatever the client sent, which since that same change can be
     // application/octet-stream rather than a video/ type. Every reader was

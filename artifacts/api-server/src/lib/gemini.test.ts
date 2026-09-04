@@ -132,7 +132,8 @@ vi.mock("node:fs", fsReads.factory);
 vi.mock("fs/promises", fsReads.promisesFactory);
 vi.mock("node:fs/promises", fsReads.promisesFactory);
 
-// resolveVideoMimeType and toDisplayName are the pure seams in gemini.ts.
+// resolveVideoMimeType and describeFileRejection are the pure seams in
+// gemini.ts.
 // analyzeVideo IS exercised, in the two blocks near the end of this file: the
 // SDK is stubbed at file scope, and the ten minute poll is reached with fake
 // timers rather than waited out. An earlier version of this comment said the
@@ -1641,9 +1642,13 @@ describe("analyzeVideo: what a refused walkthrough now says", () => {
 
   afterEach(() => {
     // `vi.clearAllMocks()` clears call history and LEAVES IMPLEMENTATIONS in
-    // place, so the throwing logger installed below would still be throwing in
-    // every test after it.
+    // place, so a throwing logger installed below would still be throwing in
+    // every test after it. Same for the derived `genai.get`, and for the clock:
+    // a test that times out skips its own `finally`.
+    vi.useRealTimers();
     log.error.mockReset();
+    log.info.mockReset();
+    genai.get.mockReset();
   });
 
   beforeEach(() => {
@@ -1684,13 +1689,21 @@ describe("analyzeVideo: what a refused walkthrough now says", () => {
   });
 
   it("carries nothing of the uploader's filename into the thrown message", async () => {
-    // The end-to-end form of the boundary. The provider quotes back the only
-    // name it was given, which is ours; a call site that appended the raw
-    // provider text after the reason, or that went back to sending the
-    // uploader's name, fails here rather than in production.
-    genai.get.mockResolvedValue({
-      state: "FAILED",
-      error: { message: "Could not process 6f1c2b9e0a" },
+    // The end-to-end form of the boundary, and the mock has to DERIVE its
+    // answer for it to be one. A hard-coded provider message says only that
+    // this module does not invent a filename of its own: revert the upload to
+    // the uploader's name and the fixture still quotes ours, so the test stays
+    // green while the leak is live. Echoing back whatever was actually sent is
+    // what the real provider would do, and it is what makes the absence
+    // assertion below able to fail.
+    genai.get.mockImplementation(() => {
+      const [args] = genai.upload.mock.calls[0] as [
+        { config?: { displayName?: string } },
+      ];
+      return Promise.resolve({
+        state: "FAILED",
+        error: { message: `Could not process ${args.config?.displayName}` },
+      });
     });
 
     const err = await analyzeVideo(input).then(
@@ -1703,6 +1716,41 @@ describe("analyzeVideo: what a refused walkthrough now says", () => {
     expect(err.message).toContain("6f1c2b9e0a");
     expect(err.message).not.toContain("Hudson");
     expect(err.message).not.toContain("8-19");
+  });
+
+  it("still reports the reason when the poll's own log is broken", async () => {
+    // One poll earlier than the test below, and a different line. The state log
+    // runs BEFORE the loop re-tests the state it just read, so on the poll that
+    // returns FAILED an unguarded throw there propagates itself in place of the
+    // rejection: the run is reported as a logging failure and the reason is
+    // never built. Unreachable on the first poll, which is why this one has to
+    // pass through PROCESSING.
+    genai.get.mockResolvedValueOnce({ state: "PROCESSING" }).mockResolvedValue({
+      state: "FAILED",
+      error: { code: 3, message: "Unsupported video codec." },
+    });
+    // ONLY this line, and the narrowing is the test rather than a convenience.
+    // Making every info call throw fails on the upload's own log line, before a
+    // poll has happened at all, so it would prove nothing about the branch
+    // named above and would pass whether or not the guard exists.
+    log.info.mockImplementation((...args: unknown[]) => {
+      if (args[1] === "File state") {
+        throw new Error("the log destination is gone");
+      }
+    });
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toThrow(
+        "Gemini file processing failed: status 3, Unsupported video codec.",
+      );
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 2);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+      log.info.mockReset();
+    }
   });
 
   it("still reports the reason when the log itself is broken", async () => {

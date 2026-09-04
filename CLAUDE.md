@@ -484,6 +484,8 @@ the long entries were 65% of it when the split was made.
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 
+- **The analysis provider is never told the uploader's filename, and two file-naming producers keep that true.** [Full entry](docs/GOTCHAS.md#the-analysis-provider-is-never-told-the-uploaders-filename)
+
 - **An upload is judged by its type label, and by its FILE NAME when the phone
   supplied no label. One rule in `lib/video-upload`, read by three places that
   must agree.** [Full entry](docs/GOTCHAS.md#an-upload-is-judged-by-its-type-label-and-by-its-file-name)

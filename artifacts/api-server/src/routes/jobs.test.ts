@@ -533,6 +533,17 @@ describe("POST /:jobId/retry", () => {
     // and the old name is gone once the commit landed: one name per inode, or
     // the retention budget stats the same bytes twice.
     expect(inserts[0].videoPath).not.toBe(original);
+    // AND THE NEW NAME IS OPAQUE, which is a privacy invariant rather than an
+    // aesthetic one. `gemini.ts` sends this basename to the analysis provider
+    // as the file's display name, precisely so the uploader's own filename
+    // never goes, and the SDK puts it on the wire as an upload header besides.
+    // Naming the link after `originalFilename` here would satisfy every other
+    // assertion in this test, and would hand a jobsite name and a date to the
+    // provider on every retry with nothing in either suite to say so.
+    expect(path.basename(String(inserts[0].videoPath))).not.toContain("walk");
+    expect(path.basename(String(inserts[0].videoPath))).toMatch(
+      /^[0-9a-f-]{36}$/,
+    );
     expect(fs.existsSync(String(inserts[0].videoPath))).toBe(true);
     expect(videosOnDisk()).toHaveLength(1);
     expect(fs.existsSync(original)).toBe(false);

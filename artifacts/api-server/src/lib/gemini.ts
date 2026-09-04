@@ -322,8 +322,11 @@ export function resolveVideoMimeType(
 // because it ties a file on the provider's side to a job on ours.
 //
 // The uploader's filename is still READ here: it decides the declared MIME type
-// for a video its phone did not label. That is a local decision and it never
-// leaves the process.
+// for a video its phone did not label. Precisely what is claimed, because a
+// wider claim would be false: the name is stored in `report_jobs` on purpose
+// and it travels with the archived walkthrough. What it no longer does is reach
+// the ANALYSIS PROVIDER, which is the one party that can hand it back to us
+// inside text this module reports.
 function toProviderFileName(videoPath: string): string {
   return path.basename(videoPath);
 }
@@ -553,6 +556,12 @@ export async function analyzeVideo(
   // `X-Goog-Upload-File-Name` header from the basename, which the Blob branch
   // omitted. Harmless only because that basename is multer's random hex. Do not
   // give VIDEOS_DIR human-readable filenames without revisiting this.
+  //
+  // TWO THINGS DEPEND ON THAT NOW, not one. `toProviderFileName` sends the same
+  // basename as the display name, so a readable name here would reach the
+  // provider twice over and could come back inside the rejection text this
+  // module logs and throws. The two producers are multer's `dest:` storage and
+  // the manual retry's `randomUUID()`, and `jobs.test.ts` pins the second.
   // BOUNDED BY THE RACE ALONE, and the one exit this whole function cannot
   // clean up after. The `abortSignal` below is inert on this specific call in
   // 2.6.0; the block at the top of this function has the reading that proves
@@ -695,7 +704,15 @@ export async function analyzeVideo(
         }
         await race(sleep(POLL_INTERVAL_MS));
         fileInfo = await pollOnce();
-        logger.info({ state: fileInfo.state }, "File state");
+        try {
+          logger.info({ state: fileInfo.state }, "File state");
+        } catch {
+          // Guarded for the same reason as the FAILED branch above, and it is
+          // the same failure one poll earlier: this line runs BEFORE the loop
+          // re-tests the state it just read, so on the poll that returns FAILED
+          // a throwing logger would propagate itself in place of the rejection,
+          // and the reason would never be built.
+        }
       }
       // NO catch, and that is a result rather than an omission. An earlier
       // version translated an SDK-raised abort into the typed error here, and

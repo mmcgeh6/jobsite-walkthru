@@ -1835,3 +1835,40 @@ paths (`/reports/:id`). Those travel in xhr and navigation breadcrumbs and in
 `event.request.url`. Before the upload telemetry, Sentry fired only on an error;
 an event per upload attempt makes that routine. Narrowing id-shaped path
 segments is its own piece of work.
+
+## The analysis provider is never told the uploader's filename
+
+`gemini.ts` sends the basename of the video on our own disk as the file's
+display name, not `originalFilename`. That looks like an omission and is a
+boundary.
+
+The reason a rejected file gives is now carried into the server log and into
+the thrown message, which is what reaches monitoring. A jobsite name and a
+date travel in the uploader's filename, and a provider that was given a name
+can quote it back inside that text. The first version of the change redacted
+the name out again by exact substring. Two independent reviews took the same
+shape apart: a name echoed with different casing, different Unicode
+normalization, re-escaped punctuation, a dropped extension, or quoted in part
+defeats an exact match silently, and normalizing does not close the set,
+because the provider decides what it echoes. A name of four characters or
+fewer was passed through by design, which a jobsite code fits inside.
+
+So the name is not sent, and there is nothing to redact. **Two producers keep
+that true and both are pinned by tests:** multer's `dest:` storage names the
+first upload with 16 random bytes, and the manual retry links the file under
+`randomUUID()`. Give `VIDEOS_DIR` human-readable filenames and the name
+reaches the provider twice over, once as the display name and once in the
+SDK's own `X-Goog-Upload-File-Name` header, with the product working
+perfectly.
+
+The filename is still READ, and the claim is deliberately narrow. It decides
+the MIME type declared for a walkthrough whose phone attached no label, it is
+stored in `report_jobs`, and it travels with the archived walkthrough. What it
+no longer does is reach the one party that can hand it back to us.
+
+Two smaller things in the same function, each with a test that fails without
+it. `describeFileRejection` bounds the WORK before it touches the provider's
+text and the OUTPUT afterwards, which are different questions and different
+numbers. And the two log calls on the rejection path are wrapped, because an
+error escaping either would replace the rejection it was describing: the state
+log runs immediately BEFORE the loop re-tests the state it just read.
