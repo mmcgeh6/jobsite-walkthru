@@ -9,6 +9,7 @@ import {
   writeHeldKey,
   type SubmissionInput,
 } from "./walkthrough-idempotency";
+import { clearAllDrafts, ownerPrefix } from "./draft-stash";
 
 const VIDEO = {
   name: "walkthrough.mov",
@@ -220,9 +221,26 @@ describe("the held key across a page that went away", () => {
     // the wire, where `key: undefined` is a 400 on every upload with nothing
     // on screen explaining why.
     window.sessionStorage.setItem(
-      `walkthrough-idempotency:${USER}`,
+      `tme.report-draft:u${USER}:walkthrough-idempotency`,
       JSON.stringify({ signature: "sig" }),
     );
+    expect(readHeldKey(USER)).toBeNull();
+  });
+
+  it("lives where the shared sign-out sweep can see it", () => {
+    // NOT decoration. `clearDraftsExcept` and `clearAllDrafts` drop everything
+    // under the draft stash's owned prefix, which is how a phone handed to the
+    // next project manager stops carrying the previous one's session data. A
+    // key stored under its own private prefix would be invisible to both and
+    // would sit in the tab across a sign out.
+    writeHeldKey(USER, { signature: "sig", key: "key-1" });
+    const stored = Object.keys(window.sessionStorage).filter((k) =>
+      k.includes("walkthrough-idempotency"),
+    );
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toBe(`${ownerPrefix(USER)}walkthrough-idempotency`);
+    // And the real sweep removes it, rather than a prefix that merely looks right.
+    clearAllDrafts();
     expect(readHeldKey(USER)).toBeNull();
   });
 

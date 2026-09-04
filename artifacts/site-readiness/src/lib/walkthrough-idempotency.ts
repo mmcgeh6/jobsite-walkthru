@@ -13,6 +13,8 @@
  * present in jsdom.
  */
 
+import { ownerPrefix } from "./draft-stash";
+
 export type SubmissionProject =
   | { kind: "existing"; id: number }
   | { kind: "new"; name: string };
@@ -126,15 +128,21 @@ export function keySurvivesFailure(kind: string): boolean {
  * per-tab and should die with the tab, and a key surviving on a shared phone
  * into somebody else's session would be worse than losing it.
  *
- * SCOPED TO THE SIGNED-IN PERSON. The key names a job row that is itself scoped
- * to an owner, so replaying one person's key as another is answered by a 409 at
- * best and is meaningless at worst.
+ * IN THE DRAFT STASH'S OWN NAMESPACE, deliberately, rather than a private
+ * prefix beside it. This is per-person session data on a phone that gets handed
+ * around, which is exactly the problem that module's sweep already solves: it
+ * drops everyone else's entries when a session is confirmed and all of them on
+ * sign out. A separate prefix would have been invisible to that sweep, so one
+ * project manager's key would sit in the tab through the next person's session,
+ * and the second sweep it would have needed would have had to rediscover all
+ * five of the load-bearing properties documented over there.
  *
  * Every access is wrapped, for the reason `draft-stash.ts` states at length:
  * sessionStorage THROWS rather than returning null in Safari private mode and
  * wherever site data is blocked, and this is a phone product.
  */
-const STASH_PREFIX = "walkthrough-idempotency:";
+const stashKey = (userId: number) =>
+  `${ownerPrefix(userId)}walkthrough-idempotency`;
 
 function safely<T>(work: () => T, fallback: T): T {
   try {
@@ -146,7 +154,7 @@ function safely<T>(work: () => T, fallback: T): T {
 
 export function readHeldKey(userId: number): MintedKey | null {
   return safely(() => {
-    const raw = window.sessionStorage.getItem(`${STASH_PREFIX}${userId}`);
+    const raw = window.sessionStorage.getItem(stashKey(userId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<MintedKey>;
     // Validated rather than cast. A malformed entry, from an older shape or a
@@ -161,20 +169,13 @@ export function readHeldKey(userId: number): MintedKey | null {
 
 export function writeHeldKey(userId: number, held: MintedKey): void {
   safely(
-    () =>
-      window.sessionStorage.setItem(
-        `${STASH_PREFIX}${userId}`,
-        JSON.stringify(held),
-      ),
+    () => window.sessionStorage.setItem(stashKey(userId), JSON.stringify(held)),
     undefined,
   );
 }
 
 export function clearHeldKey(userId: number): void {
-  safely(
-    () => window.sessionStorage.removeItem(`${STASH_PREFIX}${userId}`),
-    undefined,
-  );
+  safely(() => window.sessionStorage.removeItem(stashKey(userId)), undefined);
 }
 
 /** `crypto.randomUUID` where it exists, and a bounded fallback where it does not. */
