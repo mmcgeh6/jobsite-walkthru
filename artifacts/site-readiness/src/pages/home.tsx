@@ -13,6 +13,13 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { UploadFailurePanel } from "@/components/upload-failure-panel";
 import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
+import {
+  bumpEpoch,
+  keyForSubmission,
+  mintKey,
+  submissionSignature,
+  type MintedKey,
+} from "@/lib/walkthrough-idempotency";
 import { Card, CardContent } from "@/components/ui/card";
 import {
   ProjectPicker,
@@ -34,6 +41,7 @@ import {
   getListReportJobsQueryKey,
   getListProjectsQueryKey,
   getListReportOwnersQueryKey,
+  type ReportJobAccepted,
 } from "@workspace/api-client-react";
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { ReportFiltersBar } from "@/components/report-filters";
@@ -88,7 +96,27 @@ export function Home() {
   // trips and routine inside jsdom, which would make the test for it flaky.
   const refusalCount = useRef(0);
   // A success statement that outlives a toast, cleared by the next pick.
-  const [lastAccepted, setLastAccepted] = useState(false);
+  /**
+   * What the server said about the last accepted upload, or null.
+   *
+   * An OUTCOME rather than a boolean, because "accepted" now covers three
+   * different things to tell a project manager: a job was queued, or this
+   * walkthrough was already received and is still building, or it was already
+   * received and has finished or failed. Saying "the report is building" about
+   * a report that finished ten minutes ago sends the PM to look in a panel that
+   * renders nothing.
+   */
+  const [lastAccepted, setLastAccepted] = useState<{
+    duplicate: boolean;
+    status: ReportJobAccepted["status"];
+  } | null>(null);
+
+  // The key that makes a resend safe, and the epoch that stops it making a
+  // deliberate second walkthrough unsendable. Refs rather than state: nothing
+  // renders from them, and a re-render between the press and the send would
+  // otherwise be able to change what is sent.
+  const mintedKeyRef = useRef<MintedKey | null>(null);
+  const submissionEpochRef = useRef(0);
   const [refusedForSize, setRefusedForSize] = useState<{
     name: string;
     bytes: number;
@@ -169,15 +197,37 @@ export function Home() {
   const upload = useWalkthroughUpload({
     // The job id is deliberately unused: there is no report to navigate to yet,
     // and the uploads panel below already tracks what was queued.
-    onAccepted: () => {
+    onAccepted: (job) => {
+      // SPENDS THE KEY, but only when something was actually queued. On a
+      // replay the key is still doing its job and retiring it would let the
+      // very next press queue the duplicate it had just prevented.
+      submissionEpochRef.current = bumpEpoch(
+        submissionEpochRef.current,
+        job.duplicate,
+      );
       // The upload is stored and queued; the report does not exist yet. Say
       // that, rather than "analysis complete", and say the part that is the
       // whole point: they can leave.
-      toast({
-        title: "Upload received",
-        description:
-          "Building the report now. You can close this page and come back to it.",
-      });
+      //
+      // A REPLAY GETS A DIFFERENT TOAST, and this is the difference the whole
+      // card buys. The panel has just warned the PM twice that a second report
+      // might reach the contractor; answering that with the same "Upload
+      // received, building the report now" as a fresh upload tells them the
+      // duplicate happened. They go hunting in Uploads, or they call the
+      // general contractor to apologise, which is the exact cost this removes.
+      toast(
+        job.duplicate
+          ? {
+              title: "Already received",
+              description:
+                "This is the same walkthrough, so there is no second report.",
+            }
+          : {
+              title: "Upload received",
+              description:
+                "Building the report now. You can close this page and come back to it.",
+            },
+      );
       // A statement that outlives the toast, for the same reason the failure
       // panel is not a toast: the PM may have pocketed the phone for the whole
       // upload, and Radix closes a toast after five seconds. Cleared by the
@@ -186,7 +236,7 @@ export function Home() {
       // so setting it first meant the success statement was switched on and
       // then immediately off by the next line, and nothing was ever shown.
       clearSelectedFile();
-      setLastAccepted(true);
+      setLastAccepted({ duplicate: job.duplicate, status: job.status });
       setProject(null);
       // Wake the panel immediately instead of waiting for its next poll: it
       // only polls while something is active, and this is what makes
@@ -242,7 +292,7 @@ export function Home() {
       // screen together, one of them offering to retry a file the other one is
       // refusing. Found by review; the test drives that exact sequence.
       setRefusedForSize(null);
-      setLastAccepted(false);
+      setLastAccepted(null);
       resetUpload();
 
       if (
@@ -360,7 +410,7 @@ export function Home() {
     // Without this line a finished report leaves a stale refusal panel beside
     // an empty dropzone, describing a file the PM dealt with minutes ago.
     setRefusedForSize(null);
-    setLastAccepted(false);
+    setLastAccepted(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -527,7 +577,31 @@ export function Home() {
     // and taps Try again must get the jobsite they can see. Filing a report
     // against the previous one would be silent and would reach the general
     // contractor.
-    setLastAccepted(false);
+    setLastAccepted(null);
+
+    // Computed at PRESS time from the same `file` and `project` the send uses,
+    // so the key can never describe a different submission than the one going
+    // out. The project is encoded the way the ROUTE stores it, by id or by the
+    // name it will create; `walkthrough-idempotency.ts` carries why that is not
+    // run through the picker's name normaliser.
+    const minted = keyForSubmission(
+      mintedKeyRef.current,
+      submissionSignature({
+        file: {
+          name: file.name,
+          size: file.size,
+          lastModified: file.lastModified,
+        },
+        project:
+          project.kind === "existing"
+            ? { kind: "existing", id: project.id }
+            : { kind: "new", name: project.name },
+        epoch: submissionEpochRef.current,
+      }),
+      mintKey,
+    );
+    mintedKeyRef.current = minted;
+
     upload.start({
       video: file,
       // Exactly one of the two, matching the API contract. Sending both, or
@@ -535,6 +609,7 @@ export function Home() {
       ...(project.kind === "existing"
         ? { projectId: project.id }
         : { newProjectName: project.name }),
+      idempotencyKey: minted.key,
     });
   };
 
@@ -1026,15 +1101,54 @@ export function Home() {
                         </p>
                       )}
 
-                      {lastAccepted && (
-                        <p
-                          data-testid="upload-accepted"
-                          className="text-base font-semibold"
-                        >
-                          Upload received. The report is building, see Uploads
-                          below.
-                        </p>
-                      )}
+                      {/*
+                        THREE OUTCOMES, NOT ONE, and the distinction is the
+                        only thing the project manager ever sees of this fence.
+
+                        A replay is rendered with the weight of the panel it
+                        replaces, not as a quiet line under where the alarm
+                        used to be. It IS the resolution of that alarm: the PM
+                        was just told twice, in bold, that a second report might
+                        reach the contractor. On a 390px screen a red panel
+                        vanishing and a small sentence appearing elsewhere reads
+                        as the screen resetting, not as "you are fine".
+
+                        And a replay must never say "building" about a job that
+                        finished: `JobStatusPanel` drops succeeded jobs and
+                        renders nothing when its list is empty, so pointing
+                        there sends the PM to look at a blank space for a report
+                        that has been in Recent Inspections all along. A replay
+                        minutes after the original is the LIKELIEST case, which
+                        makes the finished job the likeliest thing to describe
+                        wrongly.
+                      */}
+                      {lastAccepted &&
+                        (lastAccepted.duplicate ? (
+                          <div
+                            data-testid="upload-duplicate"
+                            role="status"
+                            className="border-2 border-foreground p-4 space-y-1"
+                          >
+                            <p className="font-bold text-base">
+                              Already received.
+                            </p>
+                            <p className="text-base">
+                              {lastAccepted.status === "succeeded"
+                                ? "That walkthrough is already done. The report is in Recent Inspections below."
+                                : lastAccepted.status === "failed"
+                                  ? "The earlier attempt failed. Use Try again in Uploads below."
+                                  : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
+                            </p>
+                          </div>
+                        ) : (
+                          <p
+                            data-testid="upload-accepted"
+                            className="text-base font-semibold"
+                          >
+                            Upload received. The report is building, see Uploads
+                            below.
+                          </p>
+                        ))}
                     </div>
 
                     {upload.state.status === "failed" && (

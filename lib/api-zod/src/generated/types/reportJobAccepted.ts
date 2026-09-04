@@ -3,15 +3,22 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.26.0
+ * OpenAPI spec version: 0.27.0
  */
 import type { ReportJobAcceptedStatus } from './reportJobAcceptedStatus';
 
 /**
  * What generateReport answers with. Deliberately not a Report: the report does not exist yet and there is nothing truthful to put in one.
+`duplicate` and `job_status` are on EVERY 202, fresh or replayed, so a client never has to infer which kind of answer it got from an absence.
 
  */
 export interface ReportJobAccepted {
   job_id: number;
+  /** What the job named by job_id is actually doing. Always `queued` on a fresh job; on a replay it can be any of the four, and the distinction is what the screen needs: a finished job must not be described as still building, and a failed one has to point the project manager at retrying rather than at waiting.
+  WIDENED rather than joined by a second field. The alternative considered was keeping this at `queued` forever and adding `job_status` beside it, which would have meant shipping a field that states something false on the replay path, next to a field one word away that states the truth. Nothing reads this today (the uploader casts the body and `home.tsx` uses only job_id), so widening costs nothing now and removes a field that would be believed later.
+   */
   status: ReportJobAcceptedStatus;
+  /** True when this request carried an idempotency_key that had already been accepted, so job_id names the job the earlier request created and nothing new was queued. False on a fresh job, including every request that sent no key at all.
+   */
+  duplicate: boolean;
 }

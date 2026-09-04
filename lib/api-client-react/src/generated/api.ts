@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.26.0
+ * OpenAPI spec version: 0.27.0
  */
 import {
   useMutation,
@@ -1318,6 +1318,9 @@ if(reportGenerateInput.project_id !== undefined) {
  }
 if(reportGenerateInput.new_project_name !== undefined) {
  formData.append(`new_project_name`, reportGenerateInput.new_project_name);
+ }
+if(reportGenerateInput.idempotency_key !== undefined) {
+ formData.append(`idempotency_key`, reportGenerateInput.idempotency_key);
  }
 
   return customFetch<ReportJobAccepted>(getGenerateReportUrl(),

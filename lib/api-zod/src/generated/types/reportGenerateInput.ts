@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.26.0
+ * OpenAPI spec version: 0.27.0
  */
 
 export interface ReportGenerateInput {
@@ -13,4 +13,12 @@ export interface ReportGenerateInput {
   project_id?: number;
   /** Name of a project to create and attach in the same transaction as the report. Mutually exclusive with project_id; exactly one of the two is required. This exists so "New project" is one user action rather than a create call followed by a generate call, which would leave an orphan project behind whenever generation fails. */
   new_project_name?: string;
+  /**
+     * A key the client mints once per walkthrough submission. Sending the same key twice returns the job the first one created rather than creating a second, so an upload whose answer was lost can be resent without putting a second report in front of the general contractor.
+  Optional, because this API deploys ahead of the static site and a client that sends nothing must keep working. A request without one behaves exactly as it did before.
+  The character class is deliberate rather than a format: it bounds the value and excludes the control characters Postgres would reject only after the whole upload had already been received.
+     * @maxLength 200
+     * @pattern ^[A-Za-z0-9_-]+$
+     */
+  idempotency_key?: string;
 }
