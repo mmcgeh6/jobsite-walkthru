@@ -27,8 +27,6 @@ export type SubmissionInput = {
    */
   file: { name: string; size: number; lastModified: number };
   project: SubmissionProject;
-  /** See `bumpEpoch`. */
-  epoch: number;
 };
 
 export type MintedKey = { signature: string; key: string };
@@ -64,7 +62,6 @@ export function submissionSignature(input: SubmissionInput): string {
     input.file.lastModified,
     input.project.kind,
     input.project.kind === "existing" ? input.project.id : input.project.name,
-    input.epoch,
   ]);
 }
 
@@ -82,25 +79,94 @@ export function keyForSubmission(
 }
 
 /**
- * A KEY IS SPENT WHEN THE SERVER QUEUES SOMETHING FOR IT, and this is what
- * spends it.
+ * A KEY IS HELD ONLY WHILE THE OUTCOME IS UNKNOWN. This decides when to let go.
  *
- * Without it the fence swallows a real second walkthrough. A successful upload
- * clears the form, so a project manager who films one site, sends it, then
- * picks the SAME file again for the SAME jobsite rebuilds an identical
- * signature, sends the same key, and the server answers with the first job.
- * No second report is created and nothing says so, which is the silent discard
- * this card exists to prevent, arriving through the front door.
+ * That single sentence is the whole lifecycle, and it replaced a submission
+ * counter that tried to say the same thing in a way that was wrong at both
+ * ends. The counter retired a key when a job was queued and kept it on a
+ * replay, which meant a project manager who genuinely filmed the same jobsite
+ * twice could never send the second walkthrough from that tab: same file
+ * metadata, same jobsite, same key, and the server kept answering with the
+ * first job. It also never retired the key after a 409, so the "Choose Video
+ * Again" recovery re-sent the same conflicting key and earned the same 409.
  *
- * ONLY ON A FRESH JOB, never on a replay. Bumping on a replay would retire the
- * key the moment it did its job, so the next press would queue the duplicate it
- * had just prevented. Not bumping leaves that signature answered by the same
- * existing job for as long as the tab lives, which is correct rather than
- * stuck: the screen tells the truth about that job, including that it has
- * already finished.
+ * The key exists to answer one question: did the server receive the previous
+ * attempt? Once the server has ANSWERED, in any way at all, that question has
+ * an answer and the key has done its job. Only a transport failure leaves it
+ * open, and that is exactly the case the fence is for.
  */
-export function bumpEpoch(epoch: number, duplicate: boolean): number {
-  return duplicate ? epoch : epoch + 1;
+export function keySurvivesFailure(kind: string): boolean {
+  // The server ANSWERED in each of these, so the question is settled and the
+  // key is spent. `jobsite-conflict` matters most: its recovery is choosing the
+  // video again, and holding the key through that would re-send the same
+  // conflicting key and earn the same 409, after another full upload.
+  const answered = ["refused", "jobsite-conflict", "unauthorized"];
+  return !answered.includes(kind);
+}
+
+/**
+ * THE HELD KEY OUTLIVES THE PAGE, and it has to.
+ *
+ * The failure this whole card fences is a phone that lost signal, locked, or
+ * backgrounded Safari mid-transfer. That is also precisely when the browser
+ * discards the tab. A key living only in component state is therefore forgotten
+ * in the highest-probability variant of the exact scenario it exists for: the
+ * project manager reopens the page, picks the same video, and the server sees
+ * an unrelated submission and queues the duplicate.
+ *
+ * sessionStorage rather than localStorage, matching `draft-stash.ts`: this is
+ * per-tab and should die with the tab, and a key surviving on a shared phone
+ * into somebody else's session would be worse than losing it.
+ *
+ * SCOPED TO THE SIGNED-IN PERSON. The key names a job row that is itself scoped
+ * to an owner, so replaying one person's key as another is answered by a 409 at
+ * best and is meaningless at worst.
+ *
+ * Every access is wrapped, for the reason `draft-stash.ts` states at length:
+ * sessionStorage THROWS rather than returning null in Safari private mode and
+ * wherever site data is blocked, and this is a phone product.
+ */
+const STASH_PREFIX = "walkthrough-idempotency:";
+
+function safely<T>(work: () => T, fallback: T): T {
+  try {
+    return work();
+  } catch {
+    return fallback;
+  }
+}
+
+export function readHeldKey(userId: number): MintedKey | null {
+  return safely(() => {
+    const raw = window.sessionStorage.getItem(`${STASH_PREFIX}${userId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<MintedKey>;
+    // Validated rather than cast. A malformed entry, from an older shape or a
+    // hand-edited store, would otherwise become a `key: undefined` on the wire
+    // and 400 every upload with nothing explaining why.
+    return typeof parsed?.signature === "string" &&
+      typeof parsed?.key === "string"
+      ? { signature: parsed.signature, key: parsed.key }
+      : null;
+  }, null);
+}
+
+export function writeHeldKey(userId: number, held: MintedKey): void {
+  safely(
+    () =>
+      window.sessionStorage.setItem(
+        `${STASH_PREFIX}${userId}`,
+        JSON.stringify(held),
+      ),
+    undefined,
+  );
+}
+
+export function clearHeldKey(userId: number): void {
+  safely(
+    () => window.sessionStorage.removeItem(`${STASH_PREFIX}${userId}`),
+    undefined,
+  );
 }
 
 /** `crypto.randomUUID` where it exists, and a bounded fallback where it does not. */

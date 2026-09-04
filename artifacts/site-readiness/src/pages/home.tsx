@@ -14,11 +14,13 @@ import { Progress } from "@/components/ui/progress";
 import { UploadFailurePanel } from "@/components/upload-failure-panel";
 import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
 import {
-  bumpEpoch,
+  clearHeldKey,
   keyForSubmission,
   mintKey,
+  keySurvivesFailure,
+  readHeldKey,
   submissionSignature,
-  type MintedKey,
+  writeHeldKey,
 } from "@/lib/walkthrough-idempotency";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -111,12 +113,14 @@ export function Home() {
     status: ReportJobAccepted["status"];
   } | null>(null);
 
-  // The key that makes a resend safe, and the epoch that stops it making a
-  // deliberate second walkthrough unsendable. Refs rather than state: nothing
-  // renders from them, and a re-render between the press and the send would
-  // otherwise be able to change what is sent.
-  const mintedKeyRef = useRef<MintedKey | null>(null);
-  const submissionEpochRef = useRef(0);
+  // The key that makes a resend safe. It lives in sessionStorage rather than in
+  // this component, because the event that produces the failure it fences, a
+  // phone losing signal or locking mid-upload, is the same event that discards
+  // the tab.
+  //
+  // HELD ONLY WHILE THE OUTCOME IS UNKNOWN. Released as soon as the server
+  // answers anything at all, success or refusal, because at that point the
+  // question the key exists to answer has an answer.
   const [refusedForSize, setRefusedForSize] = useState<{
     name: string;
     bytes: number;
@@ -198,13 +202,13 @@ export function Home() {
     // The job id is deliberately unused: there is no report to navigate to yet,
     // and the uploads panel below already tracks what was queued.
     onAccepted: (job) => {
-      // SPENDS THE KEY, but only when something was actually queued. On a
-      // replay the key is still doing its job and retiring it would let the
-      // very next press queue the duplicate it had just prevented.
-      submissionEpochRef.current = bumpEpoch(
-        submissionEpochRef.current,
-        job.duplicate,
-      );
+      // RELEASED ON ANY ANSWER, including a duplicate. The key answers "did the
+      // server receive the previous attempt", and it now has. Holding it past a
+      // duplicate would make a genuine second walkthrough of the same jobsite
+      // unsendable from this tab for ever: same file, same site, same key, and
+      // the server would keep answering with the first job while the screen
+      // insisted it was already done.
+      if (currentUser) clearHeldKey(currentUser.id);
       // The upload is stored and queued; the report does not exist yet. Say
       // that, rather than "analysis complete", and say the part that is the
       // whole point: they can leave.
@@ -423,6 +427,21 @@ export function Home() {
     upload.state.status === "failed" &&
     upload.state.failure.kind === "receipt-unknown";
 
+  // A REFUSAL SPENDS THE KEY TOO, and only a refusal the SERVER gave. A
+  // transport failure is the one outcome that leaves "did they receive it"
+  // open, and that is the whole case the key exists for, so it survives.
+  //
+  // Without this the 409 recovery is a loop: "Choose Video Again" clears the
+  // file, the PM picks the same video for the same jobsite, the signature
+  // rebuilds identically, the held key goes out again and earns the same 409,
+  // at the cost of the whole upload each time.
+  const failureKind =
+    upload.state.status === "failed" ? upload.state.failure.kind : null;
+  useEffect(() => {
+    if (!failureKind || !currentUser) return;
+    if (!keySurvivesFailure(failureKind)) clearHeldKey(currentUser.id);
+  }, [failureKind, currentUser]);
+
   // The single reason the generate button is disabled, or null when it is
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
   // button with no explanation is the most common way a PM gets stuck on a
@@ -585,7 +604,7 @@ export function Home() {
     // name it will create; `walkthrough-idempotency.ts` carries why that is not
     // run through the picker's name normaliser.
     const minted = keyForSubmission(
-      mintedKeyRef.current,
+      currentUser ? readHeldKey(currentUser.id) : null,
       submissionSignature({
         file: {
           name: file.name,
@@ -596,11 +615,10 @@ export function Home() {
           project.kind === "existing"
             ? { kind: "existing", id: project.id }
             : { kind: "new", name: project.name },
-        epoch: submissionEpochRef.current,
       }),
       mintKey,
     );
-    mintedKeyRef.current = minted;
+    if (currentUser) writeHeldKey(currentUser.id, minted);
 
     upload.start({
       video: file,

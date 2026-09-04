@@ -1,9 +1,12 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import {
-  bumpEpoch,
+  clearHeldKey,
   keyForSubmission,
+  keySurvivesFailure,
   mintKey,
+  readHeldKey,
   submissionSignature,
+  writeHeldKey,
   type SubmissionInput,
 } from "./walkthrough-idempotency";
 
@@ -17,19 +20,24 @@ function submission(over: Partial<SubmissionInput> = {}): SubmissionInput {
   return {
     file: VIDEO,
     project: { kind: "existing", id: 7 },
-    epoch: 0,
     ...over,
   };
 }
 
-/** A mint that is counted, so "did it mint again" is observable rather than inferred. */
+/**
+ * A mint that is counted, so "did it mint again" is observable rather than
+ * inferred from the value.
+ *
+ * NOT `Object.assign` with a getter. That INVOKES the getter and copies its
+ * value, so `calls` became a plain property frozen at 0 and every count
+ * assertion read zero for ever. The full suite caught it; the two tests it
+ * broke are the only ones that read the counter, so nothing was passing
+ * vacuously off it, but the shape is worth never writing again.
+ */
 function countingMint() {
-  let n = 0;
-  return Object.assign(() => `key-${++n}`, {
-    get calls() {
-      return n;
-    },
-  });
+  const state = { calls: 0 };
+  const mint = () => `key-${++state.calls}`;
+  return { mint, state };
 }
 
 describe("submissionSignature", () => {
@@ -122,16 +130,16 @@ describe("submissionSignature", () => {
 
 describe("keyForSubmission", () => {
   it("reuses the held key when nothing changed, so a resend is a resend", () => {
-    const mint = countingMint();
+    const { mint, state } = countingMint();
     const signature = submissionSignature(submission());
     const first = keyForSubmission(null, signature, mint);
     const second = keyForSubmission(first, signature, mint);
     expect(second.key).toBe(first.key);
-    expect(mint.calls).toBe(1);
+    expect(state.calls).toBe(1);
   });
 
   it("mints a new key when the submission changed", () => {
-    const mint = countingMint();
+    const { mint, state } = countingMint();
     const first = keyForSubmission(
       null,
       submissionSignature(submission()),
@@ -143,36 +151,91 @@ describe("keyForSubmission", () => {
       mint,
     );
     expect(second.key).not.toBe(first.key);
-    expect(mint.calls).toBe(2);
+    expect(state.calls).toBe(2);
   });
 
   it("mints when there is nothing held", () => {
-    const mint = countingMint();
+    const { mint } = countingMint();
     expect(keyForSubmission(null, "sig", mint).key).toBe("key-1");
   });
 });
 
-describe("bumpEpoch", () => {
-  it("spends the key when a job was actually queued", () => {
-    // Without this the fence swallows a REAL second walkthrough: a successful
-    // upload clears the form, so picking the same file for the same jobsite
-    // again rebuilds the same signature, sends the same key, and the server
-    // answers with the first job. No second report, and nothing says so.
-    expect(bumpEpoch(0, false)).toBe(1);
+describe("keySurvivesFailure", () => {
+  it("holds the key when the transport died, which is the whole point", () => {
+    // These two are the ONLY outcomes where "did the server receive it" is
+    // still open, and they are exactly what the fence is for.
+    expect(keySurvivesFailure("receipt-unknown")).toBe(true);
+    expect(keySurvivesFailure("incomplete")).toBe(true);
   });
 
-  it("leaves the key alive on a replay", () => {
-    // Bumping here would retire the key at the exact moment it did its job, so
-    // the next press would queue the duplicate it had just prevented.
-    expect(bumpEpoch(3, true)).toBe(3);
+  it("spends the key on anything the server answered", () => {
+    expect(keySurvivesFailure("refused")).toBe(false);
+    expect(keySurvivesFailure("unauthorized")).toBe(false);
   });
 
-  it("changes the signature once spent", () => {
-    const before = submissionSignature(submission({ epoch: 0 }));
-    const after = submissionSignature(
-      submission({ epoch: bumpEpoch(0, false) }),
+  it("spends the key on a jobsite conflict, or the recovery is a loop", () => {
+    // The 409's recovery is choosing the video again. Holding the key through
+    // that re-sends the same conflicting key and earns the same 409, after
+    // another full upload over a jobsite link.
+    expect(keySurvivesFailure("jobsite-conflict")).toBe(false);
+  });
+
+  it("holds an unknown kind rather than spending it", () => {
+    // A new failure kind added later defaults to the SAFE side: keeping a key
+    // that should have been spent costs a refusal the PM can act on, while
+    // spending one that should have been kept costs a duplicate report to the
+    // general contractor, which nothing can undo.
+    expect(keySurvivesFailure("file-unavailable")).toBe(true);
+    expect(keySurvivesFailure("something-invented-later")).toBe(true);
+  });
+});
+
+describe("the held key across a page that went away", () => {
+  const USER = 3;
+  beforeEach(() => clearHeldKey(USER));
+
+  it("comes back after the component is gone", () => {
+    // The event that produces the failure, a phone locking or losing signal
+    // mid-upload, is the same event that discards the tab. A key that lived
+    // only in component state would be forgotten in the highest-probability
+    // variant of the exact case it exists for.
+    const held = { signature: "sig", key: "key-1" };
+    writeHeldKey(USER, held);
+    expect(readHeldKey(USER)).toEqual(held);
+  });
+
+  it("is scoped to the signed-in person", () => {
+    writeHeldKey(USER, { signature: "sig", key: "key-1" });
+    expect(readHeldKey(99)).toBeNull();
+  });
+
+  it("is gone once cleared", () => {
+    writeHeldKey(USER, { signature: "sig", key: "key-1" });
+    clearHeldKey(USER);
+    expect(readHeldKey(USER)).toBeNull();
+  });
+
+  it("refuses a malformed entry instead of sending undefined as a key", () => {
+    // A stored value from an older shape would otherwise be cast straight onto
+    // the wire, where `key: undefined` is a 400 on every upload with nothing
+    // on screen explaining why.
+    window.sessionStorage.setItem(
+      `walkthrough-idempotency:${USER}`,
+      JSON.stringify({ signature: "sig" }),
     );
-    expect(after).not.toBe(before);
+    expect(readHeldKey(USER)).toBeNull();
+  });
+
+  it("survives storage throwing, which Safari private mode does", () => {
+    const original = window.sessionStorage.getItem;
+    window.sessionStorage.getItem = () => {
+      throw new Error("SecurityError");
+    };
+    try {
+      expect(readHeldKey(USER)).toBeNull();
+    } finally {
+      window.sessionStorage.getItem = original;
+    }
   });
 });
 

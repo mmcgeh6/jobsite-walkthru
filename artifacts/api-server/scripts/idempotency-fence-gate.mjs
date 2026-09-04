@@ -263,21 +263,31 @@ section("5. a job with no key is exempt");
     );
 }
 
-section("6. the fence is freed when the row goes");
+section("6. characterising: the fence is freed when the row goes");
 {
-  // Recorded rather than defended: dismiss, retry and a cascading report delete
-  // all remove the row the fence lives on. This asserts the CONSEQUENCE so that
-  // it is a known property with a test rather than a surprise later.
+  // A CHARACTERISATION, NOT AN ENDORSEMENT, and the distinction is worth the
+  // section title after a reviewer read the original wording as this gate
+  // blessing the limitation.
+  //
+  // Dismiss, retry and a cascading report delete all remove the row the fence
+  // lives on, so the guarantee is scoped to "for as long as this job exists".
+  // That is a deliberate trade against a durable idempotency ledger, which is
+  // its own card. What this section does is make the boundary EXECUTABLE: if
+  // somebody later moves the key onto a durable row, this goes red and tells
+  // them the scope of the guarantee changed, rather than letting it move
+  // silently in either direction.
   await db.query(
     "delete from report_jobs where created_by = 1 and idempotency_key = 'key-a'",
   );
   const again = await insertJob(1, "key-a");
-  if (again === 1)
-    ok("a key whose job was deleted can be used again, as documented");
+  const label =
+    "a key whose job was deleted can be used again (the documented boundary)";
+  if (again === 1) ok(label);
   else
     bad(
-      "a key whose job was deleted can be used again, as documented",
-      `returned ${again} rows`,
+      label,
+      `returned ${again} rows. If that changed on purpose, the guarantee is now ` +
+        "wider than every comment and every screen in the product says it is.",
     );
 }
 

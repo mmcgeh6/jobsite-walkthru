@@ -629,6 +629,46 @@ router.post(
     // replayed one are different selects and only these two overlap.
     let accepted = job ? { id: job.id, status: job.status } : null;
     let duplicate = false;
+
+    /**
+     * The job this key already names, or null if the row has gone.
+     *
+     * A function because the conflict can happen TWICE: the row can be deleted
+     * between the insert that conflicted and the select that looks for it, and
+     * the re-insert can then lose a race to somebody else. Both times the
+     * question is the same one.
+     */
+    const findExistingJob = async () => {
+      const [row] = await db
+        .select({
+          id: reportJobsTable.id,
+          status: reportJobsTable.status,
+          projectId: reportJobsTable.projectId,
+          newProjectName: reportJobsTable.newProjectName,
+          originalFilename: reportJobsTable.originalFilename,
+          mimeType: reportJobsTable.mimeType,
+          // The name the 409 has to print. leftJoin, because the stored job
+          // carries EITHER a project id or a name it will create, never both.
+          projectName: projectsTable.name,
+        })
+        .from(reportJobsTable)
+        .leftJoin(
+          projectsTable,
+          eq(reportJobsTable.projectId, projectsTable.id),
+        )
+        .where(
+          and(
+            // BOTH PREDICATES, and the owner one is a security boundary rather
+            // than a filter: the same key is deliberately legal for two
+            // different people, so dropping this would answer one project
+            // manager with another's job id, status and jobsite name.
+            eq(reportJobsTable.createdBy, ownerId as number),
+            eq(reportJobsTable.idempotencyKey, idempotencyKey as string),
+          ),
+        );
+      return row ?? null;
+    };
+
     if (!job) {
       // Zero rows back means the conflict fired, so this walkthrough was
       // already accepted under this key and there is a job for it already.
@@ -650,27 +690,7 @@ router.post(
 
       let existingJob;
       try {
-        [existingJob] = await db
-          .select({
-            id: reportJobsTable.id,
-            status: reportJobsTable.status,
-            projectId: reportJobsTable.projectId,
-            newProjectName: reportJobsTable.newProjectName,
-            // The name the 409 has to print. leftJoin, because the stored job
-            // carries EITHER a project id or a name it will create, never both.
-            projectName: projectsTable.name,
-          })
-          .from(reportJobsTable)
-          .leftJoin(
-            projectsTable,
-            eq(reportJobsTable.projectId, projectsTable.id),
-          )
-          .where(
-            and(
-              eq(reportJobsTable.createdBy, ownerId),
-              eq(reportJobsTable.idempotencyKey, idempotencyKey),
-            ),
-          );
+        existingJob = await findExistingJob();
       } catch (err) {
         req.log.error({ err }, "Failed to look up an already accepted upload");
         reject(500, "Failed to generate report");
@@ -691,11 +711,10 @@ router.post(
       // would land in this branch. Do not tidy these two statements into a
       // shared transaction.
       //
-      // Retried rather than refused, once. A 500 here reaches the client as
+      // Retried rather than refused. A 500 here reaches the client as
       // `refused`, whose only control re-sends the whole 500MB body, so the
       // cheapest recovery for the PM costs another four minutes on a jobsite
-      // link. The key is free again by definition, so the insert that failed on
-      // it can now succeed.
+      // link. The key is free again by definition, so the insert can now win.
       if (!existingJob) {
         req.log.warn(
           "an accepted upload conflicted and was then gone; inserting again",
@@ -720,50 +739,67 @@ router.post(
               ],
             })
             .returning();
+          // Losing THIS race means somebody else's insert won with the same
+          // key, so there is a perfectly good job to answer with. Refusing
+          // instead would make the PM upload the whole video again purely to
+          // be told about a job that already exists.
+          if (!job) existingJob = await findExistingJob();
         } catch (err) {
           req.log.error({ err }, "Failed to enqueue report generation");
           reject(500, "Failed to generate report");
           return;
         }
-        // Once, not in a loop. A second conflict means somebody is racing this
-        // key hard enough that another attempt would race too, and the upload
-        // is still on the disk while it spins.
-        if (!job) {
-          req.log.error("an accepted upload conflicted twice");
+        if (job) {
+          duplicate = false;
+          accepted = { id: job.id, status: job.status };
+        } else if (!existingJob) {
+          // Conflicted twice and found nothing twice. Something is deleting
+          // rows as fast as they are written; another attempt would race too,
+          // and the upload is sitting on the disk while it spins.
+          req.log.error(
+            "an accepted upload conflicted twice and found nothing",
+          );
           reject(500, "Failed to generate report");
           return;
         }
-        duplicate = false;
-        accepted = { id: job.id, status: job.status };
-      } else if (
-        // THE KEY IS BOUND TO THE JOBSITE, not just to the walkthrough. The
-        // client mints a new key whenever the project changes, so in the app
-        // this never fires; it is here because the guarantee cannot rest on
-        // client code. Returning the earlier job to a request naming a
-        // different jobsite would file the walkthrough against the wrong site
-        // AND discard the correction without saying so, which is worse than the
-        // duplicate this whole card removes.
+      }
+
+      if (existingJob) {
+        // THE KEY IS BOUND TO THE SUBMISSION, not merely to the person. The
+        // client mints a new key whenever the file or the jobsite changes, so
+        // in the app none of this fires; it is here because the guarantee
+        // cannot rest on client code, and a key reused for something else is a
+        // client that is wrong rather than a person who is.
         //
-        // Refusing rather than logging and answering 202 was a deliberate
-        // choice against the reversible-first order. 202 here means filing the
-        // walkthrough against a jobsite the request did not name, silently,
-        // which is the one outcome this card exists to make impossible.
-        existingJob.projectId !== jobProjectId ||
-        existingJob.newProjectName !== jobNewProjectName
-      ) {
-        // The project can have been deleted since, in which case the leftJoin
-        // gives no name and the row's own `new_project_name` is null too. Both
-        // null renders "sent to null" without this, which is the failure a
-        // template literal makes easy and silent.
-        const boundTo = existingJob.projectName ?? existingJob.newProjectName;
-        discardUpload();
-        res.status(409).json({
-          error: boundTo
-            ? `This walkthrough was already sent to ${boundTo}. To send it to a different jobsite, remove the video and choose it again.`
-            : "This walkthrough was already sent to a different jobsite. Remove the video and choose it again.",
-        });
-        return;
-      } else {
+        // Returning the earlier job to a request describing a DIFFERENT
+        // submission would file this walkthrough against the wrong jobsite, or
+        // silently throw away a real second video and attribute the earlier
+        // one's report to it. Both are worse than the duplicate this whole card
+        // removes, because both are silent.
+        const jobsiteDiffers =
+          existingJob.projectId !== jobProjectId ||
+          existingJob.newProjectName !== jobNewProjectName;
+        const videoDiffers =
+          existingJob.originalFilename !== videoFile.originalname ||
+          existingJob.mimeType !== videoFile.mimetype;
+
+        if (jobsiteDiffers || videoDiffers) {
+          // The project can have been deleted since, in which case the leftJoin
+          // gives no name and the row's own `new_project_name` is null too.
+          // Both null renders "sent to null" without this, which is the failure
+          // a template literal makes easy and silent.
+          const boundTo = existingJob.projectName ?? existingJob.newProjectName;
+          discardUpload();
+          res.status(409).json({
+            error: jobsiteDiffers
+              ? boundTo
+                ? `This walkthrough was already sent to ${boundTo}. To send it to a different jobsite, remove the video and choose it again.`
+                : "This walkthrough was already sent to a different jobsite. Remove the video and choose it again."
+              : "A different walkthrough was already sent under this upload. Remove the video and choose it again.",
+          });
+          return;
+        }
+
         // Nothing was queued, so nothing owns this second copy of the video.
         discardUpload();
         accepted = { id: existingJob.id, status: existingJob.status };

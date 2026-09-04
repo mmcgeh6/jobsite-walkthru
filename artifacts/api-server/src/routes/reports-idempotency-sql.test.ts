@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { and, eq } from "drizzle-orm";
 import { reportJobsTable } from "@workspace/db";
 
 /**
@@ -96,6 +97,36 @@ describe("the idempotency fence's rendered SQL", () => {
     const { sql: text, params } = render(insertWithFence());
     expect(text).toContain('"idempotency_key"');
     expect(params).toContain("k");
+  });
+
+  it("scopes the replay lookup to the OWNER as well as the key", () => {
+    // A SECURITY BOUNDARY, not a filter. The same key is deliberately legal for
+    // two different project managers, so a lookup on the key alone would answer
+    // one person with another's job id, job status and jobsite name.
+    //
+    // Invisible to every route test: the recording fake makes `.where()` a
+    // no-op and hands back whatever the fixture staged, so deleting the owner
+    // predicate from the route leaves all fifteen of them green.
+    const { sql: text } = render(
+      db
+        .select({ id: reportJobsTable.id })
+        .from(reportJobsTable)
+        .where(
+          and(
+            eq(reportJobsTable.createdBy, 5),
+            eq(reportJobsTable.idempotencyKey, "k"),
+          ),
+        ),
+    );
+    expect(text).toContain('"created_by" = $');
+    expect(text).toContain('"idempotency_key" = $');
+
+    // And the route must actually carry both. The rendering above is a copy;
+    // this is the half that fails when the original loses a predicate.
+    const route = readFileSync(ROUTE, "utf8").replace(/\s+/g, " ");
+    expect(route).toContain(
+      "eq(reportJobsTable.createdBy, ownerId as number), eq(reportJobsTable.idempotencyKey, idempotencyKey as string)",
+    );
   });
 
   it("still describes what the route ships", () => {

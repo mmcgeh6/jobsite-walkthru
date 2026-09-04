@@ -214,6 +214,8 @@ describe("POST /generate, the resend fence", () => {
           status: "running",
           projectId: 3,
           newProjectName: null,
+          originalFilename: "walkthrough.mov",
+          mimeType: "video/quicktime",
           projectName: "Perry's - Cypress Wood",
         },
       ],
@@ -249,6 +251,8 @@ describe("POST /generate, the resend fence", () => {
           status: "succeeded",
           projectId: 3,
           newProjectName: null,
+          originalFilename: "walkthrough.mov",
+          mimeType: "video/quicktime",
           projectName: "Perry's",
         },
       ],
@@ -268,6 +272,8 @@ describe("POST /generate, the resend fence", () => {
           status: "queued",
           projectId: 3, // the key is already bound to project 3
           newProjectName: null,
+          originalFilename: "walkthrough.mov",
+          mimeType: "video/quicktime",
           projectName: "Perry's - Katy",
         },
       ],
@@ -286,6 +292,39 @@ describe("POST /generate, the resend fence", () => {
     expect(uploadsOnDisk().length).toBe(before);
   });
 
+  it("refuses a key reused for a DIFFERENT video, even to the same jobsite", async () => {
+    // The jobsite check alone is not enough. A key replayed with different
+    // footage passes it, the newly uploaded video is deleted, and the earlier
+    // walkthrough's report is attributed to this submission: a real recording
+    // discarded in silence. The client mints a new key when the file changes,
+    // so this only fires for a caller that does not, which is exactly why the
+    // server has to check rather than trust it.
+    selectReturns = [
+      [{ id: 3 }],
+      [
+        {
+          id: EXISTING_JOB_ID,
+          status: "queued",
+          projectId: 3,
+          newProjectName: null,
+          originalFilename: "a-completely-different-walk.mov",
+          mimeType: "video/quicktime",
+          projectName: "Perry's",
+        },
+      ],
+    ];
+    insertReturns = [[]];
+
+    const before = uploadsOnDisk().length;
+    const res = await post("key-a");
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/different walkthrough/i);
+    // And it must NOT claim a jobsite problem, because the jobsite matches.
+    expect(res.body.error).not.toMatch(/jobsite\./i);
+    expect(uploadsOnDisk().length).toBe(before);
+  });
+
   it("does not print a null jobsite when the project has been deleted", async () => {
     // The leftJoin gives no name for a deleted project, and the row's own
     // new_project_name is null too. A template literal renders "sent to null",
@@ -298,6 +337,8 @@ describe("POST /generate, the resend fence", () => {
           status: "queued",
           projectId: 3,
           newProjectName: null,
+          originalFilename: "walkthrough.mov",
+          mimeType: "video/quicktime",
           projectName: null,
         },
       ],

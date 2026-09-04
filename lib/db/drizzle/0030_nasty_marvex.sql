@@ -7,6 +7,14 @@
 -- write NULL, and Postgres treats NULLs as distinct, so no two of them ever
 -- conflict. That is also why the constraint needs no WHERE predicate.
 --
+-- The constraint builds its index under ACCESS EXCLUSIVE, held for the whole
+-- build, and MIGRATE_LOCK_TIMEOUT bounds only ACQUIRING the lock rather than
+-- holding it. That is a real hazard on a large table and a non-event here:
+-- report_jobs held NINE rows in production when this was written, so the build
+-- is microseconds. CREATE UNIQUE INDEX CONCURRENTLY is not the alternative,
+-- because drizzle runs every pending migration in one transaction and
+-- CONCURRENTLY cannot run inside one. Revisit if this table ever grows.
+--
 -- Reversal is `ALTER TABLE report_jobs DROP CONSTRAINT
 -- report_jobs_owner_idempotency_key, DROP COLUMN idempotency_key;` and it
 -- loses nothing but the fence.
