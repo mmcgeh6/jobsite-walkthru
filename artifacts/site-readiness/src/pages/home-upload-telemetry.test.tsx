@@ -146,19 +146,34 @@ describe("what a finished upload reports", () => {
     const user = userEvent.setup();
     renderWithClient(<Home />);
 
+    // Deterministic clock: every reading is 1000 further on than the last, so a
+    // stamp taken later is visibly, arithmetically later.
+    let ticks = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => (ticks += 1000));
+
     await startUpload(user);
     const req = await firstRequest(xhr);
     req.uploadComplete();
-    // A sample AFTER the body is gone. The transport reports these as
-    // `finishing` too, and stamping the body clock again on each one would walk
-    // it forward until it met `elapsedMs`, which is the exact distinction this
-    // pair of numbers exists to make.
-    req.uploadProgress(10000, 10000);
+    // Twenty samples AFTER the body is gone. The transport derives the phase
+    // from its body-sent latch, so every one of these reports `finishing` too,
+    // and re-stamping on each would walk the body clock forward until it met
+    // `elapsedMs`. That collapse is the exact distinction this pair of numbers
+    // exists to make, so the assertion has to be an absolute bound rather than
+    // `elapsed >= bodySent`, which stays true either way.
+    for (let i = 0; i < 20; i += 1) req.uploadProgress(10000, 10000);
     req.respond(202, { job_id: 1, status: "queued" });
 
     const event = await outcome(1);
     expect(event.bodySentMs).not.toBeNull();
     expect(event.elapsedMs).toBeGreaterThan(event.bodySentMs as number);
+    // Both bounds are UPPER bounds, and that is the discriminating direction.
+    // `??=` does not even read the clock once the stamp exists, so the twenty
+    // extra samples cost nothing and the whole upload lands inside a handful of
+    // ticks. Re-stamping reads it twenty more times, putting both numbers past
+    // 20,000. A `bodySent <= elapsed` assertion stays true either way, which is
+    // why an earlier version of this test could not see the defect at all.
+    expect(event.bodySentMs as number).toBeLessThan(10_000);
+    expect(event.elapsedMs).toBeLessThan(15_000);
   });
 
   it("reports no byte count at all when the transport never sampled", async () => {

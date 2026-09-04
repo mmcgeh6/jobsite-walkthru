@@ -617,6 +617,23 @@ describe("a DOM breadcrumb's selector carries attribute VALUES", () => {
     ).toBe("body > div[hidden] > p[title]");
   });
 
+  it("leaves a Tailwind arbitrary value in a class token alone", () => {
+    // The SDK always writes `="`, so an UNQUOTED equals inside brackets is not
+    // an attribute value at all: it is a Tailwind arbitrary value in a class
+    // name. This app has twenty of them, including on the upload dropzone, and
+    // truncating there would chop the trail on ordinary elements for no safety.
+    expect(
+      stripAttributeValues("div.data-[state=open]:animate-accordion-down > p"),
+    ).toBe("div.data-[state=open]:animate-accordion-down > p");
+    // And one of each in the same selector: the class survives, the real
+    // attribute value still ends the message.
+    expect(
+      stripAttributeValues(
+        'div.data-[dropzone=chosen]:border-primary[title="x.mp4"]',
+      ),
+    ).toBe("div.data-[dropzone=chosen]:border-primary[title]");
+  });
+
   it("stays linear on a long run of unclosed brackets", () => {
     // The pairing test to the one this file already keeps for stripUrlsInText.
     // The regex this replaced was quadratic on exactly this shape and ran on
@@ -637,5 +654,43 @@ describe("a DOM breadcrumb's selector carries attribute VALUES", () => {
         message: 'GET /api/reports?token=secret p[alt="x.mp4"]',
       }).message,
     ).toBe("GET /api/reports p[alt]");
+  });
+});
+
+describe("event tags are scrubbed too", () => {
+  // Tags were the one section of an event with no scrub step at all, which was
+  // fine while nothing in this app set them and stopped being fine when the
+  // upload telemetry did. Every other section has a scrubber AND a
+  // drop-on-throw fallback; this one had a docblock.
+  it("strips a URL that reached a tag value", () => {
+    const out = scrubbedEvent({
+      tags: { "upload.failure": "refused GET /api/reports?token=secret" },
+    });
+    expect((out.tags as Record<string, string>)["upload.failure"]).toBe(
+      "refused GET /api/reports",
+    );
+  });
+
+  it("caps a tag value, because a long one is a sentence in a label slot", () => {
+    // A tag is meant to be a short, low cardinality label. Something long is
+    // prose somebody put where a label goes, which is the shape client data
+    // arrives in: two of the upload failure kinds carry a server sentence and
+    // one of those names the jobsite.
+    const out = scrubbedEvent({ tags: { "upload.failure": "x".repeat(500) } });
+    expect((out.tags as Record<string, string>)["upload.failure"]?.length).toBe(
+      64,
+    );
+  });
+
+  it("leaves a short ordinary tag exactly as it was", () => {
+    // The positive control: the scrub must not damage the values the telemetry
+    // actually writes.
+    const out = scrubbedEvent({
+      tags: { "upload.outcome": "succeeded", "upload.status": "202" },
+    });
+    expect(out.tags).toEqual({
+      "upload.outcome": "succeeded",
+      "upload.status": "202",
+    });
   });
 });
