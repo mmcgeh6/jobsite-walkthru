@@ -1,6 +1,7 @@
 import * as Sentry from "@sentry/node";
 import { logger } from "./logger";
 import { sentryRelease } from "./build-info";
+import { UPLOAD_REQUEST_TIMEOUT_MS } from "./server-timeouts";
 
 /**
  * Error monitoring wiring (Sentry, ClickUp 86bba0335; scrub contract v2,
@@ -655,6 +656,12 @@ export function reportWalkthroughReceipt(receipt: WalkthroughReceipt): void {
       tags: {
         "walkthrough.outcome": receipt.outcome,
         ...(quarter === undefined ? {} : { "walkthrough.quarter": quarter }),
+        // A body the API's own total-request bound ended is the floor being
+        // too high for that site, not the field dropping the link, and a tag
+        // is what a search can exclude; the elapsed time in extra cannot be.
+        ...(receipt.elapsedMs >= UPLOAD_REQUEST_TIMEOUT_MS
+          ? { "walkthrough.timed_out": "true" }
+          : {}),
       },
       extra: {
         bytes_received: receipt.bytesReceived,

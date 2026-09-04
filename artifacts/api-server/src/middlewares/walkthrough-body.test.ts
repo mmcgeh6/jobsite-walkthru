@@ -34,6 +34,24 @@ describe("markWalkthroughBody", () => {
     expect(req.walkthroughBody).toMatchObject({ bytes: 102, reported: false });
   });
 
+  it("answers 400 before multer for multipart that is not a form, or has no boundary", () => {
+    // busboy throws on both, which used to reach the generic 500 with the
+    // body unread until the total-request bound.
+    for (const type of ["multipart/mixed; boundary=x", "multipart/form-data"]) {
+      const req = fakeRequest({ "content-type": type });
+      const status = vi.fn().mockReturnThis();
+      const json = vi.fn();
+      const next = vi.fn();
+      markWalkthroughBody(req, { status, json } as unknown as Response, next);
+      expect(status).toHaveBeenCalledWith(400);
+      expect(json).toHaveBeenCalledWith({
+        error: "Only multipart/form-data uploads are accepted",
+      });
+      expect(next).not.toHaveBeenCalled();
+      expect(req.walkthroughBody).toBeUndefined();
+    }
+  });
+
   it("leaves a request that is not multipart unmarked and unread", () => {
     // multer passes such a request straight through without reading it; a
     // listener here would be the only thing draining an uncapped body.

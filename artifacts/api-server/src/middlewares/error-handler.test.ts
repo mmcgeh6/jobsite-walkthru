@@ -216,4 +216,25 @@ describe("errorHandler on a client abort", () => {
     expect(receipt.report).not.toHaveBeenCalled();
     expect(marked.log.info).toHaveBeenCalledTimes(1);
   });
+
+  it("does not count a body the server failed to store", () => {
+    // A full disk mid-write is a system error with a code; the client
+    // hanging up during the drain that follows is not a dropped link.
+    receipt.report.mockReset();
+    const { res, next } = fakeReqRes();
+    const marked = fakeRequest(
+      {
+        "content-type": "multipart/form-data; boundary=x",
+        "content-length": "1000",
+      },
+      9,
+    );
+    markWalkthroughBody(marked, res, () => {});
+    marked.emit("data", Buffer.alloc(500));
+    const enospc = Object.assign(new Error("ENOSPC: no space left on device"), {
+      code: "ENOSPC",
+    });
+    errorHandler(new ClientAbortError(enospc), marked, res, next);
+    expect(receipt.report).not.toHaveBeenCalled();
+  });
 });

@@ -23,6 +23,8 @@ declare global {
   }
 }
 
+const NOT_A_FORM_UPLOAD = "Only multipart/form-data uploads are accepted";
+
 function declaredLength(req: Request): number | null {
   const header = req.headers["content-length"];
   if (typeof header !== "string" || !/^\d+$/.test(header)) return null;
@@ -48,9 +50,21 @@ function declaredLength(req: Request): number | null {
  * uncapped one for as long as the response timeout allows, counted as a
  * walkthrough. Unmarked, such a request is answered exactly as before.
  */
-export const markWalkthroughBody: RequestHandler = (req, _res, next) => {
+export const markWalkthroughBody: RequestHandler = (req, res, next) => {
   if (!req.is("multipart/form-data")) {
+    // multer accepts any multipart/* and busboy then throws on a subtype it
+    // cannot parse or on a missing boundary, which reached the generic 500
+    // with the body unread until the total-request bound. A form the browser
+    // built always has both; anything else is answered before multer.
+    if (req.is("multipart/*")) {
+      res.status(400).json({ error: NOT_A_FORM_UPLOAD });
+      return;
+    }
     next();
+    return;
+  }
+  if (!/;\s*boundary=/i.test(req.headers["content-type"] ?? "")) {
+    res.status(400).json({ error: NOT_A_FORM_UPLOAD });
     return;
   }
   const body: WalkthroughBody = {

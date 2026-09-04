@@ -2,7 +2,7 @@
 // before express and the job runner load. (ClickUp 86bba0335)
 import "./instrument";
 import app from "./app";
-import { applyServerTimeouts } from "./lib/server-timeouts";
+import { startServer } from "./lib/server-timeouts";
 import { logger } from "./lib/logger";
 import { resolveResetDelivery, resetLinkBase } from "./lib/reset-delivery";
 import { captureJobError } from "./lib/observability";
@@ -36,7 +36,7 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
-const server = app.listen(port, (err) => {
+const server = startServer(app, port, (err) => {
   if (err) {
     logger.error({ err }, "Error listening on port");
     process.exit(1);
@@ -241,4 +241,3 @@ const server = app.listen(port, (err) => {
       kickJobRunner();
     });
 });
-applyServerTimeouts(server);

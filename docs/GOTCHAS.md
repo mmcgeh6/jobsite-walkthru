@@ -1879,16 +1879,21 @@ log runs immediately BEFORE the loop re-tests the state it just read.
 default is five minutes.** `server.requestTimeout` is 300 seconds, checked on
 a 30 second interval (`connectionsCheckingInterval`), and a body that is
 still actively arriving is not spared: Node answers 408 and drops the socket.
-Measured on Node 22 with a probe; the first probe missed it because it waited
-less than one check interval, which is the trap for anyone re-measuring. A
-500MiB walkthrough on a link under about 14 Mbit/s died there, silently,
-until `artifacts/api-server/src/lib/server-timeouts.ts` raised the bound,
-derived from the upload cap and a 2 Mbit/s floor (35 minutes for the cap).
-`index.ts` applies it to the server `app.listen` returns, and
-`server-timeouts.test.ts` pins both the arithmetic and the call, by source
-scan, because nothing in the package can start the real server. The 15
-minute `res.setTimeout` in `app.ts` is the socket IDLE bound and does not
-cover this. Whether the host's proxy carries its own ceiling is not measured.
+Measured locally on Node 22 with a probe; the first probe missed it because
+it waited less than one check interval, which is the trap for anyone
+re-measuring. Behind the host's proxy that would have ended a 500MiB
+walkthrough on a link under about 14 Mbit/s, silently; every production
+upload on record finished well inside five minutes, so it was never seen.
+`artifacts/api-server/src/lib/server-timeouts.ts` now owns the listen:
+`startServer` applies a bound derived from the upload cap and a 2 Mbit/s
+floor (35 minutes for the cap) inside the call that creates the server, so
+`index.ts` cannot listen without it, and `server-timeouts.test.ts` pins the
+value on a real server plus, with comments stripped, that `index.ts` calls
+nothing else. The 15 minute `res.setTimeout` in `app.ts` is the socket IDLE
+bound and does not cover this. The bound is process-wide, which widens how
+long a trickled small body can hold a connection; ADR 0003 records why that
+is accepted. Whether the proxy carries its own ceiling is what the ADR's
+production check measures.
 
 ## An interrupted walkthrough is counted at the server
 
@@ -1901,7 +1906,10 @@ counts its body bytes on the request (not the socket: the host's proxy
 carries many requests over one upstream connection); the receipt fires
 immediately after multer stored a file, before the handler validates
 anything; the error handler's client-abort branch reports the rest, except
-when the abort's cause is a refusal multer had already raised. The pair's
+when the abort's cause is a refusal multer had already raised or a system
+error the server hit first. A multipart request that is not a form, or has
+no boundary, is answered 400 before multer, because busboy throws on both
+and that used to reach the generic 500 with the body unread. The pair's
 placement around `upload.single` is load-bearing and the docblock says why.
 What the count can and cannot see, and the trigger it feeds, are in
 [ADR 0003](adr/0003-an-interrupted-upload-restarts-until-measured.md).

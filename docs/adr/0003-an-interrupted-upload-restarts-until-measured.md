@@ -177,14 +177,26 @@ What the instrument cannot see, so a reader does not mistake a zero:
   response timeout arrives as an abort. The elapsed time on the event is
   how a cluster at that timeout is told apart from a link that dropped.
 - Node also bounds the time to receive an entire request, body included,
-  and its default is five minutes, checked every thirty seconds. Until this
-  record every full-size walkthrough on a link under about 14 Mbit/s was
-  answered 408 at that mark, silently, and the count would have read each
-  one as the field dropping the link. The API now sets that bound from the
-  upload cap and a 2 Mbit/s floor, so a full-size walkthrough has 35
-  minutes to arrive; a cluster of aborted events at that elapsed time is
-  the floor being too high for the site, not a dropped link. Whether the
-  host's proxy carries its own ceiling is not measured.
+  and its default is five minutes, checked every thirty seconds. Measured
+  locally on Node 22: a body still arriving is answered 408 at that mark.
+  Behind the host's proxy that would have ended every full-size walkthrough
+  on a link under about 14 Mbit/s, silently, and the count would have read
+  each one as the field dropping the link; the production uploads on record
+  all finished well inside five minutes, so it has not been seen there. The
+  API now sets that bound from the upload cap and a 2 Mbit/s floor, so a
+  full-size walkthrough has 35 minutes to arrive, and a body that bound
+  ends is tagged `walkthrough.timed_out` so the query below can exclude it:
+  a cluster of those is the floor being too high for the site. The bound is
+  process-wide, so every route's body has the same window, including the
+  unauthenticated ones; a client trickling a small body can now hold a
+  connection for 35 minutes instead of 5, which is accepted for a tool with
+  one client behind a proxy and is written here so it is not rediscovered.
+  Whether the proxy carries its own ceiling, or buffers bodies, is what the
+  production check below measures.
+- A body the server failed to store (a system error with a code, a full
+  disk) is not counted when the client then hangs up during the drain.
+- A multipart request that is not a form, or has no boundary, is answered
+  400 before multer rather than reaching a 500 with its body unread.
 - Quarter 0 also carries a server fault raised after the client had already
   left, which is why the query below excludes it.
 - The count is of attempts, not of walkthroughs: a link that drops twice
@@ -217,7 +229,7 @@ aborted count alongside the received count and the number of distinct
 users, because "reliable" and "unused" produce the same zero. Build option
 5 when either:
 
-- `message:"walkthrough body aborted" walkthrough.quarter:[1,2,3] !user.id:<qa id>`
+- `message:"walkthrough body aborted" walkthrough.quarter:[1,2,3] !walkthrough.timed_out:true !user.id:<qa id>`
   counts three or more events in thirty days, or two from the same
   `user.id` in seven days: one PM restarting twice in a week is the unit
   the client feels; or

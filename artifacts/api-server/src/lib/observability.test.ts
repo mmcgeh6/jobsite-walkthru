@@ -21,6 +21,7 @@ afterEach(() => {
   sentryMock.init.mockReset();
 });
 
+import { UPLOAD_REQUEST_TIMEOUT_MS } from "./server-timeouts";
 import {
   captureJobError,
   initSentry,
@@ -646,6 +647,27 @@ describe("reportWalkthroughReceipt", () => {
     const { context } = lastCall();
     expect("walkthrough.quarter" in (context.tags ?? {})).toBe(false);
     expect(context.extra?.["bytes_declared"]).toBeNull();
+  });
+
+  it("tags a body the total-request bound ended, and only that", () => {
+    reportWalkthroughReceipt({
+      outcome: "aborted",
+      userId: 7,
+      bytesReceived: 600,
+      bytesDeclared: 1000,
+      elapsedMs: UPLOAD_REQUEST_TIMEOUT_MS,
+    });
+    expect(lastCall().context.tags?.["walkthrough.timed_out"]).toBe("true");
+    reportWalkthroughReceipt({
+      outcome: "aborted",
+      userId: 7,
+      bytesReceived: 600,
+      bytesDeclared: 1000,
+      elapsedMs: UPLOAD_REQUEST_TIMEOUT_MS - 1,
+    });
+    expect("walkthrough.timed_out" in (lastCall().context.tags ?? {})).toBe(
+      false,
+    );
   });
 
   it("carries no user key at all when nobody was signed in", () => {

@@ -12,8 +12,11 @@ export function fakeRequest(
 ) {
   const req = Object.assign(new EventEmitter(), {
     headers,
-    is: (type: string) =>
-      (headers["content-type"] ?? "").startsWith(type) ? type : false,
+    is: (type: string) => {
+      const actual = (headers["content-type"] ?? "").split(";")[0].trim();
+      const wanted = type.endsWith("/*") ? type.slice(0, -1) : type;
+      return actual.startsWith(wanted) ? type : false;
+    },
     user:
       userId === undefined ? undefined : { id: userId, email: "", name: "" },
     file,

@@ -111,9 +111,16 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
     // refused body before it errors, and a client that hangs up during that
     // drain is re-typed as an abort here. The server refused first, so it
     // is not an interrupted walkthrough, whatever the quarter reads.
-    const refusedFirst =
-      err.cause !== undefined && isClientFaultError(err.cause);
-    const walkthrough = refusedFirst ? null : noteWalkthroughBodyAborted(req);
+    //
+    // Nor when the server failed first: a storage error mid-write (a full
+    // disk) carries a system error code, and the client hanging up during
+    // the drain that follows is not an interrupted walkthrough either.
+    const cause = err.cause;
+    const notTheClient =
+      cause !== undefined &&
+      (isClientFaultError(cause) ||
+        typeof (cause as { code?: unknown }).code === "string");
+    const walkthrough = notTheClient ? null : noteWalkthroughBodyAborted(req);
     req.log.info(
       { err, ...(walkthrough ?? {}) },
       "Client closed the request before it finished",
