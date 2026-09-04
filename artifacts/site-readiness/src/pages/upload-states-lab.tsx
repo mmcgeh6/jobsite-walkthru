@@ -129,6 +129,42 @@ export default function UploadStatesLab() {
           </p>
         </section>
 
+        {/*
+          The three states a project manager reaches by LEAVING, which the
+          browser gate cannot drive on the real screen: reaching them there
+          needs an upload in flight and a route change, and route interception
+          emits no upload progress at all. Static renders of the same markup, so
+          the gate can measure their contrast and touch targets.
+        */}
+        <section data-lab="wake-lock-held">
+          <p className="text-sm text-muted-foreground">
+            Your screen will stay on while this uploads.
+          </p>
+        </section>
+
+        <section
+          data-lab="returning-in-flight"
+          className="border-2 border-foreground p-4 space-y-2"
+        >
+          <p className="text-base font-semibold">
+            A walkthrough is still uploading.
+          </p>
+          <p className="text-base">
+            Leave this page open or move around the app, either is fine. Do not
+            close the tab.
+          </p>
+        </section>
+
+        <section
+          data-lab="returning-failed"
+          className="border-2 border-foreground p-4 space-y-2"
+        >
+          <p className="text-base font-semibold">That upload did not finish.</p>
+          <p className="text-base">
+            Your walkthrough was not sent. Choose the video again to send it.
+          </p>
+        </section>
+
         <section data-lab="accepted">
           <p className="text-base font-semibold">
             Upload received. The report is building, see Uploads below.

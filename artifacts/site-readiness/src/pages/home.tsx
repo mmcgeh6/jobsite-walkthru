@@ -22,6 +22,7 @@ import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
 import {
   acknowledgeUploadOutcome,
   useUploadActivity,
+  type SettledOutcome,
 } from "@/lib/upload-activity";
 import {
   getWakeLockHeld,
@@ -278,8 +279,7 @@ export function Home() {
   const startedHereRef = useRef(false);
 
   const activity = useUploadActivity(currentUser?.id ?? null);
-  const detachedOutcome =
-    activity.status === "settled" && !startedHereRef.current ? activity : null;
+
   /**
    * An upload this page did not start is still going out.
    *
@@ -289,14 +289,40 @@ export function Home() {
    * on a jobsite uplink beside the first.
    */
   const detachedInFlight =
-    activity.status === "uploading" && !startedHereRef.current ? activity : null;
+    activity.status === "uploading" && !startedHereRef.current
+      ? activity
+      : null;
+
+  /**
+   * The outcome of an upload whose screen was not there to hear it, COPIED into
+   * this component before the store's copy is retired.
+   *
+   * Reading it straight off the store does not work, and the tests for this are
+   * what proved it: the effect below runs on the same commit that would paint
+   * the record, so retiring it there took the statement off the screen in the
+   * same frame it arrived. The project manager saw nothing at all, which is the
+   * defect this whole card exists to remove, reintroduced one layer up.
+   *
+   * Local state also settles the ownership question. Once copied, the statement
+   * belongs to this mount and no later publish can move it.
+   */
+  const [detachedOutcome, setDetachedOutcome] = useState<{
+    outcome: SettledOutcome;
+  } | null>(null);
 
   // Consumed in an EFFECT, never during render. React 19 can finish a render
   // and reject it before commit when a `useSyncExternalStore` snapshot moves
   // underneath, which is how this store is read; consuming during render would
-  // retire an outcome nobody ever saw. `auth.tsx` documents the same trap.
+  // retire an outcome nobody ever saw. `auth.tsx` documents the same trap at
+  // length for the session probe.
   useEffect(() => {
     if (activity.status !== "settled") return;
+    // Started here, so the live panel and the success statement have already
+    // said it. Retire the record without painting a second copy of the same
+    // sentence beside the first.
+    if (!startedHereRef.current) {
+      setDetachedOutcome({ outcome: activity.outcome });
+    }
     acknowledgeUploadOutcome();
   }, [activity]);
 
@@ -496,12 +522,12 @@ export function Home() {
   const blockedReason = detachedInFlight
     ? "A walkthrough is still uploading. Wait for it to finish."
     : !file
-    ? "Add a video to continue."
-    : !project
-      ? "Pick a project, or create one, to continue."
-      : receiptUncertain
-        ? "Check Uploads below first. That walkthrough may already be building."
-        : null;
+      ? "Add a video to continue."
+      : !project
+        ? "Pick a project, or create one, to continue."
+        : receiptUncertain
+          ? "Check Uploads below first. That walkthrough may already be building."
+          : null;
 
   // The dropzone renders as a real <button> when it is empty and a plain <div>
   // once a file is chosen, rather than as one <div> with an onClick in both

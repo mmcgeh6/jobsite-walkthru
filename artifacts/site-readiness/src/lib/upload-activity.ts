@@ -70,10 +70,15 @@ const listeners = new Set<() => void>();
 /**
  * One frozen idle value, never a fresh object literal.
  *
- * `useSyncExternalStore` throws if `getSnapshot` returns a new reference each
- * call, and the owner filter below returns idle for somebody else's upload on
- * every render. A literal there would also make the returned value a new object
- * every render, which is a dependency-array trap for the next reader.
+ * The load-bearing half is `getUploadActivity`: `useSyncExternalStore` throws
+ * "The result of getSnapshot should be cached" if the snapshot is a new
+ * reference each call, so the idle paths must all publish this same object.
+ *
+ * The owner filter below returns it too, and that half is a smaller claim than
+ * an earlier version of this comment made: a literal there is not a throw,
+ * because it is built after the snapshot is read. It is only a new identity per
+ * render, which matters to a consumer that puts the value in a dependency
+ * array. Reusing the constant costs nothing and removes the question.
  */
 const IDLE: UploadActivity = { status: "idle" };
 

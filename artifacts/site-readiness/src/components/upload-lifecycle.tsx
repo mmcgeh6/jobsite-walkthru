@@ -24,14 +24,19 @@ import {
  * without taking a position in any layout.
  */
 export function UploadLifecycle() {
-  const [inFlight, setInFlight] = useState(
-    () => getUploadActivity().status === "uploading",
-  );
+  const [inFlight, setInFlight] = useState(false);
 
   useEffect(() => {
     const read = () => setInFlight(getUploadActivity().status === "uploading");
-    // Read once on subscribe as well as on every change: an upload can start in
-    // the same commit that mounts this, and a listener alone would miss it.
+    // READ ONCE ON SUBSCRIBE, not only on later changes. An upload already in
+    // flight when this mounts, or one starting between the render and this
+    // effect, publishes nothing further, so a listener alone would never learn
+    // about it and both guards would stay off for the whole transfer.
+    //
+    // The initial `useState` deliberately does NOT seed itself from the store.
+    // It would make this line untestable by covering the same case one frame
+    // earlier, and there is no paint to be early for: this component renders
+    // null.
     read();
     return subscribeToUploadActivity(read);
   }, []);

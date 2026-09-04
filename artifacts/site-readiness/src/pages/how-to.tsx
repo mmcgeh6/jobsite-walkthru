@@ -235,8 +235,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         </li>
         <li>
           Tap <Ui>Generate Report</Ui>. The app now shows how far along the
-          upload is. Keep the page open until it finishes; a lost signal means
-          sending it again from the beginning.
+          upload is. You can move around the app while it uploads. Do not close
+          the tab or pull down to refresh: that stops the upload, and a stopped
+          upload has to be sent again from the beginning.
         </li>
         <li>
           <Ui>Stop upload</Ui> stops it. Your video stays attached, so you can
@@ -246,7 +247,8 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           If it fails, the app says so on the screen and stays there, and your
           video stays attached. When it says the whole video was sent but it did
           not hear back, look under <Ui>Uploads</Ui> before sending again, or
-          the contractor gets two reports.
+          the contractor gets two reports. If you were on another screen when it
+          finished, the dashboard tells you when you come back.
         </li>
         <li>
           When you see <Ui>Upload received</Ui>, you can put the phone away.

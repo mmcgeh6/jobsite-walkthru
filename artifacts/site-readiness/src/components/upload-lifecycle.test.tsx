@@ -30,6 +30,23 @@ function unloadIsGuarded(): boolean {
   return event.defaultPrevented;
 }
 
+/**
+ * Did the handler call `preventDefault` ITSELF?
+ *
+ * Separate from `unloadIsGuarded` because the two cannot be told apart by
+ * `defaultPrevented` alone: assigning `returnValue` also cancels the event, so
+ * a handler that set only `returnValue` passes that check while shipping no
+ * dialog in Chrome. Both lines are load bearing and each covers a different
+ * half of the fleet, so each needs its own assertion. A mutation battery
+ * proved the point: deleting `preventDefault()` left every other test green.
+ */
+function unloadPreventDefaultCalled(): boolean {
+  const event = new Event("beforeunload", { cancelable: true });
+  const spy = vi.spyOn(event, "preventDefault");
+  window.dispatchEvent(event);
+  return spy.mock.calls.length > 0;
+}
+
 type FakeSentinel = {
   release: ReturnType<typeof vi.fn>;
   addEventListener: (type: "release", listener: () => void) => void;
@@ -83,6 +100,13 @@ describe("the confirmation before leaving the page", () => {
     render(<UploadLifecycle />);
     act(() => beginUpload(started()));
     expect(unloadIsGuarded()).toBe(true);
+  });
+
+  it("cancels the event itself, which is what Chrome needs", () => {
+    render(<UploadLifecycle />);
+    expect(unloadPreventDefaultCalled()).toBe(false);
+    act(() => beginUpload(started()));
+    expect(unloadPreventDefaultCalled()).toBe(true);
   });
 
   it("stops asking once the upload settles", () => {

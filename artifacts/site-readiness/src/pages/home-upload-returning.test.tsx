@@ -1,0 +1,218 @@
+import { describe, it, expect } from "vitest";
+import { screen, waitFor, act } from "@testing-library/react";
+import { Home } from "./home";
+import {
+  renderSignedIn,
+  stubFetch,
+  stubXhr,
+  jsonResponse,
+  TEST_USER,
+  type FetchStub,
+} from "@/test/utils";
+import { beginUpload, settleUpload } from "@/lib/upload-activity";
+
+/**
+ * What the dashboard says to a project manager who left mid-upload and came
+ * back.
+ *
+ * The upload itself survives the navigation, which is measured elsewhere. What
+ * used to happen on the way back is the subject here: a fresh `Home` mounts
+ * with a fresh hook whose state is idle, so the screen painted an empty
+ * dropzone whether the walkthrough was still going out or had failed ten
+ * minutes ago. An empty dropzone reads as "it cancelled", and the reasonable
+ * next move is to send the whole video again.
+ */
+
+function stubAll(): FetchStub {
+  return stubFetch((url) => {
+    if (url.startsWith("/api/auth/me"))
+      return jsonResponse({ user: TEST_USER });
+    if (url.startsWith("/api/projects"))
+      return jsonResponse([
+        { id: 4, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+      ]);
+    if (url.startsWith("/api/reports/owners"))
+      return jsonResponse({ owners: [], has_unowned: false });
+    if (url.startsWith("/api/reports/stats"))
+      return jsonResponse({ total: 0, ready: 0, needs_attention: 0 });
+    return jsonResponse([]);
+  });
+}
+
+const record = (over: Record<string, unknown> = {}) => ({
+  attempt: 1,
+  ownerId: TEST_USER.id,
+  fileName: "walkthrough.mp4",
+  projectLabel: "Perry's - Cypress Wood",
+  startedAt: 1000,
+  ...over,
+});
+
+/** The one control the dashboard offers for a new walkthrough. */
+const generateButton = () =>
+  screen.getByRole("button", { name: /generate report|uploading|finishing/i });
+
+/**
+ * Wait for something only a signed-in render paints before asserting an
+ * ABSENCE.
+ *
+ * The auth answer arrives asynchronously even with the cache seeded, and an
+ * absence assertion resolves at t=0. Without an anchor, "no returning statement
+ * is shown" passes on the very first frame, before the component could have
+ * shown one, and would keep passing with the whole feature deleted.
+ */
+async function signedInAnchor() {
+  await screen.findByRole("button", { name: /choose or drag a video here/i });
+}
+
+describe("coming back while a walkthrough is still uploading", () => {
+  it("says so, rather than painting an empty dropzone", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    renderSignedIn(<Home />);
+
+    expect(
+      await screen.findByTestId("detached-upload-in-flight"),
+    ).toHaveTextContent(/still uploading/i);
+  });
+
+  it("refuses to start a second walkthrough while that one is on the wire", async () => {
+    // Without this the PM re-picks the video and puts a second 300MB body on a
+    // jobsite uplink beside the first. The held key fences a duplicate REPORT;
+    // it does not fence a duplicate TRANSFER, and two concurrent bodies halve
+    // the throughput of an upload they have already waited on.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    renderSignedIn(<Home />);
+
+    await screen.findByTestId("detached-upload-in-flight");
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+    expect(
+      await screen.findByText(/a walkthrough is still uploading\. wait/i),
+    ).toBeTruthy();
+  });
+
+  it("says nothing when nothing is uploading, which is the control", async () => {
+    stubAll();
+    stubXhr();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-in-flight")).toBeNull();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+    // Blocked for the ORDINARY reason, not the upload one. Asserting only that
+    // the button is disabled would pass either way.
+    expect(screen.getByText(/add a video to continue/i)).toBeTruthy();
+  });
+
+  it("ignores an upload belonging to somebody else", async () => {
+    // A shared jobsite phone. The record outlives a sign out only until the
+    // sweep runs, and a consumer that trusted it would show one person's
+    // walkthrough to the next.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record({ ownerId: TEST_USER.id + 1 })));
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-in-flight")).toBeNull();
+  });
+});
+
+describe("coming back after a walkthrough settled while away", () => {
+  it("says a failure did not finish, and how to send it again", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/did not finish/i);
+    expect(panel).toHaveTextContent(/choose the video again/i);
+  });
+
+  it("offers no control that needs the video the remount lost", async () => {
+    // The live failure panel's Try Again and Choose Video Again both read the
+    // `File` in component state, which a remount cleared. Reusing that panel
+    // here ships a button that does nothing when pressed, which this screen has
+    // already shipped twice.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel.querySelector("button")).toBeNull();
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+  });
+
+  it("says a success was received, and points at Uploads", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "accepted", duplicate: false }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/received while you were away/i);
+    expect(panel).toHaveTextContent(/uploads below/i);
+  });
+
+  it("distinguishes a resend the server recognised", async () => {
+    // The duplicate wording is the whole point of the resend fence: telling a
+    // PM "the report is building" about a walkthrough the server already had
+    // sends them hunting in Uploads, or ringing the general contractor.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "accepted", duplicate: true }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    expect(panel).toHaveTextContent(/already received/i);
+    expect(panel).toHaveTextContent(/no second report/i);
+  });
+
+  it("shows nothing when no upload settled, which is the control", async () => {
+    stubAll();
+    stubXhr();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-outcome")).toBeNull();
+  });
+
+  it("shows the outcome once, then not again on the next visit", async () => {
+    // Consumed by a committed effect. A record that survived being read would
+    // repaint on every navigation back to the dashboard for the rest of the
+    // session.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const { unmount } = renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    unmount();
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
+  });
+
+  it("ignores an outcome belonging to somebody else", async () => {
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record({ ownerId: TEST_USER.id + 1 })));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+    await signedInAnchor();
+
+    expect(screen.queryByTestId("detached-upload-outcome")).toBeNull();
+  });
+});
