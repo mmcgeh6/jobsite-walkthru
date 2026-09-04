@@ -278,13 +278,19 @@ describe("when the upload does not get through", () => {
     const panel = await screen.findByTestId("upload-failure");
     expect(panel).toHaveTextContent(/whole video was sent/i);
     expect(panel).toHaveTextContent(/may already have been received/i);
-    expect(panel).toHaveTextContent(/two reports/i);
-    // NAMES THE LIST, and it has to. A job that may exist is queued, and a
-    // queued job appears under Uploads, not under the finished reports. The
-    // first version of this test asserted only the warning, so it passed while
-    // the panel sent the PM to a list that would be empty, which invites the
-    // resend the warning exists to prevent. It shipped, and live QA caught it.
-    expect(panel).toHaveTextContent(/check uploads/i);
+    // SAYS THE RESEND IS SAFE, and says what "safe" is scoped to. The server
+    // now refuses to queue a second report for a key it has already accepted,
+    // so the old warning ("check Uploads first, or the contractor gets two
+    // reports") became false the moment the fence landed. False in this
+    // direction is the expensive kind: it teaches a project manager that the
+    // recovery control is dangerous, so they stand on a jobsite not pressing
+    // the one button that helps.
+    expect(panel).toHaveTextContent(/sending it again is safe/i);
+    expect(panel).toHaveTextContent(/will not get two reports/i);
+    // Scoped, never absolute. A resend after the JOBSITE is corrected mints a
+    // new key and does create a second job, correctly, and dismissing or
+    // retrying the earlier job frees the key altogether.
+    expect(panel).toHaveTextContent(/same jobsite/i);
     expect(panel).not.toHaveTextContent(/recent inspections/i);
     // It must not claim the percentage story, which would read as safe.
     expect(panel).not.toHaveTextContent(/check your signal/i);
@@ -482,7 +488,17 @@ describe("the one action that cannot be undone", () => {
     await user.click(screen.getByRole("button", { name: /send it again/i }));
     // Still one request: the first tap only asked.
     expect(xhr.instances).toHaveLength(1);
-    expect(await screen.findByText(/may create a second report/i)).toBeTruthy();
+    // The second tap still exists, and now it states the cost it is actually
+    // asking the PM to accept: the whole video goes again. The confirming
+    // branch used to REPLACE "starts from the beginning" with a duplicate
+    // warning, so the one moment the minutes were certain was the one moment
+    // they went unsaid.
+    expect(
+      await screen.findByText(/whole video again from the beginning/i),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/will not create a second report for the same jobsite/i),
+    ).toBeTruthy();
 
     await user.click(
       screen.getByRole("button", { name: /yes, send it again/i }),

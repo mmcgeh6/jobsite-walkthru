@@ -65,10 +65,15 @@ describe("the uploader matches the generated client", () => {
     expect(generatedFields.length).toBeGreaterThan(0);
 
     // Both project selectors, because the generated function can emit either.
+    // EVERY optional field is supplied, deliberately. Each one is appended
+    // conditionally, so a fixture that omits one compares our short list
+    // against the generator's full list and fails for the wrong reason, or
+    // worse, passes while a field we never send goes unnoticed.
     const ours = buildWalkthroughFormData({
       video: new File([new Uint8Array(1)], "w.mov", { type: "video/mp4" }),
       projectId: 1,
       newProjectName: "x",
+      idempotencyKey: "k",
     });
     expect([...new Set(ours.keys())].sort()).toEqual(
       [...new Set(generatedFields)].sort(),
@@ -81,12 +86,13 @@ describe("the uploader matches the generated client", () => {
     const form = buildWalkthroughFormData({
       video: new File([new Uint8Array(1)], "w.mov", { type: "video/mp4" }),
       projectId: 1,
+      idempotencyKey: "k",
     });
     const counts = [...form.keys()].reduce<Record<string, number>>(
       (acc, key) => ({ ...acc, [key]: (acc[key] ?? 0) + 1 }),
       {},
     );
-    expect(counts).toEqual({ video: 1, project_id: 1 });
+    expect(counts).toEqual({ video: 1, project_id: 1, idempotency_key: 1 });
   });
 });
 

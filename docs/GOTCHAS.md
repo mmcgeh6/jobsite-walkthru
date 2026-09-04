@@ -1563,3 +1563,67 @@ the bar moved correctly and rendered `data-state="indeterminate"` with no
 shadcn has the same gap. It is fixed here, and since this directory is a
 vendored fork whose comments a re-vendor deletes, the assertion in
 `home-upload-progress.test.tsx` is what will say so if it regresses.
+
+## Three paths free the resend fence, and all three are ordinary
+
+`report_jobs` carries `UNIQUE (created_by, idempotency_key)`, and that
+constraint is the whole guarantee behind "sending the same walkthrough twice
+does not queue a second report". The row it lives on is not permanent:
+
+- `DELETE /api/jobs/:jobId` dismisses a **failed** row.
+- `POST /api/jobs/:jobId/retry` inserts a replacement and **deletes** the row it
+  replaces. The replacement deliberately inherits no key, because a retry is a
+  new submission rather than a replay of the lost one.
+- Deleting a **report** cascades through `report_jobs.report_id`.
+
+So the fence covers a submission for as long as its job row exists, and every
+one of those three is a deliberate act meaning "run this again". That is the
+accepted shape rather than an oversight, and it is why the confirm step on the
+uncertain-receipt panel stays, and why its copy says the resend will not create
+a second report **for the same jobsite** rather than making an absolute claim.
+
+Two consequences worth knowing before changing anything here.
+
+**A "copy every column" refactor of the retry insert breaks every retry.** That
+insert enumerates its columns today. Copying the old row wholesale would hand
+the replacement the key of the row it replaces, they would collide on the unique
+constraint, and the retry would fail with nothing explaining why.
+`jobs.test.ts` asserts the replacement carries no key, and
+`idempotency-fence-gate.mjs` refuses to run if that stops being true.
+
+**The route must stay at READ COMMITTED.** The conflict path does an INSERT and
+then a SELECT for the row it conflicted with. At READ COMMITTED the SELECT takes
+a fresh snapshot and sees the committed row the conflict waited on. Under
+`repeatable read`, which `buildReportResponse` uses twenty lines away in the
+same file, it provably cannot, and EVERY replay would fall through to the
+"conflicted and then gone" branch. Do not tidy those two statements into a
+shared transaction.
+
+## The resend fence is invisible to every route test
+
+`POST /reports/generate` conflicts on `(created_by, idempotency_key)`, and no
+test under `pnpm test` can show that it works. The route tests in api-server run
+against a recording fake whose select resolves to a per-test array: it renders
+no SQL and enforces no constraint, so "the same key twice made one job row" is
+asserting what the fixture was told to return.
+
+Three instruments, three different questions, and each one is needed:
+
+| Instrument                           | Question                                                                              |
+| ------------------------------------ | ------------------------------------------------------------------------------------- |
+| `reports-idempotency.test.ts`        | what the route DOES with each answer the database can give it                         |
+| `reports-idempotency-sql.test.ts`    | whether the rendered conflict target names both columns, and is not a bare do-nothing |
+| `scripts/idempotency-fence-gate.mjs` | whether the constraint EXISTS on the migrated schema and behaves                      |
+
+The dangerous mutant is the middle one. A bare `.onConflictDoNothing()` with no
+target swallows conflicts on every constraint including the primary key, so an
+ordinary insert that collides on anything returns zero rows and falls into the
+replay branch. It renders as `on conflict do nothing`, which is why that test
+asserts the absence of that exact spelling rather than only the presence of the
+right one.
+
+Related trap, already paid for once: the recording fakes list the builder
+methods they understand. A route that calls a method the chain does not have
+throws into the route's catch and answers **500**, and the file then reads as
+proof that the upload was rejected. Adding a builder call to a route means
+adding it to those lists.

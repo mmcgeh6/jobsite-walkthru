@@ -1,0 +1,80 @@
+import { describe, it, expect } from "vitest";
+import {
+  isValidIdempotencyKey,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+} from "./idempotency-key";
+
+describe("isValidIdempotencyKey", () => {
+  it("accepts what the client actually mints", () => {
+    // The shape of crypto.randomUUID, which is the only producer in the app.
+    expect(isValidIdempotencyKey("3f2504e0-4f89-11d3-9a0c-0305e82c3301")).toBe(
+      true,
+    );
+    // And the fallback shape, for a jsdom or plain-http environment.
+    expect(isValidIdempotencyKey("km4x9q2abc123def4")).toBe(true);
+  });
+
+  it("is a positive control as well as a rule", () => {
+    // Nearly every assertion in this file expects `false`. A predicate that
+    // returned `false` unconditionally, which is one bad edit away, would
+    // satisfy all of them and refuse every upload in the product.
+    expect(isValidIdempotencyKey("k")).toBe(true);
+    expect(isValidIdempotencyKey("A-Z_a-z0-9")).toBe(true);
+  });
+
+  it("refuses an empty key rather than storing one", () => {
+    // A field sent with no value arrives as "". Accepting it would put an empty
+    // string in the column, where it is a perfectly good key that every other
+    // empty submission from the same person also matches: one PM's second
+    // walkthrough would answer with their first.
+    expect(isValidIdempotencyKey("")).toBe(false);
+  });
+
+  it("refuses surrounding whitespace instead of trimming it", () => {
+    // This is the canonicalisation decision, asserted rather than described. If
+    // " k " were trimmed to "k" then two spellings would both be valid, and
+    // whether they collided would depend on which one reached the INSERT.
+    expect(isValidIdempotencyKey(" k ")).toBe(false);
+    expect(isValidIdempotencyKey("k k")).toBe(false);
+    expect(isValidIdempotencyKey("\tk")).toBe(false);
+    expect(isValidIdempotencyKey("k\n")).toBe(false);
+  });
+
+  it("refuses the control characters Postgres will not store", () => {
+    // A NUL reaching the INSERT raises AFTER the whole upload has been received
+    // and written to the disk, so the PM pays the entire transfer to learn
+    // nothing useful. Escapes rather than literal bytes, so the test still says
+    // what it tests when someone reads it.
+    expect(isValidIdempotencyKey("k\u0000k")).toBe(false);
+    expect(isValidIdempotencyKey("\u0001")).toBe(false);
+    expect(isValidIdempotencyKey("k\u007f")).toBe(false);
+  });
+
+  it("refuses characters that are merely outside the class", () => {
+    expect(isValidIdempotencyKey("k.k")).toBe(false);
+    expect(isValidIdempotencyKey("k/k")).toBe(false);
+    expect(isValidIdempotencyKey("ké")).toBe(false);
+  });
+
+  it("bounds the length, and the boundary is inclusive", () => {
+    // BOTH SIDES of the boundary, because an off-by-one here is invisible: a
+    // `<` where a `<=` belongs still passes every test that only checks a short
+    // key and a wildly long one.
+    expect(isValidIdempotencyKey("a".repeat(MAX_IDEMPOTENCY_KEY_LENGTH))).toBe(
+      true,
+    );
+    expect(
+      isValidIdempotencyKey("a".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1)),
+    ).toBe(false);
+  });
+
+  it("stays well under the multipart field ceiling", () => {
+    // busboy TRUNCATES a field value past `fieldSize` rather than raising, and
+    // multer does not surface `valueTruncated`. If this bound ever passed that
+    // ceiling, two different long keys would arrive as one identical truncated
+    // value and silently become the same key: one PM's walkthrough answering
+    // with another of their own. `reports.ts` sets fieldSize to 4096 on the
+    // generate route.
+    expect(MAX_IDEMPOTENCY_KEY_LENGTH).toBeLessThan(4096);
+  });
+});

@@ -84,6 +84,7 @@ only in the gotchas below.
 | `node artifacts/api-server/scripts/projects-live-harness.mjs`     | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below**                                                                                                   | `PGLITE_PATH` + `PGLITE_SOCKET_PATH`                | `2`                     |
 | `node artifacts/api-server/scripts/frame-strip-ffmpeg-gate.mjs`   | The alternate-frame extraction against a REAL ffmpeg, counting the files it wrote                                                                                                      | a runnable ffmpeg, see below                        | `2`                     |
 | `node artifacts/api-server/scripts/credential-fence-gate.mjs`     | That a session stops working the moment the password it was minted under changes, and that a reset grant is single use and expires, against a real engine with every migration applied | `PGLITE_PATH`                                       | `2`                     |
+| `node artifacts/api-server/scripts/idempotency-fence-gate.mjs`    | That resending a walkthrough cannot queue a second report: the unique constraint exists on the migrated schema, covers BOTH columns, and exempts a null key                            | `PGLITE_PATH`                                       | `2`                     |
 
 **The projects harness is DIAGNOSTIC, not a gate, and it is flaky on purpose
 rather than by accident.** Ten consecutive runs on an idle machine: seven

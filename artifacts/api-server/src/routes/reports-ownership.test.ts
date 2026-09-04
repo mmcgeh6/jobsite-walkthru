@@ -178,6 +178,10 @@ vi.mock("@workspace/db", async () => {
     "set",
     "update",
     "insert",
+    // See the note in reports-video-upload-gate.test.ts: the generate route's
+    // insert carries the resend fence, and a chain that does not know the
+    // method turns every accepted upload into a 500.
+    "onConflictDoNothing",
   ];
 
   // Two chains, not one. `prefix` is what distinguishes them on the tape: the
@@ -465,7 +469,10 @@ describe("POST /generate, the project is mandatory", () => {
       .field("new_project_name", "Perry's - Cypress Wood");
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/at most once/);
+    // The refusal is written as a sentence a project manager can act on, not as
+    // a description of the form fields: `upload-failure-panel.tsx` renders this
+    // string verbatim on a phone in daylight.
+    expect(res.body.error).toMatch(/remove the video and choose it again/i);
     expect(analyzeVideo).not.toHaveBeenCalled();
   });
 

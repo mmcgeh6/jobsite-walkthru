@@ -1,0 +1,256 @@
+import { describe, it, expect } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Home } from "./home";
+import {
+  renderWithClient,
+  stubFetch,
+  stubXhr,
+  jsonResponse,
+  type FetchStub,
+  type XhrStub,
+} from "@/test/utils";
+
+/**
+ * What a project manager SEES when the resend fence does its job.
+ *
+ * The fence itself is a database constraint and is proved elsewhere: the route
+ * branching in `reports-idempotency.test.ts`, the rendered conflict target in
+ * `reports-idempotency-sql.test.ts`, the constraint against a real engine in
+ * `scripts/idempotency-fence-gate.mjs`. None of those is the product.
+ *
+ * The product is this: the panel has just told the PM twice, in bold, that a
+ * second report might reach the general contractor. If the answer to their
+ * resend looks identical to a fresh upload, they believe the duplicate
+ * happened, and they go hunting through Uploads or ring the contractor to
+ * apologise. That is the cost this card exists to remove, and it is entirely in
+ * what these screens say.
+ *
+ * Driven through the XHR double, because the walkthrough upload is the one
+ * request in the product that does not use `fetch`.
+ */
+
+const CURRENT_USER = { id: 3, email: "pm@texasmetal.test", name: "Dana Cruz" };
+
+function stubAll(): FetchStub {
+  return stubFetch((url) => {
+    if (url.startsWith("/api/auth/me"))
+      return jsonResponse({ user: CURRENT_USER });
+    if (url.startsWith("/api/projects"))
+      return jsonResponse([
+        { id: 4, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+        { id: 9, name: "Baytown Shell", created_at: "2026-07-02" },
+      ]);
+    if (url.startsWith("/api/reports/owners"))
+      return jsonResponse({ owners: [], has_unowned: false });
+    if (url.startsWith("/api/reports/stats"))
+      return jsonResponse({ total: 0, ready: 0, needs_attention: 0 });
+    return jsonResponse([]);
+  });
+}
+
+const videoFile = (name = "walkthrough.mp4") =>
+  new File([new Uint8Array(64)], name, { type: "video/mp4" });
+
+const fileInput = (): HTMLInputElement => {
+  const el = document.querySelector('input[type="file"]');
+  if (!el) throw new Error("no file input rendered");
+  return el as HTMLInputElement;
+};
+
+const generateButton = () =>
+  screen.getByRole("button", { name: /generate report|uploading|finishing/i });
+
+async function startUpload(
+  user: ReturnType<typeof userEvent.setup>,
+  { project = /Cypress Wood/i } = {},
+) {
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: /choose or drag a video here/i }),
+    ).toBeTruthy(),
+  );
+  await user.upload(fileInput(), videoFile());
+  await screen.findByText("walkthrough.mp4");
+  const picker = document.querySelector("#project-picker");
+  if (!picker) throw new Error("no project picker rendered");
+  await user.click(picker);
+  await user.click(await screen.findByRole("option", { name: project }));
+  await user.click(generateButton());
+}
+
+async function firstRequest(xhr: XhrStub) {
+  await waitFor(() => expect(xhr.instances.length).toBeGreaterThan(0));
+  return xhr.last();
+}
+
+/**
+ * The key the client actually put on the wire for request `n`.
+ *
+ * Read off the double's own recorded form rather than off a FormData, because
+ * the stub reads the body eagerly at `send` for the same reason `stubFetch`
+ * does: the component is free to reuse or mutate the object afterwards.
+ */
+function sentKey(xhr: XhrStub, n: number): string | null {
+  const value = xhr.instances[n]?.form?.idempotency_key;
+  return typeof value === "string" ? value : null;
+}
+
+describe("the key the client sends", () => {
+  it("is sent at all, which nothing else on this screen would notice", async () => {
+    // A POSITIVE CONTROL for every assertion below. If the client stopped
+    // appending the field, the server would fence nothing, and each of the
+    // "same key" comparisons below would compare null against null and pass.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    await firstRequest(xhr);
+
+    expect(sentKey(xhr, 0)).toMatch(/^[A-Za-z0-9_-]+$/);
+  });
+
+  it("is the SAME key when the identical send is retried", async () => {
+    // This is the fence working. A different key on the retry means the server
+    // sees an unrelated submission and queues a second report.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+
+    const first = await firstRequest(xhr);
+    first.uploadComplete();
+    first.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    await user.click(screen.getByRole("button", { name: /send it again/i }));
+    await user.click(
+      screen.getByRole("button", { name: /yes, send it again/i }),
+    );
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+
+    expect(sentKey(xhr, 1)).toBe(sentKey(xhr, 0));
+  });
+
+  it("is a NEW key when the jobsite was corrected first", async () => {
+    // The other half, and the one that matters more. A PM who notices the wrong
+    // jobsite after a failure and fixes it must get the site they can see.
+    // Reusing the key here would return the job filed against the OLD site and
+    // throw the correction away silently.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+
+    const first = await firstRequest(xhr);
+    first.uploadComplete();
+    first.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: /Baytown/i }));
+
+    await user.click(screen.getByRole("button", { name: /send it again/i }));
+    await user.click(
+      screen.getByRole("button", { name: /yes, send it again/i }),
+    );
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+
+    expect(sentKey(xhr, 1)).not.toBe(sentKey(xhr, 0));
+  });
+});
+
+describe("what the screen says about a replay", () => {
+  async function replayAnswering(status: string) {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadComplete();
+    req.respond(202, { job_id: 55, status, duplicate: true });
+    return screen.findByTestId("upload-duplicate");
+  }
+
+  it("says the walkthrough was already received, not that one was queued", async () => {
+    // The alarm's resolution. Without it the PM reads "Upload received,
+    // building the report now" after being warned twice about a duplicate, and
+    // concludes there are two.
+    const panel = await replayAnswering("queued");
+    expect(panel).toHaveTextContent(/already received/i);
+    expect(panel).toHaveTextContent(/no second report/i);
+    // And the fresh-upload line must NOT be the thing on screen.
+    expect(screen.queryByTestId("upload-accepted")).toBeNull();
+  });
+
+  it("points a finished walkthrough at Recent Inspections, never at Uploads", async () => {
+    // THE LIKELIEST REPLAY OUTCOME, because a replay happens minutes after the
+    // original. `JobStatusPanel` drops succeeded jobs and renders nothing when
+    // its list is empty, so "see Uploads below" sends the PM to stare at blank
+    // space for a report that has been in Recent Inspections the whole time.
+    const panel = await replayAnswering("succeeded");
+    expect(panel).toHaveTextContent(/already done/i);
+    expect(panel).toHaveTextContent(/recent inspections/i);
+    expect(panel).not.toHaveTextContent(/building/i);
+  });
+
+  it("points a failed walkthrough at Try again, so nobody waits for nothing", async () => {
+    const panel = await replayAnswering("failed");
+    expect(panel).toHaveTextContent(/earlier attempt failed/i);
+    expect(panel).toHaveTextContent(/try again/i);
+    expect(panel).not.toHaveTextContent(/building/i);
+  });
+
+  it("still says a FRESH upload is building, which is the control", async () => {
+    // Without this the three assertions above are satisfied by a screen that
+    // says "already received" to everyone, including the PM whose walkthrough
+    // really was just queued.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadComplete();
+    req.respond(202, { job_id: 91, status: "queued", duplicate: false });
+
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /the report is building/i,
+    );
+    expect(screen.queryByTestId("upload-duplicate")).toBeNull();
+  });
+});
+
+describe("when the key is already filed against another jobsite", () => {
+  it("names that jobsite and does not offer to send the video again", async () => {
+    // A 409 rendered as an ordinary refusal offers Try Again, which re-sends
+    // the whole body to earn the same 409: a loop at full transfer cost with no
+    // exit rendered on the screen.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadComplete();
+    req.respond(409, {
+      error:
+        "This walkthrough was already sent to Baytown Shell. To send it to a different jobsite, remove the video and choose it again.",
+    });
+
+    const panel = await screen.findByTestId("upload-failure");
+    expect(panel).toHaveTextContent(/Baytown Shell/);
+    expect(
+      screen.queryByRole("button", { name: /try again|send it again/i }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /choose video again/i }),
+    ).toBeTruthy();
+  });
+});

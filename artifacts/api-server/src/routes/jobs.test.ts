@@ -517,6 +517,14 @@ describe("POST /:jobId/retry", () => {
     expect(inserts[0].originalFilename).toBe("walk.mov");
     expect(inserts[0].mimeType).toBe("video/quicktime");
     expect(inserts[0].projectId).toBe(11);
+    // THE REPLACEMENT ROW CARRIES NO IDEMPOTENCY KEY, and this is load-bearing
+    // in both directions. A deliberate retry is a new submission rather than a
+    // replay of the lost one, so inheriting the key would be wrong. And because
+    // this insert enumerates its columns, a future "copy every column from the
+    // old row" tidy-up would hand the replacement the key of the row it
+    // replaces, collide with it on UNIQUE (created_by, idempotency_key), and
+    // make EVERY retry fail. Nothing else in the suite would say why.
+    expect(inserts[0].idempotencyKey).toBeUndefined();
     expect(inserts[0].createdBy).toBe(3);
 
     // THE FENCE. A second link to the same bytes, taken before any write, so a
