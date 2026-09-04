@@ -1,4 +1,5 @@
 import * as Sentry from "@sentry/react";
+import type { UploadFailure } from "./use-walkthrough-upload";
 
 /**
  * Browser error monitoring (Sentry, ClickUp 86bba0335; scrub contract v2,
@@ -660,8 +661,20 @@ export function initSentry(): boolean {
  */
 export type UploadOutcome = {
   outcome: "succeeded" | "failed";
-  /** The `UploadFailure` discriminant. The failure MESSAGE never appears here. */
-  failure?: string;
+  /**
+   * The `UploadFailure` discriminant, as a CLOSED union rather than a string.
+   *
+   * Two of those kinds carry a sentence from the server and one of those
+   * sentences names the jobsite, so "only the kind reaches a tag" is the rule
+   * that keeps client data out of the one event section with the weakest
+   * backstop. As a `string` that rule lived at one call site and in a test; as
+   * a union the compiler refuses the mistake, which is the same reason the tag
+   * scrub exists rather than a docblock saying tags are safe.
+   *
+   * The import is type-only, so it is erased and no runtime cycle is created
+   * with the hook that owns the type.
+   */
+  failure?: UploadFailure["kind"];
   /** Present when the server answered at all. */
   status?: number;
   /** Successes only: the server replayed a report this key had already made. */

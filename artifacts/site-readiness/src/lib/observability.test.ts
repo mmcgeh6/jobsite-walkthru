@@ -454,7 +454,7 @@ describe("reportUploadOutcome", () => {
 
   const FAILED = {
     outcome: "failed" as const,
-    failure: "receipt-unknown",
+    failure: "receipt-unknown" as const,
     bytesSent: 500,
     bytesTotal: 500,
     percent: 100,
@@ -504,7 +504,7 @@ describe("reportUploadOutcome", () => {
     // `tags`, so this rule has no backstop anywhere else.
     reportUploadOutcome({
       ...FAILED,
-      failure: "jobsite-conflict",
+      failure: "jobsite-conflict" as const,
       status: 409,
     });
     expect(lastContext().tags).toEqual({
@@ -528,6 +528,21 @@ describe("reportUploadOutcome", () => {
       bodyFullySent: true,
     });
     expect(lastContext().tags?.["upload.duplicate"]).toBe("true");
+  });
+
+  it("refuses a failure value that is not one of the kinds", () => {
+    // A TYPE assertion, and it is enforced rather than decorative: every test
+    // file in this package is inside the typecheck program, so `pnpm run
+    // typecheck` fails if this line ever compiles. That is what turns "only the
+    // discriminant reaches a tag" from a rule somebody has to remember into one
+    // the compiler keeps, which matters because two of the kinds carry a server
+    // sentence and one of those names the jobsite.
+    reportUploadOutcome({
+      ...FAILED,
+      // @ts-expect-error a server sentence is not a failure kind
+      failure: "This walkthrough was already sent to Baytown Shell.",
+    });
+    expect(sentryMock.captureMessage).toHaveBeenCalled();
   });
 
   it("swallows a monitoring failure instead of failing the upload", () => {

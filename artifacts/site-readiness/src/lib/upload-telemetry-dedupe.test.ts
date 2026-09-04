@@ -81,7 +81,7 @@ function payloads(recorded: Recorded): Record<string, unknown>[] {
 
 const OUTCOME = {
   outcome: "failed" as const,
-  failure: "incomplete",
+  failure: "incomplete" as const,
   bytesSent: 6200,
   bytesTotal: 10000,
   percent: 62,
