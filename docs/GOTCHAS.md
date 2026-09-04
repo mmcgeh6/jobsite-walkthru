@@ -1668,3 +1668,170 @@ no modification time, Chrome substitutes the current time, every re-pick of one
 video mints a new key, and the fence is inert on exactly the Remove File and
 choose again recovery it was built for. One run on a real handset settles it;
 nothing in the code can.
+
+## The upload counter is parameterized, and that is what keeps it counting
+
+`reportUploadOutcome` in `artifacts/site-readiness/src/lib/observability.ts` is
+the product's only instrument for the walkthrough upload. It exists because
+`report_jobs` gets a row only after the video is stored, so an upload that fails
+leaves no trace in any table, log or screen.
+
+It sends its message through `Sentry.parameterize`, and that is load bearing
+rather than stylistic. Sentry's browser defaults include the Dedupe integration
+and `initSentry` passes no `integrations`, so Dedupe is on in production. It
+drops an event whose `message`, `fingerprint` and stack frames match the
+previously KEPT event, and it reads neither tags nor extra, which is exactly the
+shape of a counter with a constant message and the varying data beside it. Its
+`previousEvent` only advances on a keep, so a RUN of identical outcomes ships
+one: three retries of a single failing upload would count as one failure, in the
+direction that makes the product look healthier than it is.
+
+`_isSameMessageEvent` returns false the moment both events lack `event.message`,
+and a parameterized string populates `logentry` instead, so these events are
+never candidates. A per-event fingerprint would also work and would scatter every
+upload into an issue of its own. Dropping Dedupe would weaken the error stream to
+fix a counter.
+
+**Two tests hold this up and neither is sufficient alone.**
+`lib/upload-telemetry-dedupe.test.ts` runs a REAL Sentry client with a recording
+transport and proves a parameterized message survives the real integration; it
+carries a positive control that an unparameterized twin IS dropped, because
+otherwise it would pass just as well against a chain with no Dedupe in it. And
+`observability.test.ts` asserts `initSentry` ships no `integrations` override,
+which is what puts Dedupe in the production chain at all. Pinning an explicit
+integration list would make the first test true and irrelevant at the same time.
+
+A spy on `captureMessage` proves none of this: it sees every call and passes
+against the version that shipped one event in three.
+
+## What the upload numbers do and do not support
+
+The instrument answers how long uploads take, how far they get, and which
+failures happen. It does **not** answer an attempt failure rate, and a reader
+deciding whether to build resumable uploads off a ratio would be reading
+something that is not there.
+
+Both sides are incomplete, in different ways. A failure that kills the tab, the
+browser closing, the phone dying, sends nothing, so the failure count is a floor.
+A deliberate Stop is excluded by design, because counting it would make the
+number a measure of how often somebody changed their mind. So the ratio can move
+without either real quantity moving.
+
+Two things were done to stop it being worse than that. The emission sits OUTSIDE
+the hook's attempt fence, deliberately, so a success that lands after the person
+picked a different video is still counted: the fence exists to stop a stale
+attempt painting the screen, and telemetry paints nothing. And `duplicate` rides
+on the success event, so a resend that replayed an existing report is not
+counted as a second walkthrough.
+
+`elapsed_ms` and `body_sent_ms` are separate on purpose. One timer from start to
+settle spans the transfer AND the server storing several hundred megabytes, so
+a slow API reads as a slow jobsite link, which inverts the diagnosis the
+instrument exists to support. `body_sent_ms` is stamped at the transport's
+`finishing` transition; without the split there is no throughput figure at all.
+
+`bytes_sent` is recorded from the `finishing` sample as well as the `sending`
+ones, because a browser is not obliged to deliver a progress sample at
+`loaded === total`; reading only the last `sending` sample reports a fully sent
+body as a short one. It is NULL rather than 0 when the transport delivered no
+sample at all, which a successful upload can do: a hard zero on a fully sent
+body contradicts `body_fully_sent` on the same event and would be averaged in as
+though it had been measured. This repo already has a documented environment that
+emits zero progress events, which is why `/lab/upload` exists.
+
+## Upload metrics belong to the attempt, never to the hook
+
+`use-walkthrough-upload.ts` carries the byte counts, the clock and
+`bodyFullySent` on the mutation's own variables (`UploadAttempt`), not in refs on
+the hook. A ref is one slot written by whichever attempt ran most recently, and
+React Query genuinely delivers a superseded attempt's callbacks: an attempt that
+failed at 62% followed by one refused before any progress event would report the
+first attempt's 6200 bytes for a request that sent nothing.
+
+That also fixed the fence itself. It used to compare `inFlightAttemptRef`, a
+slot, against `attemptRef`, a counter, so after a stop and a restart a stale
+callback could pass the fence and paint `stopped` over a live upload. The attempt
+id now travels with the mutation that owns it, and the id is allocated in
+`start()` rather than re-read inside `mutationFn`, which React Query may run a
+tick later.
+
+`home-upload-telemetry.test.tsx` pins the cross-attempt case directly: a failure
+at 62%, then a 401 with no progress, asserting the second event reports zero.
+
+## An upload is judged by its type label, and by its file name
+
+**An upload is judged by its type label, and by its FILE NAME when the phone
+supplied no label.** One rule in `lib/video-upload`, read by three places that
+must agree: the picker gate in `home.tsx`, the multer `fileFilter` in
+`reports.ts`, and `resolveVideoMimeType`, which reads the name to decide what
+the analysis is told the file is. Two consequences that are invisible from any
+one of them. `report_jobs.original_filename` is NOT cosmetic any more:
+truncating or normalising that column changes what is declared to Gemini for a
+file whose phone labelled nothing. And `VIDEO_EXTENSION_MIME_TYPES` must stay a
+subset of `SUPPORTED_VIDEO_MIME_TYPES`, which lives in a different package;
+`video-upload.test.ts` fails if it drifts, and that closure is what keeps
+`.mkv` out rather than mapped to a container it is not.
+
+**Size is judged separately from that rule, and the comparison is `>=`.** [Full entry](#size-is-judged-separately-from-type)
+
+**The `accept` attribute half is UNVERIFIED on Android** and is written up in
+that module: the wildcard is first so the attribute can never be narrower than
+before, but whether the extension tokens make an unlabelled file selectable in
+the picker needs one run on a real handset.
+
+## The breadcrumb scrub truncates rather than parses, and that is deliberate
+
+`stripAttributeValues` in `artifacts/site-readiness/src/lib/observability.ts`
+removes attribute VALUES from the CSS selector Sentry uses as a DOM breadcrumb's
+message. It exists because the file picker puts the walkthrough filename in a
+`title` so the truncated label has a tooltip, and every event this app sends
+carries its breadcrumb ring, so a click on the file card put the filename in
+Sentry through a path with nothing to do with the upload.
+
+**The first version was a regex and it was wrong in two ways, both measured
+rather than argued.**
+
+It leaked. The SDK writes `[name="value"]` with NO escaping, so a value holding
+a quote makes the string genuinely ambiguous: there is no parse that separates
+the closing delimiter from a character somebody typed. Real shapes that got
+through: a person's name and email in one `title` came back with the email still
+attached, and `p[title="take "2" [final].mov"]` came back as `p[title].mov"]`.
+
+And it was quadratic, on the browser MAIN thread, inside `beforeBreadcrumb`,
+which this module's header records the SDK as feeding untruncated. Measured:
+3.85s at 192k characters and 30.8s at 262k. That is the same defect class, the
+same code position, and within one percent of the same wall time as the v1
+incident the module header already describes. The scan that replaced it is 2.4ms
+at 262k and 4.4ms at 512k.
+
+The cost is paid more than once per breadcrumb, which is what makes linear time
+non negotiable here: the scrub runs at capture through `beforeBreadcrumb` AND
+again over every retained breadcrumb when an event is sent, and nothing sets
+`maxBreadcrumbs`, so the SDK's default ring of 100 applies. One hostile
+breadcrumb would re-pay the cost on every event sent while it sat in that ring.
+
+**So it truncates.** Everything up to the first quoted attribute value survives,
+including the tag, the id, the classes and any valueless attribute; from the
+first value onward the message is dropped. A click trail is worth less than a
+guarantee.
+
+Two things about it that look like details and are not:
+
+- **An unquoted `=` inside brackets is left alone**, because the SDK always
+  writes `="`, so an unquoted one is a Tailwind arbitrary value inside a class
+  token. This app has twenty of them, including on the upload dropzone, and
+  truncating there would chop the trail on ordinary elements for no safety.
+- **The `#id` and `.class` tokens are not scrubbed at all.** Nothing leaks today
+  because the dynamic ids are `useId()` output and the classes are Tailwind, but
+  a single `id={`report-${report.id}`}` would reopen the channel silently, with
+  the fix and all its tests still green.
+
+`event.tags` now has a scrub step of its own. It had none, which was fine while
+nothing set tags and stopped being fine when the upload telemetry did.
+
+**What the scrub does NOT cover, and should be known before trusting it:**
+`stripUrl` removes a query string and keeps the PATH, and this app's ids live in
+paths (`/reports/:id`). Those travel in xhr and navigation breadcrumbs and in
+`event.request.url`. Before the upload telemetry, Sentry fired only on an error;
+an event per upload attempt makes that routine. Narrowing id-shaped path
+segments is its own piece of work.

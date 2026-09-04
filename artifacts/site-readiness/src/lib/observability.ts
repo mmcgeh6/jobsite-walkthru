@@ -1,4 +1,5 @@
 import * as Sentry from "@sentry/react";
+import type { UploadFailure } from "./use-walkthrough-upload";
 
 /**
  * Browser error monitoring (Sentry, ClickUp 86bba0335; scrub contract v2,
@@ -239,6 +240,89 @@ function scrubTraceContext(event: Sentry.Event): void {
   scrubUrlData(data);
 }
 
+// A ui.click or ui.input breadcrumb's message is a CSS selector the SDK builds
+// from the element, and it INCLUDES attribute values: clicking the file card
+// records `p[title="whatever-the-pm-filmed.mp4"]`, because the picker puts the
+// filename in a `title` for the truncated label. Attribute values are wherever a
+// component happened to bind user data, so the value dies and the attribute NAME
+// survives, which is the half that helps somebody read the trail. Found by
+// review, reproduced against a real client rather than argued: the breadcrumb
+// came back carrying the filename, and every event this app sends carries its
+// breadcrumbs, so the upload telemetry's promise not to name a file was false
+// through a path that has nothing to do with the upload.
+//
+// IT TRUNCATES RATHER THAN PARSES, and both halves of that were learned the
+// expensive way from the regex this replaced.
+//
+// The SDK writes `[${name}="${value}"]` with NO escaping of the value, so a
+// value containing a quote makes the string genuinely ambiguous: there is no
+// parse that can tell the closing delimiter from a character somebody typed.
+// The regex tried, and leaked the tail. Measured on the real thing:
+// `p[title="take "2" [final].mov"]` came back as `p[title].mov"]`, and a
+// person's name and email in one `title` came back with the email still on the
+// end. A click trail is worth less than a guarantee, so the first attribute
+// VALUE ends the message: everything from there on is dropped.
+//
+// And it is a single forward scan, because the regex's `[^\]]*` fallback
+// backtracked over every unclosed `[` and put quadratic work on the browser
+// MAIN thread, inside `beforeBreadcrumb`, on input this module's own header
+// records the SDK as feeding untruncated. Measured before the rewrite: 3.85s at
+// 192k characters and 30.8s at 262k, which is the same defect, in the same
+// function position, and within one percent of the same wall time as the v1
+// incident the header describes. The scan is 2.4ms at 262k and 4.4ms at 512k.
+//
+// The cost is paid more than once per breadcrumb, which is what makes linearity
+// non negotiable here rather than tidy: this runs at capture through
+// `beforeBreadcrumb` AND again over every retained breadcrumb when an event is
+// sent, and no `maxBreadcrumbs` is set, so the SDK's default ring of 100
+// applies. One hostile breadcrumb would re-pay the whole cost on every event
+// sent while it sat in that ring. Phone CPUs are several times slower than the
+// machine those numbers came from, so they are a floor.
+//
+// Attributes with no value (`[disabled]`, `[data-state]`) carry nothing a
+// component bound, so they survive intact and so does everything before the
+// first valued one.
+export function stripAttributeValues(text: string): string {
+  const open = text.indexOf("[");
+  if (open === -1) return text;
+
+  let out = "";
+  let cursor = 0;
+  let i = open;
+  const n = text.length;
+
+  while (i !== -1 && i < n) {
+    // Bounded forward scan for this bracket's end or its `=`. Every character
+    // is visited once across the whole loop: `i` only ever moves forward.
+    let j = i + 1;
+    while (j < n && text[j] !== "]" && text[j] !== "=") j += 1;
+
+    if (j >= n) break;
+    if (text[j] === "]") {
+      // A valueless attribute. Keep it whole and carry on after it.
+      i = text.indexOf("[", j + 1);
+      continue;
+    }
+
+    // `[name=` with no quote after it is NOT an attribute value. The SDK always
+    // writes `[${name}="${value}"]`, so an unquoted one is a Tailwind arbitrary
+    // value inside a class token (`data-[state=open]:animate-accordion-down`,
+    // and this app has twenty of them, including on the upload dropzone).
+    // Truncating there would chop the trail on ordinary elements for no safety.
+    if (text[j + 1] !== '"') {
+      i = text.indexOf("[", j + 1);
+      continue;
+    }
+
+    // A quoted value starts here, and from here the string is ambiguous.
+    out = text.slice(cursor, i + 1) + text.slice(i + 1, j) + "]";
+    cursor = -1;
+    break;
+  }
+
+  return cursor === -1 ? out : text;
+}
+
 function scrubBreadcrumbInner(
   breadcrumb: Sentry.Breadcrumb,
 ): Sentry.Breadcrumb {
@@ -253,7 +337,9 @@ function scrubBreadcrumbInner(
     scrubUrlData(data);
   }
   if (typeof breadcrumb.message === "string") {
-    breadcrumb.message = stripUrlsInText(breadcrumb.message);
+    breadcrumb.message = stripAttributeValues(
+      stripUrlsInText(breadcrumb.message),
+    );
   }
   return breadcrumb;
 }
@@ -284,6 +370,13 @@ type ScrubStep = [
   step: (event: Sentry.Event) => void,
   drop: (event: Sentry.Event) => void,
 ];
+
+/**
+ * Tag values are meant to be short, low cardinality labels. A long one is a
+ * sentence somebody put where a label goes, which is the shape client data
+ * arrives in.
+ */
+const TAG_VALUE_MAX = 64;
 
 const EVENT_SCRUB_STEPS: ScrubStep[] = [
   [
@@ -359,6 +452,26 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
       }
     },
     (event) => delete (event as Record<string, unknown>)["logentry"],
+  ],
+  [
+    // Tags were the one section with no scrubber at all, which was fine while
+    // nothing set them and stopped being fine the moment the upload telemetry
+    // did. The values it writes are safe by construction, a bounded failure
+    // discriminant and a status, but "safe by construction" is a property of
+    // one call site and this is the section with no backstop under it. Two
+    // `UploadFailure` kinds carry a server sentence and one of those names the
+    // jobsite, so a single careless line is all it would take.
+    "tags",
+    (event) => {
+      if (event.tags && typeof event.tags === "object") {
+        for (const [key, value] of Object.entries(event.tags)) {
+          if (typeof value === "string") {
+            event.tags[key] = stripUrlsInText(value).slice(0, TAG_VALUE_MAX);
+          }
+        }
+      }
+    },
+    (event) => delete event.tags,
   ],
   [
     "extra",
@@ -530,5 +643,133 @@ export function initSentry(): boolean {
   } catch (err) {
     console.warn("monitoring: Sentry init failed, continuing without it", err);
     return false;
+  }
+}
+
+/**
+ * What one walkthrough upload attempt did.
+ *
+ * `bytesTotal` is the whole multipart body as the transport counted it, and it
+ * is null when the transport could not say. The video's own `File.size` is
+ * deliberately never substituted: two different units under one field name is a
+ * worse number than a missing one.
+ *
+ * `bodySentMs` is null when the body never finished leaving the device, and it
+ * is what separates a slow link from a slow server. `elapsedMs` alone cannot:
+ * it spans the transfer AND the server storing several hundred megabytes, so on
+ * its own a slow API reads as a slow jobsite connection.
+ */
+export type UploadOutcome = {
+  outcome: "succeeded" | "failed";
+  /**
+   * The `UploadFailure` discriminant, as a CLOSED union rather than a string.
+   *
+   * Two of those kinds carry a sentence from the server and one of those
+   * sentences names the jobsite, so "only the kind reaches a tag" is the rule
+   * that keeps client data out of the one event section with the weakest
+   * backstop. As a `string` that rule lived at one call site and in a test; as
+   * a union the compiler refuses the mistake, which is the same reason the tag
+   * scrub exists rather than a docblock saying tags are safe.
+   *
+   * The import is type-only, so it is erased and no runtime cycle is created
+   * with the hook that owns the type.
+   */
+  failure?: UploadFailure["kind"];
+  /** Present when the server answered at all. */
+  status?: number;
+  /** Successes only: the server replayed a report this key had already made. */
+  duplicate?: boolean;
+  /**
+   * Null when the transport delivered no progress sample at all, which a
+   * successful upload can do: reporting a hard 0 for "could not say" drags
+   * every average toward zero and contradicts `bodyFullySent` on the same
+   * event. Measured in this repo's own harness, and the reason `/lab/upload`
+   * exists is a real environment that emits zero progress events.
+   */
+  bytesSent: number | null;
+  bytesTotal: number | null;
+  percent: number | null;
+  elapsedMs: number;
+  bodySentMs: number | null;
+  bodyFullySent: boolean;
+};
+
+/**
+ * The upload's only instrument.
+ *
+ * WHY THIS EXISTS. `report_jobs` gets a row only after the video is stored, so
+ * an upload that fails leaves no trace in any table, log or screen. Nothing in
+ * the product could say how often an upload fails, how far it got, or how long a
+ * jobsite link takes, and two other decisions are parked on that missing number.
+ *
+ * WHY THE MESSAGE IS PARAMETERIZED, which is the load bearing line in this
+ * function. Sentry's browser defaults include the Dedupe integration and this
+ * module passes no `integrations`, so it is on. Dedupe drops an event whose
+ * `message`, `fingerprint` and stack frames match the previously KEPT event, and
+ * it reads neither tags nor extra, which is exactly the shape a counter with a
+ * constant message has. `previousEvent` only advances on a keep, so a run of
+ * identical outcomes ships ONE: three retries of one failing upload would count
+ * as one failure, in the direction that makes the product look healthier than it
+ * is. `_isSameMessageEvent` returns false the moment both events lack
+ * `event.message`, and a parameterized string populates `logentry` instead, so
+ * these events are never candidates. A per-event fingerprint would also work and
+ * would scatter every upload into an issue of its own; dropping Dedupe would
+ * weaken the error stream to fix a counter. `upload-telemetry-dedupe.test.ts`
+ * drives the REAL integration and fails if this stops holding, because a spy on
+ * `captureMessage` passes against the broken version.
+ *
+ * WHAT IT CARRIES, AND WHAT IT MUST NEVER CARRY. The tags and the extra below
+ * carry no filename, no jobsite name and no project id. That promise is about
+ * THIS payload, and it is worth being exact, because the envelope around it is
+ * not empty: Sentry attaches the breadcrumb ring and `event.request.url`, and
+ * `stripUrl` removes a query string but keeps the path, so a report or project
+ * id in a route still travels. Before this change Sentry only fired on an
+ * error; an event per upload attempt makes that routine. Narrowing the id-shaped
+ * path segments is its own piece of work and is written up in the gotchas. The filename is the sharp one: `original_filename` is what the
+ * server declares to the analysis for a file the phone did not label, so it is
+ * client data rather than decoration. Two `UploadFailure` kinds carry a server
+ * SENTENCE, and the 409 sentence names the jobsite, so only the discriminant
+ * kind is ever put on a tag. Nothing in the scrub chain reads `tags`, so that
+ * rule has no backstop in the scrubbers and is asserted directly instead.
+ *
+ * These are `info` level events on the error quota, which is the cost of reusing
+ * the sink that is already armed rather than building a second one. One event
+ * per upload attempt, against a product that has produced a single-digit number
+ * of reports to date.
+ *
+ * Safe uninitialized, and never throws: an upload must not fail because
+ * monitoring did.
+ */
+export function reportUploadOutcome(report: UploadOutcome): void {
+  try {
+    Sentry.captureMessage(
+      Sentry.parameterize`walkthrough upload ${report.outcome}`,
+      {
+        level: "info",
+        tags: {
+          "upload.outcome": report.outcome,
+          ...(report.failure === undefined
+            ? {}
+            : { "upload.failure": report.failure }),
+          ...(report.status === undefined
+            ? {}
+            : { "upload.status": String(report.status) }),
+          ...(report.duplicate === undefined
+            ? {}
+            : { "upload.duplicate": String(report.duplicate) }),
+        },
+        extra: {
+          bytes_sent: report.bytesSent,
+          bytes_total: report.bytesTotal,
+          percent: report.percent,
+          elapsed_ms: report.elapsedMs,
+          body_sent_ms: report.bodySentMs,
+          body_fully_sent: report.bodyFullySent,
+        },
+      },
+    );
+  } catch (err) {
+    // A monitoring failure must not change what the upload screen does.
+    console.warn("monitoring: upload outcome capture failed", err);
   }
 }

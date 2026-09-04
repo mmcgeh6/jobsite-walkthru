@@ -6,11 +6,27 @@ import type * as SentryTypes from "@sentry/react";
  * nothing, and it lets the init-wiring tests assert what actually ships. */
 const sentryMock = vi.hoisted(() => ({
   init: vi.fn(),
+  captureMessage: vi.fn(),
+  /**
+   * Enough of the real tag to be driven: it records the template and the
+   * substitutions so a test can read them back. The REAL one's behaviour, that
+   * it leaves `event.message` unset and so escapes Dedupe, cannot be mocked
+   * and is measured against a live client in
+   * `upload-telemetry-dedupe.test.ts`.
+   */
+  parameterize: vi.fn(
+    (strings: TemplateStringsArray, ...values: unknown[]) => ({
+      template: strings.join("%s"),
+      values,
+    }),
+  ),
 }));
 vi.mock("@sentry/react", () => sentryMock);
 
 import {
   initSentry,
+  reportUploadOutcome,
+  stripAttributeValues,
   scrubBreadcrumb,
   scrubEvent,
   scrubTransaction,
@@ -21,6 +37,9 @@ import {
 afterEach(() => {
   vi.unstubAllEnvs();
   sentryMock.init.mockReset();
+  // mockReset, never clearAllMocks: a throwing implementation left behind by
+  // the fail-open test would otherwise poison every test after it.
+  sentryMock.captureMessage.mockReset();
 });
 
 /** Mirrors the API's observability tests — one scrub contract across the
@@ -418,5 +437,289 @@ describe("cross-review fixes", () => {
 describe("empty-host shapes", () => {
   it("scrubs scheme://?query instead of skipping it", () => {
     expect(stripUrlsInText("x https://?token=t y")).toBe("x https:// y");
+  });
+});
+
+describe("reportUploadOutcome", () => {
+  /** The context object `captureMessage` was handed. */
+  function lastContext(): {
+    level?: string;
+    tags?: Record<string, unknown>;
+    extra?: Record<string, unknown>;
+  } {
+    const call = sentryMock.captureMessage.mock.calls.at(-1);
+    if (!call) throw new Error("captureMessage was never called");
+    return call[1] as ReturnType<typeof lastContext>;
+  }
+
+  const FAILED = {
+    outcome: "failed" as const,
+    failure: "receipt-unknown" as const,
+    bytesSent: 500,
+    bytesTotal: 500,
+    percent: 100,
+    elapsedMs: 24000,
+    bodySentMs: 21000,
+    bodyFullySent: true,
+  };
+
+  it("sends the outcome through parameterize, not as a plain string", () => {
+    // The plain string is what Dedupe collapses. This asserts the call SHAPE;
+    // that the shape actually survives the real integration is measured
+    // against a live client in upload-telemetry-dedupe.test.ts.
+    reportUploadOutcome(FAILED);
+    expect(sentryMock.parameterize).toHaveBeenCalled();
+    expect(sentryMock.captureMessage.mock.calls[0]?.[0]).toEqual({
+      template: "walkthrough upload %s",
+      values: ["failed"],
+    });
+  });
+
+  it("carries exactly these extras, at info level", () => {
+    reportUploadOutcome(FAILED);
+    expect(lastContext().level).toBe("info");
+    expect(lastContext().extra).toEqual({
+      bytes_sent: 500,
+      bytes_total: 500,
+      percent: 100,
+      elapsed_ms: 24000,
+      body_sent_ms: 21000,
+      body_fully_sent: true,
+    });
+  });
+
+  it("omits the optional tags rather than sending them undefined", () => {
+    // An `upload.status` of the literal string "undefined" is a tag value that
+    // sorts and filters like any other, so a Sentry search for uploads with no
+    // server answer would silently match nothing.
+    reportUploadOutcome({ ...FAILED, failure: undefined });
+    expect(Object.keys(lastContext().tags ?? {}).sort()).toEqual([
+      "upload.outcome",
+    ]);
+  });
+
+  it("puts the failure KIND on the tag and never a failure message", () => {
+    // `refused` and `jobsite-conflict` both carry a sentence from the server,
+    // and the 409 sentence names the jobsite. Nothing in the scrub chain reads
+    // `tags`, so this rule has no backstop anywhere else.
+    reportUploadOutcome({
+      ...FAILED,
+      failure: "jobsite-conflict" as const,
+      status: 409,
+    });
+    expect(lastContext().tags).toEqual({
+      "upload.outcome": "failed",
+      "upload.failure": "jobsite-conflict",
+      "upload.status": "409",
+    });
+  });
+
+  it("records a duplicate success as its own tag value", () => {
+    // Without this, a resend that replayed an existing report counts as a
+    // second submission and the denominator stops meaning walkthroughs.
+    reportUploadOutcome({
+      outcome: "succeeded",
+      duplicate: true,
+      bytesSent: 500,
+      bytesTotal: 500,
+      percent: 100,
+      elapsedMs: 100,
+      bodySentMs: 90,
+      bodyFullySent: true,
+    });
+    expect(lastContext().tags?.["upload.duplicate"]).toBe("true");
+  });
+
+  it("refuses a failure value that is not one of the kinds", () => {
+    // A TYPE assertion, and it is enforced rather than decorative: every test
+    // file in this package is inside the typecheck program, so `pnpm run
+    // typecheck` fails if this line ever compiles. That is what turns "only the
+    // discriminant reaches a tag" from a rule somebody has to remember into one
+    // the compiler keeps, which matters because two of the kinds carry a server
+    // sentence and one of those names the jobsite.
+    reportUploadOutcome({
+      ...FAILED,
+      // @ts-expect-error a server sentence is not a failure kind
+      failure: "This walkthrough was already sent to Baytown Shell.",
+    });
+    expect(sentryMock.captureMessage).toHaveBeenCalled();
+  });
+
+  it("swallows a monitoring failure instead of failing the upload", () => {
+    sentryMock.captureMessage.mockImplementation(() => {
+      throw new Error("sdk exploded");
+    });
+    expect(() => reportUploadOutcome(FAILED)).not.toThrow();
+  });
+});
+
+describe("what makes Dedupe present in production", () => {
+  it("ships no integrations override, so the browser defaults apply", () => {
+    // The other half of the Dedupe argument, and it can only be seen here.
+    // upload-telemetry-dedupe.test.ts proves a parameterized message survives
+    // the real Dedupe integration; that only matters for THIS app if the
+    // integration is actually in the shipped chain, and it is in the chain
+    // precisely because this call passes no `integrations` key. Someone
+    // pinning an explicit integration list would make that test true and
+    // irrelevant at the same time.
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
+    expect(initSentry()).toBe(true);
+    const options = sentryMock.init.mock.calls[0]?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect("integrations" in options).toBe(false);
+    expect("defaultIntegrations" in options).toBe(false);
+  });
+});
+
+describe("a DOM breadcrumb's selector carries attribute VALUES", () => {
+  // Found by review and reproduced against a real client before being fixed:
+  // clicking the file card recorded `p[title="<the filename>"]`, because the
+  // picker puts the name in a `title` for its truncated label. Every event this
+  // app sends carries its breadcrumbs, so the upload telemetry's promise not to
+  // name a file was false through a path with nothing to do with the upload.
+  it("drops the value and keeps the attribute name", () => {
+    expect(
+      scrubBreadcrumb({
+        category: "ui.click",
+        message: 'body > div > p[title="jobsite-walkthrough.mp4"]',
+      }).message,
+    ).toBe("body > div > p[title]");
+  });
+
+  it("stops at the first value rather than stripping each one", () => {
+    // The earlier version tried to strip every attribute separately, which
+    // means parsing where each value ends, which the SDK's unescaped output
+    // makes impossible. Losing the later attribute NAMES is the price of the
+    // guarantee, and it is the right side to err on.
+    expect(
+      stripAttributeValues('input[name="q"][placeholder="Perry\'s yard"]'),
+    ).toBe("input[name]");
+  });
+
+  it("leaves a selector with no attribute value alone", () => {
+    // The positive control for the guard: it must not eat ordinary selectors,
+    // which are the whole value of a click trail. The bracketed cases are the
+    // ones that reach the scan at all; the first returns at the no-bracket
+    // short circuit, so on its own it would be controlling the wrong thing.
+    expect(stripAttributeValues("body > div#root > button.primary")).toBe(
+      "body > div#root > button.primary",
+    );
+    expect(stripAttributeValues("button[disabled]")).toBe("button[disabled]");
+    expect(stripAttributeValues("div[data-state][aria-hidden] > i")).toBe(
+      "div[data-state][aria-hidden] > i",
+    );
+  });
+
+  it("drops the whole tail once a value begins, because the rest is ambiguous", () => {
+    // The SDK does not escape the value, so a value containing a quote has no
+    // parse. Both of these are real shapes: the first is a person's name and
+    // email in one title, the second a filename with a quote and a bracket.
+    // The regex this replaced answered `span[title] · ryan@example.com"]` and
+    // `p[title].mov"]`, leaking the tail of the value it claimed to remove.
+    expect(
+      stripAttributeValues('span[title="Ryan "RJ" Doe [PM] · ryan@x.com"]'),
+    ).toBe("span[title]");
+    expect(stripAttributeValues('p[title="take "2" [final].mov"]')).toBe(
+      "p[title]",
+    );
+  });
+
+  it("keeps everything before the first value, and nothing after it", () => {
+    expect(
+      stripAttributeValues('body > div[hidden] > p[title="x.mp4"] > span'),
+    ).toBe("body > div[hidden] > p[title]");
+  });
+
+  it("leaves a Tailwind arbitrary value in a class token alone", () => {
+    // The SDK always writes `="`, so an UNQUOTED equals inside brackets is not
+    // an attribute value at all: it is a Tailwind arbitrary value in a class
+    // name. This app has twenty of them, including on the upload dropzone, and
+    // truncating there would chop the trail on ordinary elements for no safety.
+    expect(
+      stripAttributeValues("div.data-[state=open]:animate-accordion-down > p"),
+    ).toBe("div.data-[state=open]:animate-accordion-down > p");
+    // And one of each in the same selector: the class survives, the real
+    // attribute value still ends the message.
+    expect(
+      stripAttributeValues(
+        'div.data-[dropzone=chosen]:border-primary[title="x.mp4"]',
+      ),
+    ).toBe("div.data-[dropzone=chosen]:border-primary[title]");
+  });
+
+  it("leaves a message that is not a selector completely alone", () => {
+    // A breadcrumb message is not always a CSS selector: console breadcrumbs
+    // carry whatever was logged. Without the no-bracket short circuit, a
+    // console line that merely CONTAINS an equals and a quote gets truncated
+    // (`clicked width="1024" on the panel` becomes `clicked width]`), which
+    // destroys legitimate content and is the opposite failure to a leak.
+    expect(stripAttributeValues('clicked width="1024" on the panel')).toBe(
+      'clicked width="1024" on the panel',
+    );
+    expect(stripAttributeValues("saving report, revision=7")).toBe(
+      "saving report, revision=7",
+    );
+  });
+
+  it("stays linear on a long run of unclosed brackets", () => {
+    // The pairing test to the one this file already keeps for stripUrlsInText.
+    // The regex this replaced was quadratic on exactly this shape and ran on
+    // the browser main thread: 288ms at 48k characters, 3.85s at 192k, 18.3s
+    // at 384k. The bound is deliberately loose so it fails on a return of
+    // quadratic behaviour rather than on a slow machine.
+    const hostile = "[name=".repeat(64000);
+    const started = performance.now();
+    stripAttributeValues(hostile);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("still strips URLs in the same message", () => {
+    // Both scrubs run on a breadcrumb message and the new one must not have
+    // displaced the old.
+    expect(
+      scrubBreadcrumb({
+        message: 'GET /api/reports?token=secret p[alt="x.mp4"]',
+      }).message,
+    ).toBe("GET /api/reports p[alt]");
+  });
+});
+
+describe("event tags are scrubbed too", () => {
+  // Tags were the one section of an event with no scrub step at all, which was
+  // fine while nothing in this app set them and stopped being fine when the
+  // upload telemetry did. Every other section has a scrubber AND a
+  // drop-on-throw fallback; this one had a docblock.
+  it("strips a URL that reached a tag value", () => {
+    const out = scrubbedEvent({
+      tags: { "upload.failure": "refused GET /api/reports?token=secret" },
+    });
+    expect((out.tags as Record<string, string>)["upload.failure"]).toBe(
+      "refused GET /api/reports",
+    );
+  });
+
+  it("caps a tag value, because a long one is a sentence in a label slot", () => {
+    // A tag is meant to be a short, low cardinality label. Something long is
+    // prose somebody put where a label goes, which is the shape client data
+    // arrives in: two of the upload failure kinds carry a server sentence and
+    // one of those names the jobsite.
+    const out = scrubbedEvent({ tags: { "upload.failure": "x".repeat(500) } });
+    expect((out.tags as Record<string, string>)["upload.failure"]?.length).toBe(
+      64,
+    );
+  });
+
+  it("leaves a short ordinary tag exactly as it was", () => {
+    // The positive control: the scrub must not damage the values the telemetry
+    // actually writes.
+    const out = scrubbedEvent({
+      tags: { "upload.outcome": "succeeded", "upload.status": "202" },
+    });
+    expect(out.tags).toEqual({
+      "upload.outcome": "succeeded",
+      "upload.status": "202",
+    });
   });
 });
