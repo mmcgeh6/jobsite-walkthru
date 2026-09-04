@@ -23,7 +23,6 @@ import {
   acknowledgeUploadOutcome,
   useUploadActivity,
   useReceiptDoubt,
-  clearReceiptDoubt,
   type SettledOutcome,
 } from "@/lib/upload-activity";
 import {
@@ -225,7 +224,6 @@ export function Home() {
       // insisted it was already done.
       // The server has answered, so the doubt a previous attempt left is
       // settled and the warning above Generate comes down.
-      clearReceiptDoubt();
       setConfirmingDetachedResend(false);
       // The key is spent in the hook now, beside the outcome report, because
       // this callback only runs for a non-empty body and the server has

@@ -15,6 +15,7 @@ import {
 } from "./walkthrough-idempotency";
 import {
   beginUpload,
+  clearReceiptDoubt,
   nextUploadId,
   settleUpload,
   type SettledOutcome,
@@ -379,6 +380,12 @@ export function useWalkthroughUpload(options: {
       if (input.idempotencyKey) {
         clearHeldKeyIfMatches(owner.userId, input.idempotencyKey);
       }
+      // BESIDE THE KEY SPEND, for the reason written directly above it. The
+      // doubt answers the same question the key does, so it has to be retired
+      // wherever the server answers, including the 2xx with no body that never
+      // reaches `onAccepted`. Left in the page it stayed set for the rest of
+      // the session and blocked every later walkthrough behind two taps.
+      clearReceiptDoubt(owner.userId);
       // OUTSIDE the fence, on purpose, and it is the only thing here that is.
       // The fence stops a stale attempt painting the screen; this paints
       // nothing. A success that lands after the person picked a different video

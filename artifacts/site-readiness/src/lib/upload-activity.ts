@@ -270,10 +270,19 @@ export function clearUploadActivity(): void {
  * A refusal does NOT settle it: that is this attempt's answer, not the previous
  * attempt's, and the two are different questions.
  */
-export function clearReceiptDoubt(): void {
+export function clearReceiptDoubt(ownerId: number): void {
   if (receiptDoubtOwner === null) return;
+  // Scoped, because a success can land after the tab changed hands: the answer
+  // belongs to whoever was asking the question, and clearing on somebody else's
+  // behalf hands the next person a one-tap resend.
+  if (receiptDoubtOwner !== ownerId) return;
   receiptDoubtOwner = null;
   notify();
+}
+
+/** Who is owed that answer, or null. Symmetric with `getUploadActivity`. */
+export function getReceiptDoubtOwner(): number | null {
+  return receiptDoubtOwner;
 }
 
 /**
@@ -342,8 +351,8 @@ export function useUploadActivity(ownerId: number | null): UploadActivity {
 export function useReceiptDoubt(ownerId: number | null): boolean {
   const doubted = useSyncExternalStore(
     subscribeToUploadActivity,
-    () => receiptDoubtOwner,
-    () => receiptDoubtOwner,
+    getReceiptDoubtOwner,
+    getReceiptDoubtOwner,
   );
   return ownerId !== null && doubted === ownerId;
 }

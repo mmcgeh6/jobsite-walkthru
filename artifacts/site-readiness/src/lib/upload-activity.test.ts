@@ -5,6 +5,8 @@ import {
   beginUpload,
   clearUploadActivity,
   clearUploadActivityExcept,
+  clearReceiptDoubt,
+  getReceiptDoubtOwner,
   getUploadActivity,
   isUploadInFlight,
   settleUpload,
@@ -158,11 +160,81 @@ describe("subscribers", () => {
   });
 });
 
+describe("the doubt a receipt-unknown leaves", () => {
+  it("outlives the statement, because it is not answering the same question", () => {
+    // The statement is one-shot: a screen shows it and it is retired. The doubt
+    // is not, because a report may exist on the server for the rest of the
+    // session, and the page holding it unmounts the moment the PM leaves the
+    // dashboard, which is the gesture the upload is built to survive.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    acknowledgeUploadOutcome();
+
+    expect(getUploadActivity().status).toBe("idle");
+    expect(getReceiptDoubtOwner()).toBe(7);
+  });
+
+  it("is recorded for an outcome no screen was mounted to see", () => {
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    expect(getReceiptDoubtOwner()).toBe(7);
+  });
+
+  it("is not recorded for an outcome that answers the question", () => {
+    // The control. Only receipt-unknown leaves it open: an accepted upload and
+    // a refusal are both the server answering.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "accepted", duplicate: false });
+    expect(getReceiptDoubtOwner()).toBeNull();
+  });
+
+  it("is cleared only for the person who was owed the answer", () => {
+    // A success can land after the tab changed hands. Clearing on somebody
+    // else's behalf hands the next person a one-tap resend for a walkthrough
+    // that was never theirs.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+
+    clearReceiptDoubt(9);
+    expect(getReceiptDoubtOwner()).toBe(7);
+
+    clearReceiptDoubt(7);
+    expect(getReceiptDoubtOwner()).toBeNull();
+  });
+});
+
 describe("the owner-aware sweep for a tab that changed hands", () => {
   it("drops a record belonging to somebody else", () => {
     beginUpload(started({ ownerId: 7 }));
     clearUploadActivityExcept(9);
     expect(getUploadActivity().status).toBe("idle");
+  });
+
+  it("takes the previous holder's DOUBT even though the record is idle", () => {
+    // THE PATH THE GUARD BELOW CANNOT SEE, and the reason the doubt is swept on
+    // its own terms. The doubt outlives the record by design, so an idle store
+    // is exactly the state a previous holder's doubt is still sitting in. An
+    // early return on `idle` hands it to whoever signs in next, and their
+    // dashboard offers "Send It Again" for a walkthrough that was never theirs.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    acknowledgeUploadOutcome();
+    expect(getUploadActivity().status).toBe("idle");
+
+    clearUploadActivityExcept(9);
+    expect(getReceiptDoubtOwner()).toBeNull();
+  });
+
+  it("KEEPS the confirmed person's own doubt, which is the control", () => {
+    // Without this the fix could be "clear it unconditionally", and a session
+    // expiring while the same person signs back in would lose the warning about
+    // the walkthrough they are still waiting on.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    acknowledgeUploadOutcome();
+
+    clearUploadActivityExcept(7);
+    expect(getReceiptDoubtOwner()).toBe(7);
   });
 
   it("KEEPS the confirmed person's own record", () => {
