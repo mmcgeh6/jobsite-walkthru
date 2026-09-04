@@ -766,8 +766,10 @@ convention going forward rather than reaching for a marker that will not survive
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — architecture decisions and their reasons.
 - [docs/adr/](./docs/adr/) - the deployment architecture record, why
-  `render.yaml` is applied by hand rather than automatically, and how releases,
-  builds and the change record are identified.
+  `render.yaml` is applied by hand rather than automatically, how releases,
+  builds and the change record are identified, and why an interrupted
+  walkthrough upload still restarts from the first byte, with the measurement
+  that decides when that changes.
 - [CHANGELOG.md](./CHANGELOG.md) — what has shipped, generated from commit history.
 
 Both of those are tracked, and that is now enforced rather than assumed:
