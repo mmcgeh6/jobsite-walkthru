@@ -1,4 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
+import type { FileStatus } from "@google/genai";
+import path from "path";
 import { z } from "zod/v4";
 import { logger } from "./logger";
 import { SITE_STATUSES } from "./status-vocabulary";
@@ -300,17 +302,77 @@ export function resolveVideoMimeType(
   return FALLBACK_VIDEO_MIME_TYPE;
 }
 
-// Gemini's file displayName is capacity-limited and the uploader's original
-// filename is browser-controlled and unbounded, so clamp it (and cover an empty
-// name) before it reaches the API.
-const MAX_DISPLAY_NAME_LENGTH = 255;
+// THE PROVIDER IS NEVER TOLD THE UPLOADER'S FILENAME, and that is a privacy
+// boundary rather than a tidy-up.
+//
+// It used to receive it, clamped to 255 characters, as the file's display name.
+// A jobsite name and a date travel in that filename, and a provider is free to
+// quote a name it was given back inside its own error text, which this module
+// now carries into the server log and into the thrown message that reaches
+// monitoring. The first version of that change redacted the name back out of
+// the provider's text by exact substring. Two independent reviews took the same
+// shape apart: a name echoed with different casing, different Unicode
+// normalization, re-escaped punctuation, a dropped extension, or quoted in part
+// defeats an exact match silently, and no amount of normalizing closes the set,
+// because the provider decides what it echoes.
+//
+// So the name is not sent. What is sent instead is the basename of the file on
+// our own disk, which is a random identifier this process generated, is already
+// on the wire as the SDK's own upload header, and is worth more than a constant
+// because it ties a file on the provider's side to a job on ours.
+//
+// The uploader's filename is still READ here: it decides the declared MIME type
+// for a video its phone did not label. Precisely what is claimed, because a
+// wider claim would be false: the name is stored in `report_jobs` on purpose
+// and it travels with the archived walkthrough. What it no longer does is reach
+// the ANALYSIS PROVIDER, which is the one party that can hand it back to us
+// inside text this module reports.
+function toProviderFileName(videoPath: string): string {
+  return path.basename(videoPath);
+}
 
-export function toDisplayName(originalName: string): string {
-  const trimmed = originalName.trim();
-  if (!trimmed) {
-    return "walkthrough-video";
+// Gemini's own reason for rejecting a file, made safe to carry in an error
+// message. Three decisions, none of them readable from the code.
+//
+// TWO BOUNDS, NOT ONE, AND THEY BOUND DIFFERENT THINGS. The provider controls
+// this text and nothing here has seen its size: MAX_PROVIDER_TEXT bounds the
+// WORK, so a pathological response cannot make a whitespace pass allocate
+// hundreds of megabytes on a request path where job concurrency is one.
+// MAX_REJECTION_REASON_LENGTH bounds the OUTPUT, which is a different question
+// and a different number. Collapsing runs first because the bound should be
+// spent on words rather than on the newlines of a stack trace.
+//
+// COLLAPSING IS NOT ONLY FOR READING. This string is written to a structured
+// log and a newline inside provider text is how a forged record gets into a
+// log that a person greps.
+//
+// THE ABSENCE IS SPELLED OUT, and it distinguishes two absences. `error` is
+// optional on a FAILED file and every field inside it is optional again, so
+// "no reason given" and "a reason arrived in a shape this does not read" are
+// different facts. `details` is deliberately not rendered: it is an unbounded
+// array of untyped objects, and counting it says where to look without putting
+// a serialized blob of provider structure into an error message.
+const MAX_PROVIDER_TEXT = 4096;
+const MAX_REJECTION_REASON_LENGTH = 200;
+
+export function describeFileRejection(status: FileStatus | undefined): string {
+  const code = typeof status?.code === "number" ? status.code : undefined;
+  const raw = typeof status?.message === "string" ? status.message : "";
+  let message = raw.slice(0, MAX_PROVIDER_TEXT).replace(/\s+/g, " ").trim();
+  if (message.length > MAX_REJECTION_REASON_LENGTH) {
+    message = `${message.slice(0, MAX_REJECTION_REASON_LENGTH)}...`;
   }
-  return trimmed.slice(0, MAX_DISPLAY_NAME_LENGTH);
+
+  const details = Array.isArray(status?.details) ? status.details.length : 0;
+  const absent =
+    details === 0
+      ? "no message"
+      : `no message, ${details} detail ${details === 1 ? "entry" : "entries"}`;
+
+  if (code === undefined) {
+    return message || (details === 0 ? "no reason given" : absent);
+  }
+  return `status ${code}, ${message || absent}`;
 }
 
 export interface AnalyzeVideoInput {
@@ -319,10 +381,13 @@ export interface AnalyzeVideoInput {
   /** MIME type as reported by the upload, e.g. "video/quicktime". */
   mimeType: string;
   /**
-   * The uploader's original filename. A Gemini display name, and since the
-   * upload gates accept a video its phone did not label, ALSO an input to the
-   * MIME type declared above. Truncating or normalizing this value changes what
-   * is declared for a blank-labelled file.
+   * The uploader's original filename. Read for ONE thing now: since the upload
+   * gates accept a video its phone did not label, it decides the MIME type
+   * declared above. Truncating or normalizing this value changes what is
+   * declared for a blank-labelled file.
+   *
+   * It is not sent anywhere. It used to be the provider's display name as
+   * well; `toProviderFileName` above has why that stopped.
    */
   displayName: string;
 }
@@ -334,6 +399,7 @@ export async function analyzeVideo(
     input.mimeType,
     input.displayName,
   );
+  const providerFileName = toProviderFileName(input.videoPath);
   logger.info(
     { videoPath: input.videoPath, mimeType: resolvedMimeType },
     "Uploading video to Gemini Files API",
@@ -490,6 +556,12 @@ export async function analyzeVideo(
   // `X-Goog-Upload-File-Name` header from the basename, which the Blob branch
   // omitted. Harmless only because that basename is multer's random hex. Do not
   // give VIDEOS_DIR human-readable filenames without revisiting this.
+  //
+  // TWO THINGS DEPEND ON THAT NOW, not one. `toProviderFileName` sends the same
+  // basename as the display name, so a readable name here would reach the
+  // provider twice over and could come back inside the rejection text this
+  // module logs and throws. The two producers are multer's `dest:` storage and
+  // the manual retry's `randomUUID()`, and `jobs.test.ts` pins the second.
   // BOUNDED BY THE RACE ALONE, and the one exit this whole function cannot
   // clean up after. The `abortSignal` below is inert on this specific call in
   // 2.6.0; the block at the top of this function has the reading that proves
@@ -514,7 +586,7 @@ export async function analyzeVideo(
         file: input.videoPath,
         config: {
           mimeType: resolvedMimeType,
-          displayName: toDisplayName(input.displayName),
+          displayName: providerFileName,
           abortSignal: deadline.signal,
         },
       }),
@@ -609,11 +681,38 @@ export async function analyzeVideo(
 
       while (fileInfo.state !== "ACTIVE") {
         if (fileInfo.state === "FAILED") {
-          throw new Error("Gemini file processing failed");
+          const reason = describeFileRejection(fileInfo.error);
+          // LOGGED HERE AS WELL AS THROWN, and the duplication is the point.
+          // The runner reports a failure only on the attempt that spends the
+          // cap, so without this line the four attempts before it leave no
+          // record at all, and a rejection that cleared on a later attempt
+          // leaves none ever. `fileInfo.name` is the provider's own generated
+          // handle, not ours.
+          try {
+            logger.error(
+              { fileName: uploadedFile.name, reason },
+              "Gemini rejected the walkthrough",
+            );
+          } catch {
+            // A logger whose destination has been torn down throws, and an
+            // error escaping from here would REPLACE the one below: the run
+            // would be reported as a logging failure and the reason this line
+            // exists to record would be the thing lost. The cleanup block
+            // further down guards its own logging for the same reason.
+          }
+          throw new Error(`Gemini file processing failed: ${reason}`);
         }
         await race(sleep(POLL_INTERVAL_MS));
         fileInfo = await pollOnce();
-        logger.info({ state: fileInfo.state }, "File state");
+        try {
+          logger.info({ state: fileInfo.state }, "File state");
+        } catch {
+          // Guarded for the same reason as the FAILED branch above, and it is
+          // the same failure one poll earlier: this line runs BEFORE the loop
+          // re-tests the state it just read, so on the poll that returns FAILED
+          // a throwing logger would propagate itself in place of the rejection,
+          // and the reason would never be built.
+        }
       }
       // NO catch, and that is a result rather than an omission. An earlier
       // version translated an SDK-raised abort into the typed error here, and

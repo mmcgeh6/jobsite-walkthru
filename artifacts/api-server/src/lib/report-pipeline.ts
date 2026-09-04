@@ -28,8 +28,9 @@ export interface PipelineInput {
   videoPath: string;
   mimeType: string;
   /**
-   * The Gemini display name, and also an input to the MIME type declared for
-   * the upload when the phone attached no label. Not cosmetic any more.
+   * Decides the MIME type declared for the upload when the phone attached no
+   * label. Not cosmetic, and no longer the analysis provider's display name:
+   * `gemini.ts` has why that stopped.
    */
   originalFilename: string;
   /** Exactly one of these two is set, mirroring the /generate contract. */
