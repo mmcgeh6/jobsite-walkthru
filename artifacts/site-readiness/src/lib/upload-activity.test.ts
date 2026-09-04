@@ -1,0 +1,127 @@
+import { describe, it, expect, vi } from "vitest";
+import {
+  acknowledgeUploadOutcome,
+  beginUpload,
+  clearUploadActivity,
+  getUploadActivity,
+  isUploadInFlight,
+  settleUpload,
+  subscribeToUploadActivity,
+} from "./upload-activity";
+
+const started = (over: Partial<Parameters<typeof beginUpload>[0]> = {}) => ({
+  attempt: 1,
+  ownerId: 7,
+  fileName: "walkthrough.mp4",
+  projectLabel: "Willow Creek",
+  startedAt: 1000,
+  ...over,
+});
+
+describe("what the store answers about an upload in flight", () => {
+  it("is not in flight before anything starts, which is the control", () => {
+    expect(isUploadInFlight()).toBe(false);
+    expect(getUploadActivity().status).toBe("idle");
+  });
+
+  it("is in flight from the moment an upload begins", () => {
+    beginUpload(started());
+    expect(isUploadInFlight()).toBe(true);
+  });
+
+  it("stops being in flight the moment it settles", () => {
+    beginUpload(started());
+    settleUpload(1, { kind: "failed" });
+    expect(isUploadInFlight()).toBe(false);
+    expect(getUploadActivity().status).toBe("settled");
+  });
+});
+
+describe("the attempt fence", () => {
+  it("lets the attempt that owns the record retire it", () => {
+    beginUpload(started({ attempt: 4 }));
+    settleUpload(4, { kind: "failed" });
+    expect(getUploadActivity().status).toBe("settled");
+  });
+
+  it("refuses a settle from a superseded attempt", () => {
+    // `stop()` and `reset()` bump the token and then abort, so the abort's
+    // callback arrives holding the OLD token while a newer attempt is running.
+    // Without the fence that late arrival retires the live upload's record, and
+    // the returning screen stops saying anything is uploading.
+    beginUpload(started({ attempt: 4 }));
+    beginUpload(started({ attempt: 5 }));
+    settleUpload(4, { kind: "stopped" });
+    expect(getUploadActivity().status).toBe("uploading");
+    expect(isUploadInFlight()).toBe(true);
+  });
+
+  it("refuses a settle when nothing is uploading at all", () => {
+    settleUpload(1, { kind: "failed" });
+    expect(getUploadActivity().status).toBe("idle");
+  });
+});
+
+describe("acknowledging an outcome", () => {
+  it("clears a settled record once a screen has shown it", () => {
+    beginUpload(started());
+    settleUpload(1, { kind: "accepted", duplicate: false });
+    acknowledgeUploadOutcome();
+    expect(getUploadActivity().status).toBe("idle");
+  });
+
+  it("does NOT clear an upload that is still running", () => {
+    // The acknowledgement runs from an effect on every change, so it sees the
+    // uploading record too. Retiring that one would take the "still uploading"
+    // line off the screen and disarm the unload guard mid-transfer.
+    beginUpload(started());
+    acknowledgeUploadOutcome();
+    expect(getUploadActivity().status).toBe("uploading");
+  });
+});
+
+describe("signing out", () => {
+  it("drops a settled outcome, so the next person never reads it", () => {
+    // A walkthrough that settles after a sign out still runs its hook-level
+    // callbacks, and this store is invisible to both `queryClient.clear()` and
+    // the sessionStorage draft sweep. Without this the previous person's
+    // outcome, and the jobsite it names, greets whoever signs in next.
+    beginUpload(started());
+    settleUpload(1, { kind: "failed" });
+    clearUploadActivity();
+    expect(getUploadActivity().status).toBe("idle");
+  });
+
+  it("drops a record that is still uploading", () => {
+    beginUpload(started());
+    clearUploadActivity();
+    expect(isUploadInFlight()).toBe(false);
+  });
+});
+
+describe("subscribers", () => {
+  it("hears every transition, and stops hearing after unsubscribing", () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeToUploadActivity(listener);
+
+    beginUpload(started());
+    settleUpload(1, { kind: "failed" });
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+    beginUpload(started({ attempt: 2 }));
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands out one stable idle value, which useSyncExternalStore requires", () => {
+    // React throws "The result of getSnapshot should be cached" if the snapshot
+    // is a fresh object each call, and this store is read through
+    // `useSyncExternalStore`. A literal in the idle paths would be a render
+    // loop rather than a wrong value, so it fails loudly but far from here.
+    const first = getUploadActivity();
+    beginUpload(started());
+    settleUpload(1, { kind: "failed" });
+    acknowledgeUploadOutcome();
+    expect(getUploadActivity()).toBe(first);
+  });
+});
