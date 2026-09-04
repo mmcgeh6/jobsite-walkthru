@@ -6486,9 +6486,15 @@ console.log("\n-- the upload states, at /lab/upload --");
     const uncertain = page.locator('[data-lab="failure-receipt-unknown"]');
     const uncertainText = await uncertain.innerText().catch(() => "");
     check(
-      "the receipt-uncertain panel warns about a duplicate",
+      // The LIST NAME is part of the assertion. Without it this check passed
+      // while the panel pointed at the finished-reports list, which is empty
+      // for a job that is still queued, so the sentence invited exactly the
+      // resend it exists to prevent.
+      "the receipt-uncertain panel warns about a duplicate and names Uploads",
       /two reports/i.test(uncertainText) &&
-        /before sending it again/i.test(uncertainText),
+        /before sending it again/i.test(uncertainText) &&
+        /check uploads/i.test(uncertainText) &&
+        !/recent inspections/i.test(uncertainText),
       uncertainText ? "" : "(panel not rendered)",
     );
 

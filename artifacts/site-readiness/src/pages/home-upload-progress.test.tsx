@@ -279,6 +279,13 @@ describe("when the upload does not get through", () => {
     expect(panel).toHaveTextContent(/whole video was sent/i);
     expect(panel).toHaveTextContent(/may already have been received/i);
     expect(panel).toHaveTextContent(/two reports/i);
+    // NAMES THE LIST, and it has to. A job that may exist is queued, and a
+    // queued job appears under Uploads, not under the finished reports. The
+    // first version of this test asserted only the warning, so it passed while
+    // the panel sent the PM to a list that would be empty, which invites the
+    // resend the warning exists to prevent. It shipped, and live QA caught it.
+    expect(panel).toHaveTextContent(/check uploads/i);
+    expect(panel).not.toHaveTextContent(/recent inspections/i);
     // It must not claim the percentage story, which would read as safe.
     expect(panel).not.toHaveTextContent(/check your signal/i);
   });
