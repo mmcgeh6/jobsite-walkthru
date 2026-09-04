@@ -82,10 +82,26 @@ describe("isValidIdempotencyKey", () => {
       path.resolve(__dirname, "../../../../lib/api-spec/openapi.yaml"),
       "utf8",
     );
-    const block = spec.slice(spec.indexOf("        idempotency_key:"));
-    // A positive control on the slice: an anchor that stopped matching would
-    // make every assertion below run against the whole document, or nothing.
-    expect(block).not.toHaveLength(0);
+    // BOUNDED TO THE PROPERTY, and this is the whole test. Slicing to the end
+    // of the document made it match a `maxLength` belonging to some other
+    // schema entirely: `openapi.yaml` carries maxLength 200, 120, 100 and 40 on
+    // various properties, so changing this constant to any of those still
+    // "agreed with the contract", and deleting the contract's own maxLength
+    // agreed too.
+    const start = spec.indexOf("        idempotency_key:");
+    expect(start).toBeGreaterThan(-1);
+    // Ends at the next line indented NO DEEPER than this property, which is
+    // either a sibling property at eight spaces or a dedent like `required:` at
+    // six. Matching only siblings was not enough: `idempotency_key` is the last
+    // property in its schema, so the block ran straight past `required:` and
+    // into the next schema's properties. The control below caught that.
+    const rest = spec.slice(start + 1);
+    const ends = rest.search(/\n {0,8}[a-z_]+:/);
+    const block = ends === -1 ? rest : rest.slice(0, ends);
+    // A positive control on the slice itself: it must actually contain the
+    // property it claims to have found, and nothing from the next one.
+    expect(block).toContain("A key the client mints once per walkthrough");
+    expect(block).not.toContain("required:");
     expect(block).toContain(`maxLength: ${MAX_IDEMPOTENCY_KEY_LENGTH}`);
     // Quote-agnostic: prettier rewrites the YAML's single quotes to double, so
     // matching the quoting would fail on a reformat rather than on a drift.

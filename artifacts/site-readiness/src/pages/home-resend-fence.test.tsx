@@ -161,7 +161,127 @@ describe("the key the client sends", () => {
     );
     await waitFor(() => expect(xhr.instances).toHaveLength(2));
 
+    // BOTH NON-NULL FIRST. `not.toBe` alone passes when request 1 carries no
+    // key at all, which is a client that stopped sending one rather than a
+    // client that minted a fresh one.
+    expect(sentKey(xhr, 0)).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(sentKey(xhr, 1)).toMatch(/^[A-Za-z0-9_-]+$/);
     expect(sentKey(xhr, 1)).not.toBe(sentKey(xhr, 0));
+  });
+
+  it("SPENDS the key once the server queued something", async () => {
+    // Without this a genuine second walkthrough of the same jobsite is
+    // permanently unsendable from the tab: the form clears on success, so
+    // re-picking the same video rebuilds the same signature, and holding the
+    // key would make the server keep answering with the first job while the
+    // screen insisted it was already done.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const first = await firstRequest(xhr);
+    first.uploadComplete();
+    first.respond(202, { job_id: 91, status: "queued", duplicate: false });
+    await screen.findByTestId("upload-accepted");
+
+    // The same walkthrough, filmed and filed again on purpose.
+    await startUpload(user);
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+
+    expect(sentKey(xhr, 0)).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(sentKey(xhr, 1)).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(sentKey(xhr, 1)).not.toBe(sentKey(xhr, 0));
+  });
+
+  it("SPENDS the key on a 409, so the recovery is not a loop", async () => {
+    // The 409's recovery is Choose Video Again. Holding the key through it
+    // rebuilds the identical signature, re-sends the same conflicting key, and
+    // earns the same 409, after another full upload over a jobsite link. The
+    // panel test next door asserts the button EXISTS; this asserts pressing it
+    // actually changes the outcome.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const first = await firstRequest(xhr);
+    first.uploadComplete();
+    first.respond(409, {
+      error: "This walkthrough was already sent to Baytown Shell.",
+    });
+    await screen.findByTestId("upload-failure");
+
+    await user.click(
+      screen.getByRole("button", { name: /choose video again/i }),
+    );
+    await startUpload(user);
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+
+    expect(sentKey(xhr, 0)).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(sentKey(xhr, 1)).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(sentKey(xhr, 1)).not.toBe(sentKey(xhr, 0));
+  });
+
+  it("KEEPS the key when only the transport died", async () => {
+    // The control for the two above. If the key were spent on every outcome the
+    // fence would do nothing at all, and both "spends" tests would still pass.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const first = await firstRequest(xhr);
+    first.uploadComplete();
+    first.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    await user.click(screen.getByRole("button", { name: /send it again/i }));
+    await user.click(
+      screen.getByRole("button", { name: /yes, send it again/i }),
+    );
+    await waitFor(() => expect(xhr.instances).toHaveLength(2));
+
+    expect(sentKey(xhr, 1)).toBe(sentKey(xhr, 0));
+  });
+});
+
+describe("the two-tap confirm", () => {
+  it("disarms when the jobsite changes between the taps", async () => {
+    // THE CONFIRM IS ABOUT A SPECIFIC SUBMISSION. Its own note names the
+    // jobsite, which is exactly what sends a PM's eye to the picker. Arming on
+    // "send to Cypress Wood", changing to Baytown, then tapping again must not
+    // spend the first decision on the second: that would file a walkthrough
+    // against a jobsite nobody confirmed, on a single tap.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const first = await firstRequest(xhr);
+    first.uploadComplete();
+    first.failTransport();
+    await screen.findByTestId("upload-failure");
+
+    await user.click(screen.getByRole("button", { name: /send it again/i }));
+    // Armed: the confirming label is showing.
+    expect(
+      screen.getByRole("button", { name: /yes, send it again/i }),
+    ).toBeTruthy();
+
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: /Baytown/i }));
+
+    // Disarmed: back to the one-tap label, and no second request went out.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /yes, send it again/i }),
+      ).toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: /send it again/i })).toBeTruthy();
+    expect(xhr.instances).toHaveLength(1);
   });
 });
 

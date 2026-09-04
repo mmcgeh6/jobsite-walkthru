@@ -285,11 +285,14 @@ describe("when the upload does not get through", () => {
     // direction is the expensive kind: it teaches a project manager that the
     // recovery control is dangerous, so they stand on a jobsite not pressing
     // the one button that helps.
-    expect(panel).toHaveTextContent(/sending it again is safe/i);
-    expect(panel).toHaveTextContent(/will not get two reports/i);
-    // Scoped, never absolute. A resend after the JOBSITE is corrected mints a
-    // new key and does create a second job, correctly, and dismissing or
-    // retrying the earlier job frees the key altogether.
+    expect(panel).toHaveTextContent(/will not create a second report/i);
+    // SCOPED, NEVER ABSOLUTE, and the scope is load-bearing. A resend after the
+    // JOBSITE is corrected mints a new key and does create a second job,
+    // correctly. So does a resend after the earlier job has been retried or
+    // dismissed, because both delete the row the fence lives on. Copy that
+    // promised safety flatly was false on exactly the path where a project
+    // manager is most likely to be pressing this button.
+    expect(panel).toHaveTextContent(/same walkthrough/i);
     expect(panel).toHaveTextContent(/same jobsite/i);
     expect(panel).not.toHaveTextContent(/recent inspections/i);
     // It must not claim the percentage story, which would read as safe.
@@ -496,8 +499,11 @@ describe("the one action that cannot be undone", () => {
     expect(
       await screen.findByText(/whole video again from the beginning/i),
     ).toBeTruthy();
+    // The second tap names the ONE condition under which the promise fails, so
+    // the PM who has just pressed Retry in Uploads is told rather than
+    // reassured.
     expect(
-      screen.getByText(/will not create a second report for the same jobsite/i),
+      screen.getByText(/unless you already pressed retry or dismiss/i),
     ).toBeTruthy();
 
     await user.click(

@@ -115,6 +115,32 @@ describe("submissionSignature", () => {
     );
   });
 
+  it("trims a new jobsite name, because the route stores it trimmed", () => {
+    // WITHOUT THE TRIM THIS IS A DUPLICATE REPORT, not a cosmetic difference.
+    // The route stores `newProjectName.trim()`, so "Perry " and "Perry" are one
+    // stored jobsite. If the signature kept the raw string they would be two
+    // keys, the second send would not conflict, and a second report would reach
+    // the general contractor for the same walkthrough.
+    expect(
+      submissionSignature(
+        submission({ project: { kind: "new", name: "Perry " } }),
+      ),
+    ).toBe(
+      submissionSignature(
+        submission({ project: { kind: "new", name: "Perry" } }),
+      ),
+    );
+    expect(
+      submissionSignature(
+        submission({ project: { kind: "new", name: "  Perry" } }),
+      ),
+    ).toBe(
+      submissionSignature(
+        submission({ project: { kind: "new", name: "Perry" } }),
+      ),
+    );
+  });
+
   it("cannot be confused by a delimiter inside a file name", () => {
     // Joined strings would collide here. The tuple encoding cannot.
     const a = submission({

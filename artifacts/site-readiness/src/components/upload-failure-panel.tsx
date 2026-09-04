@@ -53,6 +53,17 @@ export function UploadFailurePanel({
   // would stand on a jobsite not pressing the one control that helps.
   const [confirming, setConfirming] = useState(false);
 
+  // DISARMED WHEN THE JOBSITE CHANGES, and this is a real defect rather than
+  // tidiness. The project picker stays interactive while this panel is up, and
+  // the confirming note points at the jobsite by name, which is exactly what
+  // sends a PM's eye to the picker. Arming on "send to A", then changing to B,
+  // then tapping again spends A's confirmation on B: the second decision gets
+  // one tap and a sentence that was written about the first. The panel is
+  // rendered without a `key`, so nothing else resets this.
+  useEffect(() => {
+    setConfirming(false);
+  }, [projectLabel]);
+
   // The uncertain branch tells the PM to check Uploads, so the list
   // it points at is refreshed as this mounts. The panel below only polls while
   // something is active and renders nothing when the list is empty, so without
@@ -122,9 +133,8 @@ export function UploadFailurePanel({
                 The whole video was sent, but we did not hear back.
               </p>
               <p className="text-base">
-                It may already have been received. Sending it again is safe: for
-                the same walkthrough and the same jobsite, you will not get two
-                reports.
+                It may already have been received. Sending the same walkthrough
+                to the same jobsite again will not create a second report.
               </p>
             </>
           )}
@@ -227,7 +237,7 @@ export function UploadFailurePanel({
                     time it went unsaid.
                   */}
                   {uncertain && confirming
-                    ? "This sends the whole video again from the beginning. It will not create a second report for the same jobsite."
+                    ? "Sends the whole video again from the beginning. No second report, unless you already pressed Retry or Dismiss on this upload below."
                     : "Sending again starts from the beginning."}
                 </p>
               </div>

@@ -4,7 +4,7 @@ import path from "node:path";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { and, eq } from "drizzle-orm";
-import { reportJobsTable } from "@workspace/db";
+import { projectsTable, reportJobsTable } from "@workspace/db";
 
 /**
  * The conflict target behind POST /reports/generate.
@@ -41,6 +41,20 @@ import { reportJobsTable } from "@workspace/db";
 const db = drizzle({ client: {} as never });
 
 const ROUTE = path.resolve(__dirname, "./reports.ts");
+
+/**
+ * Does the route still contain this fragment, ignoring whitespace?
+ *
+ * A BOOLEAN, not `expect(routeSource).toContain(...)`. The route is 150KB once
+ * whitespace is collapsed, and a failed `toContain` prints the whole haystack,
+ * which buries the one line that actually moved under a screenful of unrelated
+ * source. This reports the fragment instead.
+ */
+function routeHas(fragment: string): boolean {
+  return readFileSync(ROUTE, "utf8")
+    .replace(/\s+/g, " ")
+    .includes(fragment.replace(/\s+/g, " "));
+}
 
 function render(query: {
   getSQL: () => Parameters<PgDialect["sqlToQuery"]>[0];
@@ -99,6 +113,40 @@ describe("the idempotency fence's rendered SQL", () => {
     expect(params).toContain("k");
   });
 
+  it("finds a NEW-jobsite job on replay, which an inner join would not", () => {
+    // THE SEVEREST SURVIVING MUTANT THIS FILE EXISTS TO KILL. The replay lookup
+    // joins `projects` only to print a name in the 409. A job created through
+    // `new_project_name` has `project_id` NULL, so an INNER join drops it: the
+    // replay finds nothing, falls into the "the row was gone" branch, and
+    // QUEUES A SECOND REPORT. That is precisely the failure this card removes,
+    // and it is invisible everywhere else, because the recording fake makes
+    // `leftJoin` a no-op that returns the chain whatever it is called.
+    const { sql: text } = render(
+      db
+        .select({ id: reportJobsTable.id, projectName: projectsTable.name })
+        .from(reportJobsTable)
+        .leftJoin(
+          projectsTable,
+          eq(reportJobsTable.projectId, projectsTable.id),
+        )
+        .where(eq(reportJobsTable.createdBy, 5)),
+    );
+    expect(text).toContain("left join");
+
+    // And the route must actually use one. The rendering above is a copy; this
+    // is the half that goes red when the original changes.
+    expect({
+      leftJoinOnProjectId: routeHas(
+        ".leftJoin( projectsTable, eq(reportJobsTable.projectId, projectsTable.id), )",
+      ),
+      // The join PREDICATE too: joining on the wrong column pair would name
+      // some other project manager's jobsite in the refusal.
+      joinsOnTheWrongColumns: routeHas(
+        "eq(reportJobsTable.id, projectsTable.id)",
+      ),
+    }).toEqual({ leftJoinOnProjectId: true, joinsOnTheWrongColumns: false });
+  });
+
   it("scopes the replay lookup to the OWNER as well as the key", () => {
     // A SECURITY BOUNDARY, not a filter. The same key is deliberately legal for
     // two different project managers, so a lookup on the key alone would answer
@@ -123,24 +171,25 @@ describe("the idempotency fence's rendered SQL", () => {
 
     // And the route must actually carry both. The rendering above is a copy;
     // this is the half that fails when the original loses a predicate.
-    const route = readFileSync(ROUTE, "utf8").replace(/\s+/g, " ");
-    expect(route).toContain(
-      "eq(reportJobsTable.createdBy, ownerId as number), eq(reportJobsTable.idempotencyKey, idempotencyKey as string)",
-    );
+    expect(
+      routeHas(
+        "eq(reportJobsTable.createdBy, ownerId as number), eq(reportJobsTable.idempotencyKey, idempotencyKey as string)",
+      ),
+    ).toBe(true);
   });
 
   it("still describes what the route ships", () => {
     // THE DRIFT REFUSAL. Everything above asserts a copy. A gate measuring
     // something the product no longer does reports green about code that is not
     // running, so this reads the route and fails when the fragments have moved.
-    const route = readFileSync(ROUTE, "utf8");
     for (const fragment of [
       ".onConflictDoNothing({",
       "target: [reportJobsTable.createdBy, reportJobsTable.idempotencyKey]",
     ]) {
-      expect(
-        route.replace(/\s+/g, " ").includes(fragment.replace(/\s+/g, " ")),
-      ).toBe(true);
+      expect({ fragment, present: routeHas(fragment) }).toEqual({
+        fragment,
+        present: true,
+      });
     }
   });
 });

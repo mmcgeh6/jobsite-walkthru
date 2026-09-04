@@ -97,7 +97,15 @@ section("0. the gate still describes what the product does");
         "target: [reportJobsTable.createdBy, reportJobsTable.idempotencyKey]",
       ),
     ],
-    ["the route stores the key it was sent", route.includes("idempotencyKey,")],
+    [
+      // The INSERT's values block, not merely the identifier somewhere in the
+      // file. `route.includes("idempotencyKey,")` was satisfied by the replay
+      // lookup's own `eq(reportJobsTable.idempotencyKey, ...)`, so removing the
+      // column from the insert left this check green while the fence stored
+      // NULL for every job and therefore fenced nothing.
+      "the route stores the key it was sent",
+      /createdBy: ownerId, idempotencyKey,/.test(route),
+    ],
     // The retry route is the reason the fence can be freed, and the reason a
     // "copy every column" refactor would break every retry. Its insert must
     // keep enumerating columns WITHOUT the key.

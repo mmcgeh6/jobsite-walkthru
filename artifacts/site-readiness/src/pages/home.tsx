@@ -1169,7 +1169,17 @@ export function Home() {
                               {lastAccepted.status === "succeeded"
                                 ? "That walkthrough is already done. The report is in Recent Inspections below."
                                 : lastAccepted.status === "failed"
-                                  ? "The earlier attempt failed. Press Retry on it under Uploads below."
+                                  ? // NAMES A SECOND EXIT, because the first one
+                                    // can be absent. Uploads drops failed rows
+                                    // after 24 hours, and a row whose video the
+                                    // retention purge has reclaimed renders
+                                    // without a Retry at all. A weekend between
+                                    // the two attempts is ordinary on a jobsite,
+                                    // and pointing at a control that is not there
+                                    // is the defect live QA already caught once on
+                                    // this screen. Choosing the video again always
+                                    // works: this answer released the key.
+                                    "The earlier attempt failed. Press Retry on it under Uploads below, or choose the video again to start over."
                                   : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
                             </p>
                           </div>

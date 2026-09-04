@@ -320,8 +320,12 @@ describe("POST /generate, the resend fence", () => {
 
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/different walkthrough/i);
-    // And it must NOT claim a jobsite problem, because the jobsite matches.
-    expect(res.body.error).not.toMatch(/jobsite\./i);
+    // And it must NOT claim a jobsite problem, because the jobsite MATCHES
+    // here. Asserting the absence of "jobsite." with a period was useless: the
+    // jobsite message reads "to send it to a different jobsite, remove the
+    // video", with a comma, so it passed for the exact string it was meant to
+    // exclude. Match the distinguishing phrase instead.
+    expect(res.body.error).not.toMatch(/already sent to/i);
     expect(uploadsOnDisk().length).toBe(before);
   });
 
@@ -349,6 +353,89 @@ describe("POST /generate, the resend fence", () => {
     expect(res.status).toBe(409);
     expect(res.body.error).not.toMatch(/null/);
     expect(res.body.error).toMatch(/a different jobsite/i);
+  });
+
+  it("answers a replay for a NEW jobsite, where project_id is null", async () => {
+    // THE PATH NO OTHER FIXTURE TAKES. Every other case here goes through
+    // `post(key, {id})`. A job created through `new_project_name` carries a
+    // NULL project_id, which is what makes the replay lookup's LEFT join
+    // load-bearing: an inner join drops the row, the route decides the job is
+    // gone, and it queues a SECOND report for the walkthrough.
+    selectReturns = [
+      [
+        {
+          id: EXISTING_JOB_ID,
+          status: "queued",
+          projectId: null,
+          newProjectName: "Perry's - Katy",
+          originalFilename: "walkthrough.mov",
+          mimeType: "video/quicktime",
+          projectName: null,
+        },
+      ],
+    ];
+    insertReturns = [[]];
+
+    const res = await post("key-a", { name: "Perry's - Katy" });
+
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({
+      job_id: EXISTING_JOB_ID,
+      status: "queued",
+      duplicate: true,
+    });
+  });
+
+  it("refuses a key replayed against a DIFFERENT new jobsite name", async () => {
+    // The other half of `jobsiteDiffers`, which nothing exercised: dropping the
+    // `newProjectName` comparison would answer 202 and file this walkthrough
+    // against a jobsite the request did not name.
+    selectReturns = [
+      [
+        {
+          id: EXISTING_JOB_ID,
+          status: "queued",
+          projectId: null,
+          newProjectName: "Perry's - Katy",
+          originalFilename: "walkthrough.mov",
+          mimeType: "video/quicktime",
+          projectName: null,
+        },
+      ],
+    ];
+    insertReturns = [[]];
+
+    const res = await post("key-a", { name: "Baytown Shell" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/already sent to/i);
+    expect(res.body.error).toContain("Perry's - Katy");
+  });
+
+  it("refuses a key replayed with the same filename but a different type", async () => {
+    // The mimeType half of `videoDiffers`. The only other video-differs case
+    // differs by filename, so deleting the type comparison survived it. A
+    // walkthrough re-encoded to another container is a different recording.
+    selectReturns = [
+      [{ id: 3 }],
+      [
+        {
+          id: EXISTING_JOB_ID,
+          status: "queued",
+          projectId: 3,
+          newProjectName: null,
+          originalFilename: "walkthrough.mov",
+          mimeType: "video/mp4",
+          projectName: "Perry's",
+        },
+      ],
+    ];
+    insertReturns = [[]];
+
+    const res = await post("key-a");
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/different walkthrough/i);
   });
 
   it("inserts again when the conflicting row was deleted in between", async () => {
