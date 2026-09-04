@@ -479,7 +479,24 @@ export function noteSessionConfirmed(userId: number): void {
    * signing back in sweeps, and keeps their draft.
    */
   clearDraftsExcept(userId);
-  if (tabUserId !== userId) identityEpoch += 1;
+  if (tabUserId !== userId) {
+    identityEpoch += 1;
+    // `tabUserId !== null` is the difference between a HANDOVER and a first
+    // confirmation. `tabUserId` starts null, so without it the very first probe
+    // of a cold load counts as the tab changing person and wipes a record that
+    // belongs to the person who just signed in. Only a tab that already held
+    // somebody else has anything to sweep.
+    //
+    // BESIDE THE DRAFT SWEEP, and this is the path that matters rather than
+    // the sign out one. `draft-stash.ts` states it: a session expiring
+    // followed by somebody else signing in passes through no sign out at all,
+    // and a second tab can change this tab's person with no sign in here
+    // either. On that path the previous person's upload record would survive
+    // for the life of the tab, so the lifecycle component keeps holding a wake
+    // lock and raising an unload prompt for an upload the person in front of
+    // the phone knows nothing about.
+    if (tabUserId !== null) clearUploadActivity();
+  }
   tabUserId = userId;
   signOutRequestedFor = null;
   /**

@@ -428,7 +428,15 @@ export function useWalkthroughUpload(options: {
       // Only a refusal the SERVER gave spends the key, which is the rule
       // `keySurvivesFailure` already encodes. A transport failure leaves "did
       // they receive it" open, and that is the whole case the key exists for.
-      if (!keySurvivesFailure(failure.kind) && input.idempotencyKey) {
+      // NOT FROM A SUPERSEDED ATTEMPT. A resend of the SAME video carries the
+      // SAME key, so a late refusal from attempt 1 compares equal to the key
+      // attempt 2 is relying on and spends it out from under a request still on
+      // the wire. Attempt 2 will spend it itself when its own answer arrives.
+      if (
+        attempt === attemptRef.current &&
+        !keySurvivesFailure(failure.kind) &&
+        input.idempotencyKey
+      ) {
         clearHeldKeyIfMatches(owner.userId, input.idempotencyKey);
       }
       reportOnce(metrics, {

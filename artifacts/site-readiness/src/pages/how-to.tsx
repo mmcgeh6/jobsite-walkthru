@@ -423,8 +423,9 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
           better signal and tap the same button again.
         </li>
         <li>
-          Only the upload needs the page open. Anything after{" "}
-          <Ui>Upload received</Ui> happens on the server, so you can leave.
+          Only the upload needs the tab open, and you can move around the app
+          while it runs. Anything after <Ui>Upload received</Ui> happens on the
+          server, so you can close the tab.
         </li>
         <li>
           A message about the Dropbox connection, or a report that stays{" "}

@@ -207,10 +207,18 @@ export function acknowledgeUploadOutcome(): void {
 /**
  * Signing out drops it whatever state it is in.
  *
- * The upload itself is not cancelled here: the request carries a session cookie
- * that is now gone, so it fails on its own, and aborting it would count as an
- * interrupted body against a measurement that exists to decide something else.
- * What this stops is the next person on a shared phone being shown it.
+ * THE UPLOAD ITSELF IS NOT CANCELLED HERE, and the reason is not the one an
+ * earlier version of this comment gave. It claimed the request would fail on
+ * its own because its session cookie was gone; that is false. `requireAuth`
+ * runs at header time, before multer consumes the body, so a request that was
+ * already authorised finishes and queues its report whatever happens to the
+ * session afterwards.
+ *
+ * It is left running deliberately: aborting a walkthrough somebody spent four
+ * minutes sending, because they signed out on a shared phone, destroys their
+ * work and books an interrupted body against a count that exists to decide
+ * something else. What this function stops is the NEXT person being shown it.
+ * See the memo for the open question of whether sign out should abort.
  */
 export function clearUploadActivity(): void {
   publish(IDLE);
@@ -220,7 +228,9 @@ export function clearUploadActivity(): void {
 export function resetUploadActivityForTest(): void {
   activity = IDLE;
   lastUploadId = 0;
-  listeners.clear();
+  // The VALUE only. Clearing the listener set would silently unsubscribe any
+  // component that outlives the reset, which turns a real subscription bug into
+  // a green test rather than a red one.
 }
 
 /**

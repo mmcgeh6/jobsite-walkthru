@@ -221,6 +221,9 @@ export function Home() {
       // unsendable from this tab for ever: same file, same site, same key, and
       // the server would keep answering with the first job while the screen
       // insisted it was already done.
+      // The server has answered, so the doubt a previous attempt left is
+      // settled and the warning above Generate comes down.
+      setDetachedReceiptUnknown(false);
       // The key is spent in the hook now, beside the outcome report, because
       // this callback only runs for a non-empty body and the server has
       // answered either way.
@@ -309,6 +312,16 @@ export function Home() {
   const [detachedOutcome, setDetachedOutcome] = useState<{
     outcome: SettledOutcome;
   } | null>(null);
+  /**
+   * LATCHED SEPARATELY FROM THE STATEMENT, and it outlives picking a new video.
+   *
+   * The statement is a one-shot report and is cleared the moment the project
+   * manager moves on. The doubt is not: a report may exist on the server for
+   * the rest of this session, so the warning above Generate has to survive
+   * exactly the gesture that clears the statement. Cleared only by a send that
+   * settles the question.
+   */
+  const [detachedReceiptUnknown, setDetachedReceiptUnknown] = useState(false);
   const detachedOutcomeRef = useRef<HTMLParagraphElement>(null);
 
   // Announced by MOVING FOCUS, not by trusting the region to speak on mount.
@@ -332,6 +345,9 @@ export function Home() {
     // sentence beside the first.
     if (!startedHereRef.current) {
       setDetachedOutcome({ outcome: activity.outcome });
+      if (activity.outcome.kind === "receipt-unknown") {
+        setDetachedReceiptUnknown(true);
+      }
     }
     acknowledgeUploadOutcome();
   }, [activity]);
@@ -518,9 +534,23 @@ export function Home() {
   // this button sits three inches away with the file and project still
   // selected: without this it re-sends in ONE tap and the confirmation guards
   // nothing. Raised by cross-model review against the confirmation itself.
+  /**
+   * A walkthrough whose body was fully sent with the answer lost, from EITHER
+   * the live attempt or one that settled while this page was gone.
+   *
+   * The returning half is not decoration. On a fresh mount the hook is idle, so
+   * the live half is permanently false, and without this the sequence "upload,
+   * navigate away, answer lost, come back, pick the video again" reaches an
+   * enabled one-tap Generate with nothing on screen, while the same failure
+   * without navigating makes the project manager clear an explicit block first.
+   * The held key only fences an IDENTICAL resend: a different jobsite, or a
+   * re-encoded file, mints a new key and queues a second report at the general
+   * contractor.
+   */
   const receiptUncertain =
-    upload.state.status === "failed" &&
-    upload.state.failure.kind === "receipt-unknown";
+    (upload.state.status === "failed" &&
+      upload.state.failure.kind === "receipt-unknown") ||
+    detachedReceiptUnknown;
 
   // A REFUSAL SPENDS THE KEY TOO, and only a refusal the SERVER gave. A
   // transport failure is the one outcome that leaves "did they receive it"

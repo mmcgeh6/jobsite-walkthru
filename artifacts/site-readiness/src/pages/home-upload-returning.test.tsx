@@ -62,6 +62,26 @@ const generateButton = () =>
  * is shown" passes on the very first frame, before the component could have
  * shown one, and would keep passing with the whole feature deleted.
  */
+/** Attach a video and pick the jobsite, without pressing Generate. */
+async function pickVideoAndProject(
+  user: ReturnType<typeof userEvent.setup>,
+  filename = "next.mp4",
+) {
+  const input = document.querySelector('input[type="file"]');
+  if (!input) throw new Error("no file input rendered");
+  await user.upload(
+    input as HTMLInputElement,
+    new File([new Uint8Array(64)], filename, { type: "video/mp4" }),
+  );
+  await screen.findByText(filename);
+  const picker = document.querySelector("#project-picker");
+  if (!picker) throw new Error("no project picker rendered");
+  await user.click(picker);
+  await user.click(
+    await screen.findByRole("option", { name: /Cypress Wood/i }),
+  );
+}
+
 async function signedInAnchor() {
   await screen.findByRole("button", { name: /choose or drag a video here/i });
 }
@@ -185,6 +205,55 @@ describe("coming back after a walkthrough settled while away", () => {
     expect(panel).not.toHaveTextContent(/was not sent/i);
     expect(panel).toHaveTextContent(/did not hear back/i);
     expect(panel).toHaveTextContent(/check uploads below before sending/i);
+  });
+
+  it("keeps the resend warning after a receipt-unknown, past picking a video", async () => {
+    // The statement is one-shot and clears when the PM moves on. The DOUBT is
+    // not: a report may exist on the server for the rest of the session. Before
+    // this, "upload, walk away, answer lost, come back, re-pick" reached a
+    // one-tap Generate with nothing on screen, while the same failure without
+    // walking away made the PM clear an explicit block first. The held key only
+    // fences an identical resend, so a different jobsite queues a second report
+    // at the general contractor.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "receipt-unknown" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    await pickVideoAndProject(user);
+
+    // The statement goes; the warning above Generate stays.
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        document.querySelector("#generate-blocked-reason")?.textContent ?? "",
+      ).toMatch(/check uploads below first/i),
+    );
+  });
+
+  it("does NOT warn after an ordinary failure, which is the control", async () => {
+    // Only a fully sent body earns the warning. Latching it on every failure
+    // would put a permanent block in front of a PM whose upload provably never
+    // reached the server.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await screen.findByTestId("detached-upload-outcome");
+
+    await pickVideoAndProject(user);
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("detached-upload-outcome")).toBeNull(),
+    );
+    expect(screen.queryByText(/check uploads below first/i)).toBeNull();
   });
 
   it("clears the statement once a new video is picked", async () => {
