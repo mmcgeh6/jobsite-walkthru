@@ -61,7 +61,15 @@ export function submissionSignature(input: SubmissionInput): string {
     input.file.size,
     input.file.lastModified,
     input.project.kind,
-    input.project.kind === "existing" ? input.project.id : input.project.name,
+    // TRIMMED, because the route stores `newProjectName.trim()`. Without this
+    // the two disagree in the one direction that costs a report: a resend whose
+    // typed name differs only by a trailing space builds a different signature,
+    // mints a different key, and queues a SECOND job against the very same
+    // stored jobsite. The whole rule of this module is to encode what the
+    // server stores, and this was the one place it did not.
+    input.project.kind === "existing"
+      ? input.project.id
+      : input.project.name.trim(),
   ]);
 }
 

@@ -586,9 +586,17 @@ router.post(
     const jobNewProjectName =
       existingProjectId === null ? newProjectName : null;
 
-    let job;
-    try {
-      [job] = await db
+    /**
+     * Queue this walkthrough, or return nothing because the key is taken.
+     *
+     * ONE function for what were two identical inserts: the ordinary path, and
+     * the re-insert after the conflicting row turned out to have been deleted.
+     * Two copies of a statement carrying a conflict target is the shape where a
+     * later edit fixes one and leaves the other, and the survivor would be a
+     * silent hole in the fence rather than a failure.
+     */
+    const queueJob = () =>
+      db
         .insert(reportJobsTable)
         .values({
           status: "queued",
@@ -619,6 +627,10 @@ router.post(
           target: [reportJobsTable.createdBy, reportJobsTable.idempotencyKey],
         })
         .returning();
+
+    let job;
+    try {
+      [job] = await queueJob();
     } catch (err) {
       req.log.error({ err }, "Failed to enqueue report generation");
       reject(500, "Failed to generate report");
@@ -720,25 +732,7 @@ router.post(
           "an accepted upload conflicted and was then gone; inserting again",
         );
         try {
-          [job] = await db
-            .insert(reportJobsTable)
-            .values({
-              status: "queued",
-              projectId: jobProjectId,
-              newProjectName: jobNewProjectName,
-              videoPath: tempVideoPath,
-              originalFilename: videoFile.originalname,
-              mimeType: videoFile.mimetype,
-              createdBy: ownerId,
-              idempotencyKey,
-            })
-            .onConflictDoNothing({
-              target: [
-                reportJobsTable.createdBy,
-                reportJobsTable.idempotencyKey,
-              ],
-            })
-            .returning();
+          [job] = await queueJob();
           // Losing THIS race means somebody else's insert won with the same
           // key, so there is a perfectly good job to answer with. Refusing
           // instead would make the PM upload the whole video again purely to

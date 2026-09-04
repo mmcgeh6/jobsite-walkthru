@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import {
   isValidIdempotencyKey,
   MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -66,6 +68,28 @@ describe("isValidIdempotencyKey", () => {
     expect(
       isValidIdempotencyKey("a".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1)),
     ).toBe(false);
+  });
+
+  it("agrees with the contract it re-states", () => {
+    // THE BOUND AND THE CLASS ARE WRITTEN TWICE, here and in `openapi.yaml`,
+    // because this is multipart and the generated zod validates JSON bodies
+    // only, so nothing in the pipeline applies the contract's own rule to a
+    // multer-parsed form. Two copies of a rule drift, and this drift is silent
+    // in the expensive direction: the contract would promise a key length the
+    // server refuses, or the server would accept one the contract forbids, and
+    // every test on both sides would stay green.
+    const spec = readFileSync(
+      path.resolve(__dirname, "../../../../lib/api-spec/openapi.yaml"),
+      "utf8",
+    );
+    const block = spec.slice(spec.indexOf("        idempotency_key:"));
+    // A positive control on the slice: an anchor that stopped matching would
+    // make every assertion below run against the whole document, or nothing.
+    expect(block).not.toHaveLength(0);
+    expect(block).toContain(`maxLength: ${MAX_IDEMPOTENCY_KEY_LENGTH}`);
+    // Quote-agnostic: prettier rewrites the YAML's single quotes to double, so
+    // matching the quoting would fail on a reformat rather than on a drift.
+    expect(block).toMatch(/pattern: ["']\^\[A-Za-z0-9_-\]\+\$["']/);
   });
 
   it("stays well under the multipart field ceiling", () => {

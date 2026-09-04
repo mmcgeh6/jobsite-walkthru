@@ -230,6 +230,30 @@ describe("what the screen says about a replay", () => {
     expect(panelSource).toContain('label="Retry"');
   });
 
+  it("falls back to the pre-fence wording when the API sends no duplicate field", async () => {
+    // The API and the static site are separate services, so rolling back only
+    // the API leaves this bundle talking to an image that has no fence and
+    // answers the old body. The uploader CASTS its JSON rather than parsing it,
+    // so nothing else would notice.
+    //
+    // An absent field must land on the cautious side: describe it as an
+    // ordinary upload rather than claim "already received, no second report"
+    // about a server that cannot make that promise. That is what falsy does
+    // here, and this test is what makes it a guarantee instead of a
+    // coincidence of `undefined` being falsy.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    await startUpload(user);
+    const req = await firstRequest(xhr);
+    req.uploadComplete();
+    req.respond(202, { job_id: 91, status: "queued" });
+
+    expect(await screen.findByTestId("upload-accepted")).toBeTruthy();
+    expect(screen.queryByTestId("upload-duplicate")).toBeNull();
+  });
+
   it("still says a FRESH upload is building, which is the control", async () => {
     // Without this the three assertions above are satisfied by a screen that
     // says "already received" to everyone, including the PM whose walkthrough

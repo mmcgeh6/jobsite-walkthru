@@ -134,7 +134,7 @@ that test believes they produce. It also refuses to run at all when its copy of
 the argv has drifted from `frame-strip.ts`, because a gate measuring something
 the product no longer does reports green about code that is not running.
 
-\*\*All five gates exit `2` for "nothing was checked", so a skip is never
+\*\*All six gates exit `2` for "nothing was checked", so a skip is never
 readable as a pass. The mobile gate exited `0` until 2026-08-16 and this section
 recorded that as a defect to avoid copying rather than to fix. It is fixed now,
 and what forced it is worth keeping: the gate was run ten times in a row against
