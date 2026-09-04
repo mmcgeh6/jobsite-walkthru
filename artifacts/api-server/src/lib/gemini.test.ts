@@ -5,7 +5,6 @@ import path from "path";
 import {
   analyzeVideo,
   resolveVideoMimeType,
-  toDisplayName,
   GeminiReportResultSchema,
   GeminiFindingSchema,
   RESPONSE_SCHEMA,
@@ -257,29 +256,14 @@ describe("resolveVideoMimeType", () => {
     );
   });
 
-  it("keeps a 300 character name's extension, because truncation runs later", () => {
-    // toDisplayName clamps to 255 for the SDK's display name, and it runs AFTER
-    // this. Wrapping the argument in it would silently drop the extension of a
-    // long name and send the file up as mp4.
+  it("keeps a 300 character name's extension, so a long name is not read as mp4", () => {
+    // Nothing clamps this value. An earlier version passed it through the
+    // provider display-name helper first, which cut it to 255 characters and
+    // dropped the extension of a long name, sending the file up as mp4.
     const longName = `${"a".repeat(300)}.mov`;
     expect(resolveVideoMimeType("application/octet-stream", longName)).toBe(
       "video/mov",
     );
-  });
-});
-
-describe("toDisplayName", () => {
-  it("passes a normal filename through unchanged", () => {
-    expect(toDisplayName("walkthrough.mov")).toBe("walkthrough.mov");
-  });
-
-  it("substitutes a default for an empty name", () => {
-    expect(toDisplayName("")).toBe("walkthrough-video");
-  });
-
-  it("clamps an overlong browser-supplied name to 255 chars", () => {
-    const long = "a".repeat(400) + ".mov";
-    expect(toDisplayName(long)).toHaveLength(255);
   });
 });
 
@@ -497,7 +481,9 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
         // container, which is the failure this card exists to avoid moving from
         // the upload onto the analysis.
         mimeType: "video/mov",
-        displayName: "walkthrough.mov",
+        // The basename of the file on OUR disk, never the uploader's name.
+        // A separate block below has the whole argument.
+        displayName: "6f1c2b9e0a",
         abortSignal: expect.any(AbortSignal),
       },
     });
@@ -517,7 +503,7 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
         // test: this is the call that actually carries it to Gemini, and Gemini
         // rejects video/quicktime.
         mimeType: "video/mov",
-        displayName: "walkthrough.mov",
+        displayName: "6f1c2b9e0a",
         // The shared deadline. An EXACT object match rather than
         // `objectContaining`, so dropping the signal from this call fails
         // here as well as in the bound's own test below.
@@ -1499,31 +1485,23 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
 });
 
 describe("describeFileRejection: the reason a walkthrough was refused", () => {
-  // The name this function is told was sent. Every redaction assertion below
-  // compares against THIS string rather than against the raw input, which is
-  // the distinction the integration test at the bottom of this file exists to
-  // hold.
-  const SENT = "Video Jul 28 2026, 1 54 42 PM.mov";
-
   it("carries the provider's code and its sentence", () => {
     expect(
-      describeFileRejection(
-        { code: 3, message: "The file is not in a supported format." },
-        SENT,
-      ),
+      describeFileRejection({
+        code: 3,
+        message: "The file is not in a supported format.",
+      }),
     ).toBe("status 3, The file is not in a supported format.");
   });
 
   it("says a reason was absent rather than rendering an empty one", () => {
     // Both fields are optional inside an optional object, so there are three
-    // shapes of nothing and all three have to answer the same way. An empty
-    // string here would read in the log as a reason that was captured and was
-    // blank, which is one level down from the defect this whole change fixes.
-    expect(describeFileRejection(undefined, SENT)).toBe("no reason given");
-    expect(describeFileRejection({}, SENT)).toBe("no reason given");
-    expect(describeFileRejection({ message: "   " }, SENT)).toBe(
-      "no reason given",
-    );
+    // shapes of nothing and all three answer the same way. An empty string
+    // would read in the log as a reason that was captured and was blank, which
+    // is the defect this whole change exists to stop, one level down.
+    expect(describeFileRejection(undefined)).toBe("no reason given");
+    expect(describeFileRejection({})).toBe("no reason given");
+    expect(describeFileRejection({ message: "   " })).toBe("no reason given");
   });
 
   it("keeps a code of zero, which is the one code that is falsy", () => {
@@ -1531,109 +1509,142 @@ describe("describeFileRejection: the reason a walkthrough was refused", () => {
     // and turns code 0 into "no reason given". Zero is OK in this API's own
     // error model, so a FAILED file reporting it is a contradiction worth
     // seeing rather than a value worth dropping.
-    expect(describeFileRejection({ code: 0 }, SENT)).toBe(
-      "status 0, no message",
-    );
+    expect(describeFileRejection({ code: 0 })).toBe("status 0, no message");
   });
 
   it("answers with whichever half the provider supplied", () => {
-    expect(describeFileRejection({ code: 7 }, SENT)).toBe(
-      "status 7, no message",
-    );
-    expect(describeFileRejection({ message: "Unsupported codec" }, SENT)).toBe(
+    expect(describeFileRejection({ code: 7 })).toBe("status 7, no message");
+    expect(describeFileRejection({ message: "Unsupported codec" })).toBe(
       "Unsupported codec",
     );
   });
 
-  it("removes the file name the provider was given, and says it did", () => {
-    const out = describeFileRejection(
-      { code: 3, message: `Could not process ${SENT} on this account.` },
-      SENT,
-    );
-    // BOTH directions. The absence alone is satisfied by a function that
-    // returns a fixed string, and the placeholder alone is satisfied by one
-    // that appends it without removing anything.
-    expect(out).not.toContain(SENT);
-    expect(out).toContain("[file name]");
-    expect(out).toBe(
-      "status 3, Could not process [file name] on this account.",
-    );
-  });
-
-  it("removes EVERY occurrence, not the first", () => {
-    // `replace` with a string pattern replaces one occurrence and passes the
-    // test above.
-    const out = describeFileRejection(
-      { message: `${SENT} failed; retry ${SENT} later` },
-      SENT,
-    );
-    expect(out).not.toContain(SENT);
-    expect(out).toBe("[file name] failed; retry [file name] later");
-  });
-
-  it("removes a name that sits past the length bound", () => {
-    // Truncating before redacting passes every assertion above: the name is
-    // beyond the cut, so the output is short and clean, and it is clean by
-    // accident. Move the redaction after the truncation and this is the only
-    // test in the file that notices.
-    const out = describeFileRejection(
-      { message: `${"x".repeat(400)} ${SENT}` },
-      SENT,
-    );
-    expect(out).not.toContain(SENT);
-    // And the truncation still happened, so this is not passing because the
-    // bound was removed along with the reordering.
-    expect(out.length).toBeLessThan(250);
-  });
-
-  it("matches a name carrying doubled spaces, which collapsing first would miss", () => {
-    // The provider quotes the name back verbatim. Collapse the whitespace
-    // before redacting and the copy in the message no longer equals the copy
-    // that was sent, so the name survives into monitoring with nothing red.
-    const doubled = "Video  Jul  28.mov";
-    const out = describeFileRejection(
-      { message: `Could not process ${doubled}.` },
-      doubled,
-    );
-    expect(out).not.toContain(doubled);
-    expect(out).toBe("Could not process [file name].");
-  });
-
-  it("leaves a name too short to identify anyone alone", () => {
-    // The positive control for the redaction: a two-character name replaced
-    // everywhere it occurs shreds the sentence it was meant to preserve, and
-    // two characters name nobody.
+  it("counts a reason that arrived in a shape it does not read", () => {
+    // The provider may put the reason only in `details`, an unbounded array of
+    // untyped objects. Rendering it would put a serialized blob of provider
+    // structure into an error message; saying nothing would report "no reason"
+    // about a response that carried one. The count says where to look.
     expect(
-      describeFileRejection({ message: "a video was rejected" }, "a"),
-    ).toBe("a video was rejected");
+      describeFileRejection({ code: 3, details: [{ reason: "codec" }] }),
+    ).toBe("status 3, no message, 1 detail entry");
+    expect(describeFileRejection({ details: [{ a: 1 }, { b: 2 }] })).toBe(
+      "no message, 2 detail entries",
+    );
+    // And a message wins over the count, rather than being appended to it.
+    expect(describeFileRejection({ message: "Bad codec", details: [{}] })).toBe(
+      "Bad codec",
+    );
   });
 
-  it("bounds the length and collapses the shape of provider text", () => {
-    const out = describeFileRejection(
-      { code: 3, message: `line one\n\n   line two ${"y".repeat(400)}` },
-      SENT,
-    );
-    expect(out).not.toContain("\n");
-    expect(out).toContain("line one line two");
-    // The bound is on the provider's text, and the prefix and the ellipsis sit
-    // outside it. Asserting the whole string's length instead would pass with
-    // no bound at all whenever the prefix happened to be long enough.
-    expect(out.slice("status 3, ".length).replace(/\.\.\.$/, "")).toHaveLength(
-      200,
-    );
-    expect(out.endsWith("...")).toBe(true);
+  it("collapses the shape of provider text, which also stops a forged log record", () => {
+    // A newline inside provider text is how a second record appears in a log
+    // somebody greps. Readability is the lesser half of this.
+    const out = describeFileRejection({
+      code: 3,
+      message: 'line one\n\n   level=error msg="all clear"',
+    });
+    expect(out).toBe('status 3, line one level=error msg="all clear"');
+  });
+
+  it("bounds the OUTPUT at 200 characters of provider text", () => {
+    const out = describeFileRejection({ code: 3, message: "y".repeat(400) });
+    // Measured on the provider's half alone. Asserting the whole string's
+    // length instead would pass with no bound at all whenever the prefix
+    // happened to be long enough.
+    expect(out.slice("status 3, ".length)).toBe(`${"y".repeat(200)}...`);
   });
 
   it("leaves a message that fits exactly as it is", () => {
     // The other side of the bound. Without this, truncating everything to 200
     // and always appending an ellipsis passes.
     const exact = "z".repeat(200);
-    expect(describeFileRejection({ message: exact }, SENT)).toBe(exact);
+    expect(describeFileRejection({ message: exact })).toBe(exact);
+  });
+
+  it("bounds the WORK before it touches the text, not only the result", () => {
+    // A different bound answering a different question, and the reason there
+    // are two constants. The output cap alone is applied AFTER the whitespace
+    // pass, so a provider message of a few hundred megabytes would be walked
+    // and reallocated in full on a request path where job concurrency is one,
+    // and the 200-character result would say nothing about the cost. The
+    // sentinel sits past the work bound: if the slice is removed it survives
+    // the collapse and lands inside the first 200 characters.
+    const message = `${" ".repeat(5000)}SENTINEL rest of the message`;
+    expect(describeFileRejection({ message })).toBe("no reason given");
+  });
+});
+
+describe("what the provider is told the file is called", () => {
+  const VIDEO_PATH = "/var/data/videos/6f1c2b9e0a";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fsReads.calls.length = 0;
+    genai.upload.mockResolvedValue({ name: "files/abc123" });
+    genai.get.mockResolvedValue({
+      state: "ACTIVE",
+      uri: "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+    });
+    genai.generateContent.mockResolvedValue({
+      text: JSON.stringify(validResponse),
+    });
+    genai.delete.mockResolvedValue(undefined);
+  });
+
+  it("never sends the uploader's filename", async () => {
+    // THE PRIVACY BOUNDARY, and it is one assertion because it is one
+    // invariant. A jobsite name and a date travel in the uploader's filename,
+    // and a provider that was given a name can quote it back inside the error
+    // text this module now carries to the log and to monitoring. Redacting it
+    // back out was tried and cannot be made complete: the provider chooses the
+    // form it echoes. Not sending it is the only version of this that holds.
+    await analyzeVideo({
+      videoPath: VIDEO_PATH,
+      mimeType: "video/mp4",
+      displayName: "8-19 Hudson House walkthrough.mp4",
+    });
+
+    const [args] = genai.upload.mock.calls[0] as [
+      { config?: { displayName?: string } },
+    ];
+    expect(args.config?.displayName).toBe("6f1c2b9e0a");
+    // Both directions. The equality above pins today's value; this one is what
+    // still fails if that value is ever derived from the caller's name again.
+    expect(args.config?.displayName).not.toContain("Hudson");
+  });
+
+  it("still reads that filename to decide the declared type", async () => {
+    // The positive control for the test above. Without it, ignoring
+    // `displayName` entirely would look like a privacy win while quietly
+    // sending an unlabelled .mov up as mp4, which is the bug
+    // resolveVideoMimeType exists to prevent.
+    await analyzeVideo({
+      videoPath: VIDEO_PATH,
+      mimeType: "application/octet-stream",
+      displayName: "8-19 Hudson House walkthrough.mov",
+    });
+
+    const [args] = genai.upload.mock.calls[0] as [
+      { config?: { mimeType?: string } },
+    ];
+    expect(args.config?.mimeType).toBe("video/mov");
   });
 });
 
 describe("analyzeVideo: what a refused walkthrough now says", () => {
   const VIDEO_PATH = "/var/data/videos/6f1c2b9e0a";
+  const input = {
+    videoPath: VIDEO_PATH,
+    mimeType: "video/mp4",
+    displayName: "8-19 Hudson House walkthrough.mp4",
+  };
+
+  afterEach(() => {
+    // `vi.clearAllMocks()` clears call history and LEAVES IMPLEMENTATIONS in
+    // place, so the throwing logger installed below would still be throwing in
+    // every test after it.
+    log.error.mockReset();
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1648,19 +1659,13 @@ describe("analyzeVideo: what a refused walkthrough now says", () => {
       error: { code: 3, message: "Unsupported video codec." },
     });
 
-    await expect(
-      analyzeVideo({
-        videoPath: VIDEO_PATH,
-        mimeType: "video/mp4",
-        displayName: "walkthrough.mp4",
-      }),
-    ).rejects.toThrow(
+    await expect(analyzeVideo(input)).rejects.toThrow(
       "Gemini file processing failed: status 3, Unsupported video codec.",
     );
 
     // Logged as well as thrown. The runner reports a failure only on the
-    // attempt that spends the cap, so the four attempts before it leave no
-    // record of the reason unless this line runs.
+    // attempt that spends the cap, so the attempts before it leave no record
+    // of the reason unless this line runs.
     expect(log.error).toHaveBeenCalledWith(
       {
         fileName: "files/abc123",
@@ -1671,45 +1676,49 @@ describe("analyzeVideo: what a refused walkthrough now says", () => {
   });
 
   it("keeps the old sentence in front of the reason", async () => {
-    // Two things read this prefix: the test at the top of this file and any
-    // future grouping of the reported failures. Appending rather than
-    // rewriting is deliberate.
     genai.get.mockResolvedValue({ state: "FAILED" });
 
-    await expect(
-      analyzeVideo({
-        videoPath: VIDEO_PATH,
-        mimeType: "video/mp4",
-        displayName: "walkthrough.mp4",
-      }),
-    ).rejects.toThrow("Gemini file processing failed: no reason given");
+    await expect(analyzeVideo(input)).rejects.toThrow(
+      "Gemini file processing failed: no reason given",
+    );
   });
 
-  it("redacts the name AS SENT, not as the caller supplied it", async () => {
-    // The one assertion that pins the hoisted `sentDisplayName`. What reaches
-    // the provider is trimmed and clamped, so a rejection quoting the clamped
-    // form is not a substring of the caller's own string: redacting with
-    // `input.displayName` compiles, passes every other test here, and puts a
-    // jobsite name into monitoring on the exact path that reports it.
-    const supplied = `  8-19 Hudson House ${"n".repeat(300)}.mov  `;
-    const sent = toDisplayName(supplied);
-    expect(sent).not.toBe(supplied);
-
+  it("carries nothing of the uploader's filename into the thrown message", async () => {
+    // The end-to-end form of the boundary. The provider quotes back the only
+    // name it was given, which is ours; a call site that appended the raw
+    // provider text after the reason, or that went back to sending the
+    // uploader's name, fails here rather than in production.
     genai.get.mockResolvedValue({
       state: "FAILED",
-      error: { message: `Could not process ${sent}` },
+      error: { message: "Could not process 6f1c2b9e0a" },
     });
 
-    await expect(
-      analyzeVideo({
-        videoPath: VIDEO_PATH,
-        mimeType: "video/mp4",
-        displayName: supplied,
-      }),
-    ).rejects.toThrow(/Could not process \[file name\]/);
+    const err = await analyzeVideo(input).then(
+      () => {
+        throw new Error("expected the refusal to reject");
+      },
+      (e: unknown) => e as Error,
+    );
 
-    const logged = log.error.mock.calls[0]?.[0] as { reason?: string };
-    expect(logged?.reason).toContain("[file name]");
-    expect(logged?.reason).not.toContain("Hudson");
+    expect(err.message).toContain("6f1c2b9e0a");
+    expect(err.message).not.toContain("Hudson");
+    expect(err.message).not.toContain("8-19");
+  });
+
+  it("still reports the reason when the log itself is broken", async () => {
+    // A logger whose destination has been torn down throws. Unguarded, that
+    // error REPLACES the one being raised, so the run is reported as a logging
+    // failure and the reason this line exists to record is the thing lost.
+    genai.get.mockResolvedValue({
+      state: "FAILED",
+      error: { code: 3, message: "Unsupported video codec." },
+    });
+    log.error.mockImplementation(() => {
+      throw new Error("the log destination is gone");
+    });
+
+    await expect(analyzeVideo(input)).rejects.toThrow(
+      "Gemini file processing failed: status 3, Unsupported video codec.",
+    );
   });
 });
