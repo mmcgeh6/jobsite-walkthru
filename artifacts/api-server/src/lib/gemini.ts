@@ -1,4 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
+import type { FileStatus } from "@google/genai";
 import { z } from "zod/v4";
 import { logger } from "./logger";
 import { SITE_STATUSES } from "./status-vocabulary";
@@ -313,6 +314,54 @@ export function toDisplayName(originalName: string): string {
   return trimmed.slice(0, MAX_DISPLAY_NAME_LENGTH);
 }
 
+// Gemini's own reason for rejecting a file, made safe to carry in an error
+// message. Everything below exists because that message now travels further
+// than this process.
+//
+// THE DISPLAY NAME WE SENT IS REDACTED. It is the uploader's original
+// filename, a jobsite name and a date travel inside it, and the provider is
+// free to quote it back in its own text. Until now that text went nowhere, so
+// this was not a leak; putting it in the thrown message makes it one, because
+// that message is what reaches monitoring, where no jobsite identifier may
+// ride an error event. The match is an exact substring of the string actually
+// sent rather than a pattern, so it cannot mistake prose for a name.
+//
+// Below MIN_REDACTABLE_NAME_LENGTH it is left alone: a name that short is not
+// identifying, and replacing every occurrence of one or two characters would
+// shred the sentence it is trying to preserve.
+//
+// THE ABSENCE IS SPELLED OUT. `error` is optional on a FAILED file and both of
+// its fields are optional within it, so returning an empty string would read
+// as a reason that was captured and was blank, which is the failure this card
+// exists to stop repeating one level down.
+//
+// LENGTH IS BOUNDED AND WHITESPACE COLLAPSED, in that order. The redaction
+// runs first so a truncation can never cut a name in half and leave the half
+// behind, and the collapse runs after it so a name carrying two spaces is
+// still matched verbatim rather than against a normalized copy of itself.
+const MAX_REJECTION_REASON_LENGTH = 200;
+const MIN_REDACTABLE_NAME_LENGTH = 4;
+const REDACTED_NAME = "[file name]";
+
+export function describeFileRejection(
+  status: FileStatus | undefined,
+  sentDisplayName: string,
+): string {
+  const code = typeof status?.code === "number" ? status.code : undefined;
+  let message = typeof status?.message === "string" ? status.message : "";
+  if (message && sentDisplayName.length >= MIN_REDACTABLE_NAME_LENGTH) {
+    message = message.replaceAll(sentDisplayName, REDACTED_NAME);
+  }
+  message = message.replace(/\s+/g, " ").trim();
+  if (message.length > MAX_REJECTION_REASON_LENGTH) {
+    message = `${message.slice(0, MAX_REJECTION_REASON_LENGTH)}...`;
+  }
+  if (code === undefined) {
+    return message || "no reason given";
+  }
+  return message ? `status ${code}, ${message}` : `status ${code}, no message`;
+}
+
 export interface AnalyzeVideoInput {
   /** Absolute path to the uploaded video on local disk. */
   videoPath: string;
@@ -334,6 +383,10 @@ export async function analyzeVideo(
     input.mimeType,
     input.displayName,
   );
+  // Computed once, because the redaction in `describeFileRejection` can only
+  // remove the exact string the provider was given. Two calls would compile,
+  // pass, and silently stop redacting the day either side gained a rule.
+  const sentDisplayName = toDisplayName(input.displayName);
   logger.info(
     { videoPath: input.videoPath, mimeType: resolvedMimeType },
     "Uploading video to Gemini Files API",
@@ -514,7 +567,7 @@ export async function analyzeVideo(
         file: input.videoPath,
         config: {
           mimeType: resolvedMimeType,
-          displayName: toDisplayName(input.displayName),
+          displayName: sentDisplayName,
           abortSignal: deadline.signal,
         },
       }),
@@ -609,7 +662,18 @@ export async function analyzeVideo(
 
       while (fileInfo.state !== "ACTIVE") {
         if (fileInfo.state === "FAILED") {
-          throw new Error("Gemini file processing failed");
+          const reason = describeFileRejection(fileInfo.error, sentDisplayName);
+          // LOGGED HERE AS WELL AS THROWN, and the duplication is the point.
+          // The runner reports a failure only on the attempt that spends the
+          // cap, so without this line the four attempts before it leave no
+          // record at all, and a rejection that cleared on a later attempt
+          // leaves none ever. `fileInfo.name` is the provider's own generated
+          // handle, not ours.
+          logger.error(
+            { fileName: uploadedFile.name, reason },
+            "Gemini rejected the walkthrough",
+          );
+          throw new Error(`Gemini file processing failed: ${reason}`);
         }
         await race(sleep(POLL_INTERVAL_MS));
         fileInfo = await pollOnce();

@@ -13,6 +13,7 @@ import {
   POLL_INTERVAL_MS,
   CLEANUP_TIMEOUT_MS,
   GeminiDeadlineError,
+  describeFileRejection,
 } from "./gemini";
 
 // The Gemini SDK, stubbed for the whole file.
@@ -1494,5 +1495,221 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
     expect(typeof fieldsFor("Video uploaded")?.uploadMs).toBe("number");
     expect(typeof fieldsFor("File is ACTIVE")?.pollMs).toBe("number");
     expect(typeof fieldsFor("Received response")?.generateMs).toBe("number");
+  });
+});
+
+describe("describeFileRejection: the reason a walkthrough was refused", () => {
+  // The name this function is told was sent. Every redaction assertion below
+  // compares against THIS string rather than against the raw input, which is
+  // the distinction the integration test at the bottom of this file exists to
+  // hold.
+  const SENT = "Video Jul 28 2026, 1 54 42 PM.mov";
+
+  it("carries the provider's code and its sentence", () => {
+    expect(
+      describeFileRejection(
+        { code: 3, message: "The file is not in a supported format." },
+        SENT,
+      ),
+    ).toBe("status 3, The file is not in a supported format.");
+  });
+
+  it("says a reason was absent rather than rendering an empty one", () => {
+    // Both fields are optional inside an optional object, so there are three
+    // shapes of nothing and all three have to answer the same way. An empty
+    // string here would read in the log as a reason that was captured and was
+    // blank, which is one level down from the defect this whole change fixes.
+    expect(describeFileRejection(undefined, SENT)).toBe("no reason given");
+    expect(describeFileRejection({}, SENT)).toBe("no reason given");
+    expect(describeFileRejection({ message: "   " }, SENT)).toBe(
+      "no reason given",
+    );
+  });
+
+  it("keeps a code of zero, which is the one code that is falsy", () => {
+    // `status?.code ? ... : undefined` passes every other test in this block
+    // and turns code 0 into "no reason given". Zero is OK in this API's own
+    // error model, so a FAILED file reporting it is a contradiction worth
+    // seeing rather than a value worth dropping.
+    expect(describeFileRejection({ code: 0 }, SENT)).toBe(
+      "status 0, no message",
+    );
+  });
+
+  it("answers with whichever half the provider supplied", () => {
+    expect(describeFileRejection({ code: 7 }, SENT)).toBe(
+      "status 7, no message",
+    );
+    expect(describeFileRejection({ message: "Unsupported codec" }, SENT)).toBe(
+      "Unsupported codec",
+    );
+  });
+
+  it("removes the file name the provider was given, and says it did", () => {
+    const out = describeFileRejection(
+      { code: 3, message: `Could not process ${SENT} on this account.` },
+      SENT,
+    );
+    // BOTH directions. The absence alone is satisfied by a function that
+    // returns a fixed string, and the placeholder alone is satisfied by one
+    // that appends it without removing anything.
+    expect(out).not.toContain(SENT);
+    expect(out).toContain("[file name]");
+    expect(out).toBe(
+      "status 3, Could not process [file name] on this account.",
+    );
+  });
+
+  it("removes EVERY occurrence, not the first", () => {
+    // `replace` with a string pattern replaces one occurrence and passes the
+    // test above.
+    const out = describeFileRejection(
+      { message: `${SENT} failed; retry ${SENT} later` },
+      SENT,
+    );
+    expect(out).not.toContain(SENT);
+    expect(out).toBe("[file name] failed; retry [file name] later");
+  });
+
+  it("removes a name that sits past the length bound", () => {
+    // Truncating before redacting passes every assertion above: the name is
+    // beyond the cut, so the output is short and clean, and it is clean by
+    // accident. Move the redaction after the truncation and this is the only
+    // test in the file that notices.
+    const out = describeFileRejection(
+      { message: `${"x".repeat(400)} ${SENT}` },
+      SENT,
+    );
+    expect(out).not.toContain(SENT);
+    // And the truncation still happened, so this is not passing because the
+    // bound was removed along with the reordering.
+    expect(out.length).toBeLessThan(250);
+  });
+
+  it("matches a name carrying doubled spaces, which collapsing first would miss", () => {
+    // The provider quotes the name back verbatim. Collapse the whitespace
+    // before redacting and the copy in the message no longer equals the copy
+    // that was sent, so the name survives into monitoring with nothing red.
+    const doubled = "Video  Jul  28.mov";
+    const out = describeFileRejection(
+      { message: `Could not process ${doubled}.` },
+      doubled,
+    );
+    expect(out).not.toContain(doubled);
+    expect(out).toBe("Could not process [file name].");
+  });
+
+  it("leaves a name too short to identify anyone alone", () => {
+    // The positive control for the redaction: a two-character name replaced
+    // everywhere it occurs shreds the sentence it was meant to preserve, and
+    // two characters name nobody.
+    expect(
+      describeFileRejection({ message: "a video was rejected" }, "a"),
+    ).toBe("a video was rejected");
+  });
+
+  it("bounds the length and collapses the shape of provider text", () => {
+    const out = describeFileRejection(
+      { code: 3, message: `line one\n\n   line two ${"y".repeat(400)}` },
+      SENT,
+    );
+    expect(out).not.toContain("\n");
+    expect(out).toContain("line one line two");
+    // The bound is on the provider's text, and the prefix and the ellipsis sit
+    // outside it. Asserting the whole string's length instead would pass with
+    // no bound at all whenever the prefix happened to be long enough.
+    expect(out.slice("status 3, ".length).replace(/\.\.\.$/, "")).toHaveLength(
+      200,
+    );
+    expect(out.endsWith("...")).toBe(true);
+  });
+
+  it("leaves a message that fits exactly as it is", () => {
+    // The other side of the bound. Without this, truncating everything to 200
+    // and always appending an ellipsis passes.
+    const exact = "z".repeat(200);
+    expect(describeFileRejection({ message: exact }, SENT)).toBe(exact);
+  });
+});
+
+describe("analyzeVideo: what a refused walkthrough now says", () => {
+  const VIDEO_PATH = "/var/data/videos/6f1c2b9e0a";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fsReads.calls.length = 0;
+    genai.upload.mockResolvedValue({ name: "files/abc123" });
+    genai.delete.mockResolvedValue(undefined);
+  });
+
+  it("puts the provider's reason in the error and in the log", async () => {
+    genai.get.mockResolvedValue({
+      state: "FAILED",
+      error: { code: 3, message: "Unsupported video codec." },
+    });
+
+    await expect(
+      analyzeVideo({
+        videoPath: VIDEO_PATH,
+        mimeType: "video/mp4",
+        displayName: "walkthrough.mp4",
+      }),
+    ).rejects.toThrow(
+      "Gemini file processing failed: status 3, Unsupported video codec.",
+    );
+
+    // Logged as well as thrown. The runner reports a failure only on the
+    // attempt that spends the cap, so the four attempts before it leave no
+    // record of the reason unless this line runs.
+    expect(log.error).toHaveBeenCalledWith(
+      {
+        fileName: "files/abc123",
+        reason: "status 3, Unsupported video codec.",
+      },
+      "Gemini rejected the walkthrough",
+    );
+  });
+
+  it("keeps the old sentence in front of the reason", async () => {
+    // Two things read this prefix: the test at the top of this file and any
+    // future grouping of the reported failures. Appending rather than
+    // rewriting is deliberate.
+    genai.get.mockResolvedValue({ state: "FAILED" });
+
+    await expect(
+      analyzeVideo({
+        videoPath: VIDEO_PATH,
+        mimeType: "video/mp4",
+        displayName: "walkthrough.mp4",
+      }),
+    ).rejects.toThrow("Gemini file processing failed: no reason given");
+  });
+
+  it("redacts the name AS SENT, not as the caller supplied it", async () => {
+    // The one assertion that pins the hoisted `sentDisplayName`. What reaches
+    // the provider is trimmed and clamped, so a rejection quoting the clamped
+    // form is not a substring of the caller's own string: redacting with
+    // `input.displayName` compiles, passes every other test here, and puts a
+    // jobsite name into monitoring on the exact path that reports it.
+    const supplied = `  8-19 Hudson House ${"n".repeat(300)}.mov  `;
+    const sent = toDisplayName(supplied);
+    expect(sent).not.toBe(supplied);
+
+    genai.get.mockResolvedValue({
+      state: "FAILED",
+      error: { message: `Could not process ${sent}` },
+    });
+
+    await expect(
+      analyzeVideo({
+        videoPath: VIDEO_PATH,
+        mimeType: "video/mp4",
+        displayName: supplied,
+      }),
+    ).rejects.toThrow(/Could not process \[file name\]/);
+
+    const logged = log.error.mock.calls[0]?.[0] as { reason?: string };
+    expect(logged?.reason).toContain("[file name]");
+    expect(logged?.reason).not.toContain("Hudson");
   });
 });
