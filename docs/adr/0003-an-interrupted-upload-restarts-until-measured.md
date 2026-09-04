@@ -1,6 +1,15 @@
 # ADR 0003: An interrupted walkthrough upload restarts, until the field says otherwise
 
 - **Status:** Accepted (TACL, 2026-09-04). Decision owner: Bruno (technical lead).
+  **Verified in production 2026-09-04:** a 301MB upload stopped at 30 percent
+  produced an aborted event with quarter 1 and the partial count on the log
+  line; a connection dropped at 100MB of 300MB did the same; two complete
+  uploads produced received events with quarter 4 and a count equal to the
+  declared length; and a 60MB body throttled to take 381 seconds, above the
+  old five minute default, was received. The host's proxy passes bodies
+  through unbuffered and un-chunked, and the raised bound reaches the API.
+  The trigger query returned zero with the QA account excluded and two
+  without it.
 - **Scope:** what happens when a walkthrough upload dies part way, which
   mechanism will change that, and the measurement that decides when.
 
