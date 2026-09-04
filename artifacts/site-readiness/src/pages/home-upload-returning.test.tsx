@@ -150,6 +150,24 @@ describe("coming back after a walkthrough settled while away", () => {
     expect(screen.queryByTestId("upload-failure")).toBeNull();
   });
 
+  it("moves focus to the statement, which is what actually announces it", async () => {
+    // A `role="status"` that is already populated when it mounts is announced
+    // inconsistently, and `error-panel.tsx` records iOS VoiceOver as the case
+    // that misses it silently. iOS Safari is most of this fleet and this
+    // statement is shown exactly once, so the region alone is not enough.
+    stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(() => settleUpload(1, { kind: "failed" }));
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    const heading = panel.querySelector("p");
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    // Programmatic destination only, never a stop in the tab order.
+    expect(heading).toHaveAttribute("tabindex", "-1");
+  });
+
   it("says a success was received, and points at Uploads", async () => {
     stubAll();
     stubXhr();

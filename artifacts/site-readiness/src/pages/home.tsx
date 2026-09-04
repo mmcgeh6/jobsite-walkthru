@@ -309,6 +309,16 @@ export function Home() {
   const [detachedOutcome, setDetachedOutcome] = useState<{
     outcome: SettledOutcome;
   } | null>(null);
+  const detachedOutcomeRef = useRef<HTMLParagraphElement>(null);
+
+  // Announced by MOVING FOCUS, not by trusting the region to speak on mount.
+  // See the block's own comment: a populated `role="status"` is the case
+  // `error-panel.tsx` records iOS VoiceOver missing, and this statement is
+  // shown exactly once.
+  useEffect(() => {
+    if (!detachedOutcome) return;
+    detachedOutcomeRef.current?.focus();
+  }, [detachedOutcome]);
 
   // Consumed in an EFFECT, never during render. React 19 can finish a render
   // and reject it before commit when a `useSyncExternalStore` snapshot moves
@@ -759,9 +769,19 @@ export function Home() {
                 nothing when pressed, which is the exact defect this screen has
                 already shipped twice.
 
-                `role="status"` rather than moving focus. This page already owns
-                a focus contract through `restoreFocusRef`, and a second thing
-                taking focus on mount gives one render two focus owners.
+                FOCUS MOVES TO IT, rather than trusting the live region alone.
+                A `role="status"` that is already populated when it mounts is
+                announced inconsistently, and `error-panel.tsx` records iOS
+                VoiceOver as the case where it is silently missed. iOS Safari is
+                most of this fleet, and this statement is one-shot: it reports
+                something that happened while the project manager was away and
+                it is never shown again. The role stays for the readers it does
+                reach; the focus move is what makes it deterministic.
+
+                It does not race this page's other focus owner. `restoreFocusRef`
+                fires on a file pick, which is an event, and this fires on mount.
+                The in-flight block below gets no focus move, because it
+                describes a state that persists and can simply be read.
               */}
               {detachedOutcome && (
                 <div
@@ -769,7 +789,14 @@ export function Home() {
                   role="status"
                   className="mb-6 border-2 border-foreground p-4 space-y-2"
                 >
-                  <p className="text-base font-semibold">
+                  <p
+                    ref={detachedOutcomeRef}
+                    // Focusable only programmatically: a destination for the
+                    // focus move, never a stop in the tab order. Same shape as
+                    // `error-panel.tsx`.
+                    tabIndex={-1}
+                    className="text-base font-semibold text-balance"
+                  >
                     {detachedOutcome.outcome.kind === "accepted"
                       ? detachedOutcome.outcome.duplicate
                         ? "Already received while you were away."
@@ -778,7 +805,7 @@ export function Home() {
                         ? "That upload was stopped."
                         : "That upload did not finish."}
                   </p>
-                  <p className="text-base">
+                  <p className="text-base text-balance">
                     {detachedOutcome.outcome.kind === "accepted"
                       ? detachedOutcome.outcome.duplicate
                         ? "The same walkthrough, so there is no second report."
@@ -793,10 +820,10 @@ export function Home() {
                   role="status"
                   className="mb-6 border-2 border-foreground p-4 space-y-2"
                 >
-                  <p className="text-base font-semibold">
+                  <p className="text-base font-semibold text-balance">
                     A walkthrough is still uploading.
                   </p>
-                  <p className="text-base">
+                  <p className="text-base text-balance">
                     Leave this page open or move around the app, either is fine.
                     Do not close the tab.
                   </p>
