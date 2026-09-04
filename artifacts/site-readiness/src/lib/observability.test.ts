@@ -634,6 +634,20 @@ describe("a DOM breadcrumb's selector carries attribute VALUES", () => {
     ).toBe("div.data-[dropzone=chosen]:border-primary[title]");
   });
 
+  it("leaves a message that is not a selector completely alone", () => {
+    // A breadcrumb message is not always a CSS selector: console breadcrumbs
+    // carry whatever was logged. Without the no-bracket short circuit, a
+    // console line that merely CONTAINS an equals and a quote gets truncated
+    // (`clicked width="1024" on the panel` becomes `clicked width]`), which
+    // destroys legitimate content and is the opposite failure to a leak.
+    expect(stripAttributeValues('clicked width="1024" on the panel')).toBe(
+      'clicked width="1024" on the panel',
+    );
+    expect(stripAttributeValues("saving report, revision=7")).toBe(
+      "saving report, revision=7",
+    );
+  });
+
   it("stays linear on a long run of unclosed brackets", () => {
     // The pairing test to the one this file already keeps for stripUrlsInText.
     // The regex this replaced was quadratic on exactly this shape and ran on
