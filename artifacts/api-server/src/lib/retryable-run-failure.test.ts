@@ -170,6 +170,20 @@ describe("isRetryableRunFailure", () => {
 });
 
 describe("isTerminalRunFailure", () => {
+  /**
+   * THE VALUE, pinned once and on its own. Everything else in this block
+   * drives the constant, which is right for the mechanism and blind to the
+   * constant being wrong: change it to 4 and every other assertion here and in
+   * the runner stays green while a real status 3 gets its retries back.
+   *
+   * 3 is `INVALID_ARGUMENT` in Google's canonical status codes, and it is what
+   * production answered on every one of the twenty attempts measured before
+   * this shipped.
+   */
+  it("is the provider's invalid-argument code, and not a code we chose", () => {
+    expect(PROVIDER_INVALID_ARGUMENT).toBe(3);
+  });
+
   it("recognises the one verdict a second attempt cannot change", () => {
     expect(
       isTerminalRunFailure(

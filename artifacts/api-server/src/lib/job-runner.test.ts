@@ -3441,7 +3441,13 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
 
     const terminal = updates.find((u) => u.values.status === "failed");
     expect(terminal).toBeDefined();
-    expect(terminal!.values.error).toMatch(/could not be read as a video/);
+    // THE WHOLE SENTENCE, not a phrase inside it. A substring match passes on
+    // copy that has lost its second half, and this string is the only thing
+    // the project manager is told about a walkthrough that will never produce
+    // a report.
+    expect(terminal!.values.error).toBe(
+      "This walkthrough could not be read as a video, so no report was built.",
+    );
     expect(terminal!.values.error).not.toMatch(/went wrong while building/);
     // NOTHING OF THE PROVIDER'S OWN WORDS, which is the same boundary
     // `gemini.ts` keeps on the way in. The reason lives in the server log.
@@ -3467,6 +3473,11 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     // let retention bound it in bytes. A press of Retry now costs seconds
     // rather than the whole budget.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    // PAIRED WITH THE OUTCOME, because the file assertion alone passes with
+    // this whole feature reverted: the old code requeued attempt 1 and kept
+    // the video too, so the survival proves nothing on its own.
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
   });
 
   it("raises no Sentry event, because this is an answer and not a fault", async () => {
