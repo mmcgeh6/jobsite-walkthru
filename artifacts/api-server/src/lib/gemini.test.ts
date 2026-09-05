@@ -12,7 +12,9 @@ import {
   POLL_INTERVAL_MS,
   CLEANUP_TIMEOUT_MS,
   GeminiDeadlineError,
+  GeminiFileRejectedError,
   describeFileRejection,
+  rejectionStatusCode,
 } from "./gemini";
 
 // The Gemini SDK, stubbed for the whole file.
@@ -1768,5 +1770,49 @@ describe("analyzeVideo: what a refused walkthrough now says", () => {
     await expect(analyzeVideo(input)).rejects.toThrow(
       "Gemini file processing failed: status 3, Unsupported video codec.",
     );
+  });
+
+  // The code has to survive the throw, because the runner's retry policy reads
+  // it and nothing else on this path can tell an input verdict from the
+  // provider having a bad minute. Asserting the MESSAGE would pass with the
+  // code dropped, which is exactly the mutation these three exist to kill.
+  it.each([
+    ["a numeric code", { code: 3, message: "Unsupported video codec." }, 3],
+    ["a different numeric code", { code: 14, message: "Try again." }, 14],
+    ["a message with no code at all", { message: "Try again." }, undefined],
+    ["no error object at all", undefined, undefined],
+  ])("carries %s through as the thrown code", async (_label, error, code) => {
+    genai.get.mockResolvedValue({
+      state: "FAILED",
+      ...(error ? { error } : {}),
+    });
+
+    const err = await analyzeVideo(input).then(
+      () => {
+        throw new Error("expected the refusal to reject");
+      },
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(GeminiFileRejectedError);
+    expect((err as GeminiFileRejectedError).code).toBe(code);
+  });
+});
+
+describe("rejectionStatusCode", () => {
+  // The absence cases matter more than the present one: `undefined` is what
+  // keeps a FAILED with an unreadable status inside the retry budget, and a
+  // guard that answered 0 or NaN for any of these would take the retries away
+  // from a walkthrough that might have gone through on the next attempt.
+  it.each([
+    ["a number", { code: 3 }, 3],
+    ["zero, which is a code like any other", { code: 0 }, 0],
+    ["a string that looks like one", { code: "3" }, undefined],
+    ["a missing code", { message: "no code here" }, undefined],
+    ["no status at all", undefined, undefined],
+  ])("reads %s", (_label, status, expected) => {
+    expect(
+      rejectionStatusCode(status as Parameters<typeof rejectionStatusCode>[0]),
+    ).toBe(expected);
   });
 });

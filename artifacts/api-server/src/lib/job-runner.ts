@@ -12,7 +12,10 @@ import {
 } from "@workspace/db";
 import { runReportPipeline } from "./report-pipeline";
 import { GeminiDeadlineError } from "./gemini-errors";
-import { isRetryableRunFailure } from "./retryable-run-failure";
+import {
+  isRetryableRunFailure,
+  isTerminalRunFailure,
+} from "./retryable-run-failure";
 import { enforceFailedVideoRetention } from "./failed-video-retention";
 import {
   archiveWalkthrough,
@@ -454,6 +457,28 @@ export const VIDEO_SWEEP_GRACE_MS = 60 * 60 * 1000;
 const GENERIC_FAILURE =
   "Something went wrong while building this report from your walkthrough.";
 
+/**
+ * What the PM is told when the analysis provider refused the file itself.
+ *
+ * A SECOND SENTENCE rather than a reason appended to the first, because the
+ * two describe different situations and the recovery differs. The generic one
+ * is right for a fault nobody has named, where sending the same walkthrough
+ * again is a reasonable thing to try. This one is right where the provider has
+ * already looked at those exact bytes and said no, and where the recording
+ * itself is what has to change.
+ *
+ * IT CARRIES NOTHING FROM THE PROVIDER, under the same rule as its sibling. The
+ * provider's own words are attacker-influenced text in a field the PM reads,
+ * and they are already in the server log where an operator can find them. What
+ * survives the crossing is the fact, not the quote.
+ *
+ * It states what happened and stops, deliberately. The panel is what says what
+ * to do, because whether the walkthrough is still stored is a fact about now
+ * and this sentence is written once.
+ */
+const REFUSED_WALKTHROUGH =
+  "This walkthrough could not be read as a video, so no report was built.";
+
 // Deliberately does NOT name a restart any more. Since a Gemini deadline spends
 // the same `attempts` budget, this sentence is reachable for a job that a
 // restart interrupted exactly once, and telling a PM their upload failed for a
@@ -853,7 +878,20 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // that ran out of space sheds its 500MB rather than holding it. A version
     // that kept the file at the cap was built first and was worse on precisely
     // that case, which is the one where holding hurts.
-    if (canRetryJob(job.attempts)) {
+    // THE ONE FAILURE THAT DOES NOT GET THE BUDGET, and it is a carve-out from
+    // the paragraph above rather than a competing rule. That paragraph's
+    // argument is that retrying something broken costs one attempt while not
+    // retrying something recoverable costs the PM a re-film, so retry by
+    // default. It holds wherever the two are indistinguishable. Here they are
+    // not: the provider answered with the code that means the file itself is
+    // invalid, so the second attempt is not a cheap insurance policy, it is
+    // 110 more seconds of a queue whose concurrency is 1, three times over,
+    // with a real walkthrough possibly waiting behind it.
+    //
+    // Measured before this branch existed: 7m20s from upload to verdict, for
+    // an answer the provider gave in 5 seconds.
+    const refused = isTerminalRunFailure(err);
+    if (canRetryJob(job.attempts) && !refused) {
       // No Sentry event: this is an expected, handled retry, and the runner
       // would otherwise report an error every time the mechanism WORKED.
       logger.warn(
@@ -885,7 +923,14 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // Sentry gets the real error too — pino never forwards it, and this is
       // the failure the PM actually feels in the field. (ClickUp 86bba0335)
       logger.error({ err, jobId: job.id }, "Report generation failed");
-      captureJobError(err, "report_generation", job.id);
+      // EXCEPT for a refusal, which is an answer rather than a fault. Sentry
+      // is where an operator learns that something is wrong with the product;
+      // a walkthrough the provider cannot decode is the product working and
+      // saying so, and one alert per bad recording trains the reader to ignore
+      // the issue. `gemini.ts` already logs the provider's own reason on this
+      // path, with the file handle, so nothing is lost that an operator can
+      // act on. (ClickUp 86bbvan3g)
+      if (!refused) captureJobError(err, "report_generation", job.id);
       // KEEP THE VIDEO WHEN WE GAVE UP AT A BOUND RATHER THAN ON THE WORK.
       //
       // THREE WAYS TO REACH HERE, not the two the list below enumerates. The
@@ -954,7 +999,7 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // because it is the one place an operator can tell a bound from a data
       // failure. A reader who deletes it as dead will lose that and nothing
       // else.
-      outcome = { error: GENERIC_FAILURE };
+      outcome = { error: refused ? REFUSED_WALKTHROUGH : GENERIC_FAILURE };
     }
   }
 
