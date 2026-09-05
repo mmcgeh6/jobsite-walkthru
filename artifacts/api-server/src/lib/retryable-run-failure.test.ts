@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { GeminiDeadlineError } from "./gemini-errors";
+import {
+  GeminiDeadlineError,
+  GeminiFileRejectedError,
+  PROVIDER_INVALID_ARGUMENT,
+} from "./gemini-errors";
 import {
   isRetryableRunFailure,
+  isTerminalRunFailure,
   RESOURCE_BOUND_SQLSTATES_FOR_TESTS,
   MAX_CAUSE_DEPTH_FOR_TESTS,
 } from "./retryable-run-failure";
@@ -161,5 +166,87 @@ describe("isRetryableRunFailure", () => {
     let deep: Error = driverError("57014");
     for (let i = 0; i < 100; i += 1) deep = new Error("wrap", { cause: deep });
     expect(isRetryableRunFailure(deep)).toBe(false);
+  });
+});
+
+describe("isTerminalRunFailure", () => {
+  /**
+   * THE VALUE, pinned once and on its own. Everything else in this block
+   * drives the constant, which is right for the mechanism and blind to the
+   * constant being wrong: change it to 4 and every other assertion here and in
+   * the runner stays green while a real status 3 gets its retries back.
+   *
+   * 3 is `INVALID_ARGUMENT` in Google's canonical status codes, and it is what
+   * production answered on every one of the twenty attempts measured before
+   * this shipped.
+   */
+  it("is the provider's invalid-argument code, and not a code we chose", () => {
+    expect(PROVIDER_INVALID_ARGUMENT).toBe(3);
+  });
+
+  it("recognises the one verdict a second attempt cannot change", () => {
+    expect(
+      isTerminalRunFailure(
+        new GeminiFileRejectedError(
+          "status 3, The file failed to be processed.",
+          PROVIDER_INVALID_ARGUMENT,
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  /**
+   * THE CONTROLS ARE THE TEST. Everything here is a refusal too, and every one
+   * of them keeps its retries: a provider having a bad minute, a provider that
+   * sent a status this code cannot read, and a status that is merely close to
+   * the one that matters. Widening the predicate to "is a rejection" passes the
+   * case above and fails every row below, which is the whole point of writing
+   * them out.
+   */
+  it.each([
+    ["INTERNAL, which is the provider and not the file", 13],
+    ["UNAVAILABLE, which is the provider being busy", 14],
+    ["a code one below the one that counts", PROVIDER_INVALID_ARGUMENT - 1],
+    ["a code one above it", PROVIDER_INVALID_ARGUMENT + 1],
+    ["no code at all", undefined],
+  ])("keeps the retry budget for %s", (_label, code) => {
+    expect(isTerminalRunFailure(new GeminiFileRejectedError("why", code))).toBe(
+      false,
+    );
+  });
+
+  it("does not fire for the failures the runner already knew about", () => {
+    expect(isTerminalRunFailure(new GeminiDeadlineError("poll"))).toBe(false);
+    expect(isTerminalRunFailure(wrappedByDrizzle("57014"))).toBe(false);
+    expect(isTerminalRunFailure(new Error("Empty response from Gemini"))).toBe(
+      false,
+    );
+    expect(isTerminalRunFailure(undefined)).toBe(false);
+  });
+
+  /**
+   * A plain error carrying the same fields is not the same fact. The class is
+   * what the runner branches on, and a duck-typed match would let any error
+   * that happened to grow a numeric `code` of 3 take a walkthrough's retries
+   * away. `pg` raises errors with a `code` on them, which is exactly that
+   * shape one field short.
+   */
+  it("is not fooled by a plain error wearing the same shape", () => {
+    const impostor = new Error(
+      "Gemini file processing failed: status 3",
+    ) as Error & { code: number };
+    impostor.code = PROVIDER_INVALID_ARGUMENT;
+    expect(isTerminalRunFailure(impostor)).toBe(false);
+  });
+
+  /**
+   * The two predicates answer different questions and both may say no. This
+   * pins that they are not each other's negation, which is the reading a
+   * future edit is most likely to take when it tries to merge them.
+   */
+  it("is not the negation of isRetryableRunFailure", () => {
+    const unnamed = new Error("Empty response from Gemini");
+    expect(isRetryableRunFailure(unnamed)).toBe(false);
+    expect(isTerminalRunFailure(unnamed)).toBe(false);
   });
 });

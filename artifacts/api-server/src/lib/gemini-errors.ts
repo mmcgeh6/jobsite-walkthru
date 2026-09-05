@@ -51,3 +51,45 @@ export class GeminiDeadlineError extends Error {
     this.phase = phase;
   }
 }
+
+/**
+ * The status code the provider answers with when the request itself was not
+ * valid. On the Files API it is the verdict on the BYTES: the upload arrived
+ * and could not be processed as a video.
+ *
+ * A NUMBER rather than the sentence beside it, and that is the whole reason
+ * the runner can act on this at all. The message is the provider's prose and
+ * has already changed once inside this product's lifetime; the code is a
+ * documented contract. `describeFileRejection` renders both for a human, and
+ * nothing branches on what it returns.
+ *
+ * Measured in production before this was written: 5 jobs, 4 attempts each, 20
+ * identical answers of this code for the same bytes. That determinism is what
+ * makes it safe to stop after one.
+ */
+export const PROVIDER_INVALID_ARGUMENT = 3;
+
+/**
+ * The provider looked at an uploaded walkthrough and refused it.
+ *
+ * A CLASS for the same reason `GeminiDeadlineError` is one: `job-runner.ts`
+ * has to branch on it, and the alternative is matching the English sentence,
+ * which any log-tidying edit changes with the whole suite still green.
+ *
+ * `code` is optional because the provider may answer FAILED with no status at
+ * all. That absence is NOT the invalid-argument case and must not be treated
+ * as one: an answer this code cannot read is an answer it does not have, and
+ * the retry it would otherwise skip is the PM's walkthrough.
+ *
+ * It carries no `terminal` flag, matching its sibling: this module says WHAT
+ * happened, and `retryable-run-failure.ts` holds the one policy.
+ */
+export class GeminiFileRejectedError extends Error {
+  readonly code: number | undefined;
+
+  constructor(reason: string, code: number | undefined) {
+    super(`Gemini file processing failed: ${reason}`);
+    this.name = "GeminiFileRejectedError";
+    this.code = code;
+  }
+}

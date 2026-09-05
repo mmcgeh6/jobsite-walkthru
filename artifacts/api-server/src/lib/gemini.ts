@@ -191,8 +191,12 @@ export const POLL_INTERVAL_MS = 3000;
 // Re-exported so existing importers of this module are unchanged. It LIVES in
 // gemini-errors.ts, which imports no SDK, because `job-runner.ts` reads it
 // under test factories that mock this module away. See that file.
-export { GeminiDeadlineError } from "./gemini-errors";
-import { GeminiDeadlineError, type GeminiPhase } from "./gemini-errors";
+export { GeminiDeadlineError, GeminiFileRejectedError } from "./gemini-errors";
+import {
+  GeminiDeadlineError,
+  GeminiFileRejectedError,
+  type GeminiPhase,
+} from "./gemini-errors";
 
 /**
  * The deadline on the best-effort cleanup DELETE, and it is a liveness bound
@@ -355,8 +359,20 @@ function toProviderFileName(videoPath: string): string {
 const MAX_PROVIDER_TEXT = 4096;
 const MAX_REJECTION_REASON_LENGTH = 200;
 
+/**
+ * The provider's numeric verdict, or undefined when it sent something that is
+ * not one. Read by `describeFileRejection` for the human sentence and by the
+ * thrown error for the runner's retry policy, so that the two can never
+ * disagree about whether a code arrived.
+ */
+export function rejectionStatusCode(
+  status: FileStatus | undefined,
+): number | undefined {
+  return typeof status?.code === "number" ? status.code : undefined;
+}
+
 export function describeFileRejection(status: FileStatus | undefined): string {
-  const code = typeof status?.code === "number" ? status.code : undefined;
+  const code = rejectionStatusCode(status);
   const raw = typeof status?.message === "string" ? status.message : "";
   let message = raw.slice(0, MAX_PROVIDER_TEXT).replace(/\s+/g, " ").trim();
   if (message.length > MAX_REJECTION_REASON_LENGTH) {
@@ -700,7 +716,10 @@ export async function analyzeVideo(
             // exists to record would be the thing lost. The cleanup block
             // further down guards its own logging for the same reason.
           }
-          throw new Error(`Gemini file processing failed: ${reason}`);
+          throw new GeminiFileRejectedError(
+            reason,
+            rejectionStatusCode(fileInfo.error),
+          );
         }
         await race(sleep(POLL_INTERVAL_MS));
         fileInfo = await pollOnce();

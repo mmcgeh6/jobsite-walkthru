@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { GeminiDeadlineError } from "./gemini-errors";
+import {
+  GeminiDeadlineError,
+  GeminiFileRejectedError,
+  PROVIDER_INVALID_ARGUMENT,
+} from "./gemini-errors";
 
 /**
  * THE BOUNDARY THE RETRY DEPENDS ON, which nothing else can see.
@@ -85,5 +89,43 @@ describe("runReportPipeline, when Gemini's poll passes its deadline", () => {
     });
 
     await expect(call).rejects.not.toBeInstanceOf(GeminiDeadlineError);
+  });
+
+  /**
+   * THE SECOND CLASS ACROSS THE SAME SEAM, and it needs its own case rather
+   * than riding on the one above. The plausible edit here is not a wrapper
+   * around everything, which the deadline case already catches: it is a
+   * wrapper that special-cases the ONE class this file documents. That leaves
+   * every test in this file and in `job-runner.test.ts` green, while in
+   * production a refused walkthrough arrives unrecognisable and goes back to
+   * costing the project manager four attempts.
+   *
+   * Identity again, never the message, because the class welds the same
+   * sentence to itself and a plain `Error` carrying that text is exactly the
+   * impostor the runner must not act on.
+   */
+  it("rethrows a provider refusal unchanged too", async () => {
+    analyzeVideo.mockRejectedValue(
+      new GeminiFileRejectedError(
+        "status 3, The file failed to be processed.",
+        PROVIDER_INVALID_ARGUMENT,
+      ),
+    );
+
+    const call = runReportPipeline({
+      videoPath: "/var/data/videos/6f1c2b9e0a",
+      mimeType: "video/mp4",
+      originalFilename: "walk.mov",
+      projectId: 1,
+      newProjectName: null,
+      createdBy: 3,
+      jobId: 9,
+      onStage: async () => {},
+    });
+
+    await expect(call).rejects.toBeInstanceOf(GeminiFileRejectedError);
+    await expect(call).rejects.toMatchObject({
+      code: PROVIDER_INVALID_ARGUMENT,
+    });
   });
 });

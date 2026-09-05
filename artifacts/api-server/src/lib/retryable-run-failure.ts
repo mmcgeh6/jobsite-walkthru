@@ -1,4 +1,8 @@
-import { GeminiDeadlineError } from "./gemini-errors";
+import {
+  GeminiDeadlineError,
+  GeminiFileRejectedError,
+  PROVIDER_INVALID_ARGUMENT,
+} from "./gemini-errors";
 import { driverError, MAX_CAUSE_DEPTH_FOR_TESTS } from "./pg-error";
 
 /**
@@ -50,6 +54,36 @@ export function isRetryableRunFailure(err: unknown): boolean {
 
   return (
     driverError(err, (code) => RESOURCE_BOUND_SQLSTATES.has(code)) !== null
+  );
+}
+
+/**
+ * Is this a verdict that another attempt cannot change?
+ *
+ * THE OPPOSITE QUESTION TO THE ONE ABOVE, and it is not its negation. The
+ * runner retries anything it does not recognise, deliberately, because the two
+ * failures it cannot tell apart are a broken report and a blip and the cheap
+ * way to be wrong is to try again. This predicate is the narrow carve-out from
+ * that default, and it has to stay narrow: everything it matches loses its
+ * retries.
+ *
+ * It matches ONE thing. The provider looked at the uploaded bytes and answered
+ * with the code that means the argument was invalid, which is a statement
+ * about the file rather than about the provider's health. Re-uploading the
+ * same bytes gets the same answer, which is not an argument from first
+ * principles: it was measured in production over 5 jobs and 20 attempts before
+ * this existed, all 20 identical.
+ *
+ * What it deliberately does NOT match, because each of these CAN come good on
+ * a second attempt: a FAILED carrying `INTERNAL` or `UNAVAILABLE`, a FAILED
+ * carrying no code at all, the deadline, and every unnamed failure. The cost
+ * of matching one of those wrongly is the whole reason for the caution: the
+ * PM re-films a jobsite walkthrough, which the retry budget exists to avoid.
+ */
+export function isTerminalRunFailure(err: unknown): boolean {
+  return (
+    err instanceof GeminiFileRejectedError &&
+    err.code === PROVIDER_INVALID_ARGUMENT
   );
 }
 

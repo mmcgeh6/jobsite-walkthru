@@ -248,7 +248,9 @@ const {
   REPORT_JOB_FAILED_HOLDS_NO_REPORT,
 } = await import("@workspace/db");
 // The REAL class, not a stand-in. See the note in the deadline block below.
-const { GeminiDeadlineError } = await import("./gemini");
+const { GeminiDeadlineError, GeminiFileRejectedError } =
+  await import("./gemini");
+const { PROVIDER_INVALID_ARGUMENT } = await import("./gemini-errors");
 const { setWalkthroughArchiveDestination } =
   await import("./walkthrough-archive");
 
@@ -1345,7 +1347,7 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     selectResults = [[queued], []];
     claimReturns = [claimed];
     runReportPipeline.mockRejectedValue(
-      new Error("Gemini file processing failed"),
+      new Error("Empty response from Gemini"),
     );
 
     kickJobRunner();
@@ -3396,5 +3398,193 @@ describe("filing a finished walkthrough before the video is discarded", () => {
 
     expect(updates.some((u) => u.values.status === "failed")).toBe(true);
     expect(archiveWalkthrough).not.toHaveBeenCalled();
+  });
+});
+
+describe("the runner, when the provider refuses the walkthrough itself", () => {
+  // THE REAL CLASS, imported, for the same reason the deadline block says so:
+  // `gemini.test.ts` proves the error is thrown and this file proves the
+  // runner acts on it, and nothing else asserts the two are the same type.
+  const refusal = () =>
+    new GeminiFileRejectedError(
+      "status 3, The file failed to be processed.",
+      PROVIDER_INVALID_ARGUMENT,
+    );
+
+  it("fails on the FIRST attempt instead of spending the budget", async () => {
+    const queued = job();
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(refusal());
+
+    kickJobRunner();
+    await settle();
+
+    // Attempt 1 of 4, so every other failure in this suite requeues here and
+    // this one must not. Measured in production before it changed: the budget
+    // spent 7m20s reaching an answer the provider gave in 5 seconds, on a
+    // queue whose concurrency is 1, with any real walkthrough behind it
+    // waiting the same 7m20s.
+    //
+    // An earlier version of this test also asserted `claimed.attempts` was
+    // under the cap. That number is a literal in this file that the runner
+    // reads and never writes, so it was `expect(1).toBeLessThan(4)`: it read
+    // as proof and asserted nothing.
+    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+  });
+
+  it("tells the PM the walkthrough could not be read, not that something went wrong", async () => {
+    const queued = job();
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    runReportPipeline.mockRejectedValue(refusal());
+
+    kickJobRunner();
+    await settle();
+
+    const terminal = updates.find((u) => u.values.status === "failed");
+    expect(terminal).toBeDefined();
+    // THE WHOLE SENTENCE, not a phrase inside it. A substring match passes on
+    // copy that has lost its second half, and this string is the only thing
+    // the project manager is told about a walkthrough that will never produce
+    // a report.
+    expect(terminal!.values.error).toBe(
+      "This walkthrough could not be read as a video, so no report was built. " +
+        "Upload a new recording.",
+    );
+    expect(terminal!.values.error).not.toMatch(/went wrong while building/);
+    // NOTHING OF THE PROVIDER'S OWN WORDS, which is the same boundary
+    // `gemini.ts` keeps on the way in. The reason lives in the server log.
+    expect(terminal!.values.error).not.toMatch(/status 3/);
+    expect(terminal!.values.error).not.toMatch(/Gemini/);
+    // AND IT DOES PRESCRIBE, unlike its sibling, because this instruction
+    // cannot go stale: the same bytes are refused whenever they are sent. The
+    // Retry control sits beside this row and would otherwise be the only thing
+    // suggesting a next step, on the one failure where pressing it is certain
+    // to fail again.
+    expect(terminal!.values.error).toMatch(/upload a new recording/i);
+  });
+
+  it("keeps the walkthrough, because the classification could be wrong", async () => {
+    const queued = job();
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(refusal());
+
+    kickJobRunner();
+    await settle();
+
+    // Deleting on one refusal is the irreversible direction and this branch is
+    // new, so it takes the same answer the cap already takes: keep the file,
+    // let retention bound it in bytes. A press of Retry now costs seconds
+    // rather than the whole budget.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    // PAIRED WITH THE OUTCOME, because the file assertion alone passes with
+    // this whole feature reverted: the old code requeued attempt 1 and kept
+    // the video too, so the survival proves nothing on its own.
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
+  });
+
+  it("raises no Sentry event, because this is an answer and not a fault", async () => {
+    const queued = job();
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    runReportPipeline.mockRejectedValue(refusal());
+
+    kickJobRunner();
+    await settle();
+
+    expect(captureJobError).not.toHaveBeenCalled();
+    // PAIRED WITH THE OUTCOME for the same reason the video test is: the
+    // requeue branch raises no Sentry event either, so with this change
+    // reverted an attempt-1 refusal would satisfy the line above by taking
+    // the retry it is supposed to have lost.
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+    // The server log still carries it: an operator who wants the population
+    // reads the log, and `gemini.ts` writes the provider's own reason there.
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: 1 }),
+      "Report generation failed",
+    );
+  });
+
+  /**
+   * THE POSITIVE CONTROL for the two absence assertions above, and without it
+   * they are worth nothing: `captureJobError` is asserted with
+   * `"report_generation"` nowhere else in this file, so deleting that call
+   * from the runner outright leaves every test here green and makes both
+   * `not.toHaveBeenCalled()` lines pass harder.
+   */
+  it("still reports an UNNAMED terminal failure, which is what makes the silence mean something", async () => {
+    const queued = job();
+    selectResults = [[queued], []];
+    claimReturns = [
+      { ...queued, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS },
+    ];
+    runReportPipeline.mockRejectedValue(
+      new Error("Empty response from Gemini"),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.any(Error),
+      "report_generation",
+      1,
+    );
+  });
+
+  /**
+   * THE CONTROL, and the reason the predicate reads a code rather than a
+   * class. A refusal carrying any other status is the provider having a bad
+   * minute, and the second attempt is exactly what this product wants there.
+   * A version that made every rejection terminal passes all four tests above
+   * and takes the retries away from a walkthrough that would have gone
+   * through.
+   */
+  it.each([13, 14, undefined])(
+    "still requeues a refusal carrying status %s",
+    async (code) => {
+      const queued = job();
+      const claimed = { ...queued, status: "running", attempts: 1 };
+      selectResults = [[queued], []];
+      claimReturns = [claimed];
+      runReportPipeline.mockRejectedValue(
+        new GeminiFileRejectedError("status unknown, try again", code),
+      );
+
+      kickJobRunner();
+      await settle();
+
+      const requeue = updates.find((u) => u.values.status === "queued");
+      expect(requeue).toBeDefined();
+      expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+      expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    },
+  );
+
+  it("still goes terminal at the cap, where the budget is gone anyway", async () => {
+    const queued = job();
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(refusal());
+
+    kickJobRunner();
+    await settle();
+
+    const terminal = updates.find((u) => u.values.status === "failed");
+    expect(terminal).toBeDefined();
+    expect(terminal!.values.error).toMatch(/could not be read as a video/);
+    expect(captureJobError).not.toHaveBeenCalled();
   });
 });
