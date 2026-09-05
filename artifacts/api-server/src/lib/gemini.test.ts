@@ -1775,7 +1775,7 @@ describe("analyzeVideo: what a refused walkthrough now says", () => {
   // The code has to survive the throw, because the runner's retry policy reads
   // it and nothing else on this path can tell an input verdict from the
   // provider having a bad minute. Asserting the MESSAGE would pass with the
-  // code dropped, which is exactly the mutation these three exist to kill.
+  // code dropped, which is exactly the mutation these rows exist to kill.
   it.each([
     ["a numeric code", { code: 3, message: "Unsupported video codec." }, 3],
     ["a different numeric code", { code: 14, message: "Try again." }, 14],

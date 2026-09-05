@@ -472,12 +472,19 @@ const GENERIC_FAILURE =
  * and they are already in the server log where an operator can find them. What
  * survives the crossing is the fact, not the quote.
  *
- * It states what happened and stops, deliberately. The panel is what says what
- * to do, because whether the walkthrough is still stored is a fact about now
- * and this sentence is written once.
+ * IT PRESCRIBES, WHERE ITS SIBLING MUST NOT, and the difference is whether the
+ * instruction can go stale. The generic sentence says nothing about what to do
+ * because the recovery depends on whether the walkthrough is still stored,
+ * which changes after this row is written. Here it cannot change: the provider
+ * has already read these exact bytes and refused them, deterministically, so
+ * sending the same file again is the one thing that is certain not to work
+ * however long the row sits there. Without this half the PM is left with a
+ * Retry control beside a sentence that does not say the recording is what has
+ * to change.
  */
 const REFUSED_WALKTHROUGH =
-  "This walkthrough could not be read as a video, so no report was built.";
+  "This walkthrough could not be read as a video, so no report was built. " +
+  "Upload a new recording.";
 
 // Deliberately does NOT name a restart any more. Since a Gemini deadline spends
 // the same `attempts` budget, this sentence is reachable for a job that a
@@ -885,11 +892,15 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // default. It holds wherever the two are indistinguishable. Here they are
     // not: the provider answered with the code that means the file itself is
     // invalid, so the second attempt is not a cheap insurance policy, it is
-    // 110 more seconds of a queue whose concurrency is 1, three times over,
-    // with a real walkthrough possibly waiting behind it.
+    // three more trips to a provider that has already answered.
     //
     // Measured before this branch existed: 7m20s from upload to verdict, for
-    // an answer the provider gave in 5 seconds.
+    // an answer the provider gave in 5 seconds. That total is the delay curve
+    // rather than the work, 60 + 120 + 240 seconds of `retryDelayMs` around
+    // four five-second verdicts, so what the PM waits is the backoff. The
+    // queue is not held for all of it, because a requeue sets `not_before` and
+    // the drain can claim something else in between; what is held is this
+    // project manager's report.
     const refused = isTerminalRunFailure(err);
     if (canRetryJob(job.attempts) && !refused) {
       // No Sentry event: this is an expected, handled retry, and the runner
@@ -931,14 +942,21 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // path, with the file handle, so nothing is lost that an operator can
       // act on. (ClickUp 86bbvan3g)
       if (!refused) captureJobError(err, "report_generation", job.id);
-      // KEEP THE VIDEO WHEN WE GAVE UP AT A BOUND RATHER THAN ON THE WORK.
+      // KEEP THE VIDEO, WHATEVER ENDED THE RUN.
       //
-      // THREE WAYS TO REACH HERE, not the two the list below enumerates. The
+      // That heading used to read "when we gave up at a bound rather than on
+      // the work", which described a split this branch stopped making before
+      // the refusal existed and which the refusal now contradicts outright: a
+      // provider verdict on the bytes is giving up ON the work, and the file
+      // stays anyway.
+      //
+      // FOUR WAYS TO REACH HERE, not the two the list below enumerates. The
       // third is a statement Postgres aborted at the pool's own bound, which
-      // spends its last attempt exactly like a deadline does. The two written
+      // spends its last attempt exactly like a deadline does; the fourth is
+      // the refusal above, which spends none. The two written
       // out below are the Gemini-specific ones, kept because each names a
-      // distinct unfairness; the database case shares their conclusion and
-      // needs no separate argument.
+      // distinct unfairness; the other two share their conclusion and
+      // need no separate argument.
       //
       // A deadline reaching the attempt cap lands here, and deleting the video
       // at that point is the exact outcome the budget exists to avoid: a 500MB
@@ -970,8 +988,12 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // destroyed, and the promise that a budget set too low costs an attempt
       // rather than the PM's upload is true at the cap as well as before it.
       //
-      // AT THE CAP THE FILE NOW STAYS, WHATEVER KILLED THE RUN, and this
-      // outcome carries no opinion about that any more.
+      // THE FILE NOW STAYS ON EVERY TERMINAL PATH, and this outcome carries no
+      // opinion about that any more. It was written as "at the cap" when the
+      // cap was the only way to reach a terminal state; the refusal above is
+      // terminal on attempt one and keeps its walkthrough for the same reason,
+      // which is that a classification can be wrong and a deleted 500MB
+      // jobsite recording cannot be undone.
       //
       // Two paragraphs used to sit here arguing the split. The first claimed an
       // unconditional keep and described code this branch never ran; the second
@@ -990,15 +1012,21 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // run that failed because the volume was full sheds its 500MB when the
       // budget evicts it, rather than because we recognised the error.
       //
-      // `isRetryableRunFailure` NOW DECIDES NOTHING, and saying so is the
-      // point. A first version of this comment claimed it still chose the
-      // branch above; it does not. Requeue versus terminal is
-      // `canRetryJob(job.attempts)` alone, and has been since any failure under
-      // the cap started being retried. The classifier's only remaining reader
-      // is the `reason` field on the requeue's log line, which is worth keeping
-      // because it is the one place an operator can tell a bound from a data
-      // failure. A reader who deletes it as dead will lose that and nothing
-      // else.
+      // `isRetryableRunFailure` STILL DECIDES NOTHING, and saying so is the
+      // point. A first version of this comment claimed it chose the branch
+      // above; it does not, and it did not even before the branch grew a
+      // second condition. Requeue versus terminal is `canRetryJob(attempts)`
+      // AND `isTerminalRunFailure`, and this paragraph said "`canRetryJob`
+      // alone" for exactly as long as that was true. The classifier's only
+      // reader is the `reason` field on the requeue's log line, which is worth
+      // keeping because it is the one place an operator can tell a bound from
+      // a data failure. A reader who deletes it as dead will lose that and
+      // nothing else.
+      //
+      // The two predicates are NOT each other's negation and must not be
+      // merged: an unnamed failure answers false to both, which is what keeps
+      // the retry default. `retryable-run-failure.ts` carries the argument and
+      // a test pins it.
       outcome = { error: refused ? REFUSED_WALKTHROUGH : GENERIC_FAILURE };
     }
   }

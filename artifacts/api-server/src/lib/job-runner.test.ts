@@ -1347,7 +1347,7 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     selectResults = [[queued], []];
     claimReturns = [claimed];
     runReportPipeline.mockRejectedValue(
-      new Error("Gemini file processing failed"),
+      new Error("Empty response from Gemini"),
     );
 
     kickJobRunner();
@@ -3421,11 +3421,16 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     kickJobRunner();
     await settle();
 
-    // Attempt 1 of 4, so every other failure in this suite would requeue here.
-    // That is the assertion: measured in production, the budget spent 7m20s on
-    // an answer the provider gave in 5 seconds, on a queue whose concurrency
-    // is 1, with any real walkthrough behind it waiting the same 7m20s.
-    expect(claimed.attempts).toBeLessThan(MAX_REPORT_JOB_ATTEMPTS);
+    // Attempt 1 of 4, so every other failure in this suite requeues here and
+    // this one must not. Measured in production before it changed: the budget
+    // spent 7m20s reaching an answer the provider gave in 5 seconds, on a
+    // queue whose concurrency is 1, with any real walkthrough behind it
+    // waiting the same 7m20s.
+    //
+    // An earlier version of this test also asserted `claimed.attempts` was
+    // under the cap. That number is a literal in this file that the runner
+    // reads and never writes, so it was `expect(1).toBeLessThan(4)`: it read
+    // as proof and asserted nothing.
     expect(updates.some((u) => u.values.status === "queued")).toBe(false);
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
   });
@@ -3446,16 +3451,20 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     // the project manager is told about a walkthrough that will never produce
     // a report.
     expect(terminal!.values.error).toBe(
-      "This walkthrough could not be read as a video, so no report was built.",
+      "This walkthrough could not be read as a video, so no report was built. " +
+        "Upload a new recording.",
     );
     expect(terminal!.values.error).not.toMatch(/went wrong while building/);
     // NOTHING OF THE PROVIDER'S OWN WORDS, which is the same boundary
     // `gemini.ts` keeps on the way in. The reason lives in the server log.
     expect(terminal!.values.error).not.toMatch(/status 3/);
     expect(terminal!.values.error).not.toMatch(/Gemini/);
-    // And it prescribes nothing, matching its sibling: the row says what
-    // happened, the panel says what to do.
-    expect(terminal!.values.error).not.toMatch(/upload/i);
+    // AND IT DOES PRESCRIBE, unlike its sibling, because this instruction
+    // cannot go stale: the same bytes are refused whenever they are sent. The
+    // Retry control sits beside this row and would otherwise be the only thing
+    // suggesting a next step, on the one failure where pressing it is certain
+    // to fail again.
+    expect(terminal!.values.error).toMatch(/upload a new recording/i);
   });
 
   it("keeps the walkthrough, because the classification could be wrong", async () => {
@@ -3490,11 +3499,43 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     await settle();
 
     expect(captureJobError).not.toHaveBeenCalled();
+    // PAIRED WITH THE OUTCOME for the same reason the video test is: the
+    // requeue branch raises no Sentry event either, so with this change
+    // reverted an attempt-1 refusal would satisfy the line above by taking
+    // the retry it is supposed to have lost.
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
     // The server log still carries it: an operator who wants the population
     // reads the log, and `gemini.ts` writes the provider's own reason there.
     expect(logger.error).toHaveBeenCalledWith(
       expect.objectContaining({ jobId: 1 }),
       "Report generation failed",
+    );
+  });
+
+  /**
+   * THE POSITIVE CONTROL for the two absence assertions above, and without it
+   * they are worth nothing: `captureJobError` is asserted with
+   * `"report_generation"` nowhere else in this file, so deleting that call
+   * from the runner outright leaves every test here green and makes both
+   * `not.toHaveBeenCalled()` lines pass harder.
+   */
+  it("still reports an UNNAMED terminal failure, which is what makes the silence mean something", async () => {
+    const queued = job();
+    selectResults = [[queued], []];
+    claimReturns = [
+      { ...queued, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS },
+    ];
+    runReportPipeline.mockRejectedValue(
+      new Error("Empty response from Gemini"),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.any(Error),
+      "report_generation",
+      1,
     );
   });
 
