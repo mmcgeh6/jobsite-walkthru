@@ -517,13 +517,21 @@ describe("needs_new_recording", () => {
 
     const res = await request(app).get("/");
 
+    // THE SENTENCE TRAVELS WITH THE FLAG, and asserting the flag alone is not
+    // enough. `needs_new_recording` tells the panel to print no recovery line
+    // of its own because `error` already carries one, so a `jobShape` that
+    // stopped sending `error` would satisfy every flag assertion here and
+    // leave the row with a generic failure, no Retry, and nothing telling the
+    // PM what to do.
     expect(res.body[0]).toMatchObject({
       id: 5,
+      error: REFUSED_WALKTHROUGH,
       can_retry: false,
       needs_new_recording: true,
     });
     expect(res.body[1]).toMatchObject({
       id: 6,
+      error: "Something went wrong while building this report.",
       can_retry: true,
       needs_new_recording: false,
     });
@@ -538,6 +546,7 @@ describe("needs_new_recording", () => {
 
     expect(res.body.can_retry).toBe(false);
     expect(res.body.needs_new_recording).toBe(true);
+    expect(res.body.error).toBe(REFUSED_WALKTHROUGH);
   });
 
   /**
