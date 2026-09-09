@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import { Toaster } from "@/components/ui/toaster";
@@ -224,6 +224,52 @@ describe("stopping an upload", () => {
     expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
     // A stop is not a failure.
     expect(screen.queryByTestId("upload-failure")).toBeNull();
+  });
+
+  it("tells the truth when the last byte has already gone", async () => {
+    // THE RACE, not a mistake. The button renders only while the state is
+    // `starting` or `sending`, and the body-sent latch is set inside the same
+    // progress sample that schedules the render which removes the button. So
+    // both have to happen in ONE React batch: waiting for "Confirming receipt"
+    // and then clicking is a click on a control that is already gone.
+    //
+    // Aborting here cannot un-send a body. It can only throw away the answer,
+    // leaving a report building at the server that nothing on this screen is
+    // waiting for.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderBare();
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(9000, 10000);
+
+    const stopButton = screen.getByRole("button", { name: /stop upload/i });
+    act(() => {
+      request.uploadComplete();
+      stopButton.click();
+    });
+
+    // Two matches on purpose: the sentence on the card, and the same sentence
+    // in the polite live region, which is the only version a PM using
+    // VoiceOver gets. The painted one is the match outside that region.
+    const said = await screen.findAllByText(
+      /too late to stop\. the whole video was sent, so this finishes on its own\./i,
+    );
+    expect(said.some((el) => el.getAttribute("aria-live") === "polite")).toBe(
+      true,
+    );
+    expect(said.some((el) => el.getAttribute("aria-live") === null)).toBe(true);
+    expect(request.aborted).toBe(false);
+    // The pressed control unmounts either way, so focus still has to be handed
+    // somewhere: the browser's fallback is the top of the document.
+    expect(document.activeElement).toBe(generateButton());
+    // NOT the stopped panel, which is the sentence this replaces.
+    expect(screen.queryByTestId("upload-stopped")).toBeNull();
+
+    // Still listening, which is the whole reason it did not abort.
+    request.respond(202, { job_id: 5, status: "queued" });
+    expect(await screen.findByTestId("upload-accepted")).toBeTruthy();
   });
 
   it("does not let a stopped attempt paint over the one started after it", async () => {

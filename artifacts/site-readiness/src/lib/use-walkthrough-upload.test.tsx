@@ -270,3 +270,120 @@ describe("the doubt a previous attempt left", () => {
     expect(getReceiptDoubtOwner()).toBe(7);
   });
 });
+
+describe("Stop, once the whole body has gone", () => {
+  it("refuses, keeps listening, and lets the answer land", async () => {
+    // The one control on this screen that can be pressed after it stops being
+    // able to do what it says. Aborting here cannot un-send a body: it can only
+    // destroy the chance of hearing whether the server queued the report, which
+    // leaves one building that nobody is waiting for.
+    const xhr = stubXhr();
+    const accepted = vi.fn();
+    const { result } = renderUpload(accepted);
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const req = xhr.instances[0];
+    if (!req) throw new Error("no request");
+    act(() => req.uploadComplete());
+    act(() => result.current.stop());
+
+    // POSITIVE, never the absence of "stopped": the old path sets that status
+    // too, so a mutant that always takes it survives an absence assertion.
+    expect(result.current.state).toEqual({
+      status: "finishing",
+      stopRefused: true,
+    });
+    expect(result.current.announcement).toBe(
+      "Too late to stop. The whole video was sent, so this finishes on its own.",
+    );
+    expect(req.aborted).toBe(false);
+
+    // The attempt token is intact, which is what "still listening" means: a
+    // bump would fence this answer out and the upload would hang on screen for
+    // a report that was accepted.
+    act(() => req.respond(202, { job_id: 7, status: "queued" }));
+    await waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));
+    expect(result.current.state.status).toBe("idle");
+  });
+
+  it("is not overwritten by the finishing samples that follow it", async () => {
+    // The transport reports `finishing` for EVERY sample after the body-sent
+    // latch, and it writes the same state object this refusal lives in.
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const req = xhr.instances[0];
+    if (!req) throw new Error("no request");
+    act(() => req.uploadComplete());
+    act(() => result.current.stop());
+    act(() => req.uploadProgress(10000, 10000));
+
+    expect(result.current.state).toEqual({
+      status: "finishing",
+      stopRefused: true,
+    });
+    expect(result.current.announcement).toBe(
+      "Too late to stop. The whole video was sent, so this finishes on its own.",
+    );
+  });
+
+  it("still stops an upload whose body is still going, which is the control", async () => {
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const req = xhr.instances[0];
+    if (!req) throw new Error("no request");
+    act(() => req.uploadProgress(6200, 10000));
+    act(() => result.current.stop());
+
+    expect(result.current.state.status).toBe("stopped");
+    expect(result.current.announcement).toBe(
+      "Upload stopped. Your video is still attached.",
+    );
+    expect(req.aborted).toBe(true);
+  });
+
+  it("does not inherit the previous attempt's sent body", async () => {
+    // The latch is per hook, where the metrics are per attempt, so nothing else
+    // clears it: a second walkthrough would be unstoppable from its first byte.
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const first = xhr.instances[0];
+    if (!first) throw new Error("no first request");
+    act(() => first.uploadComplete());
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 2);
+    const second = xhr.instances[1];
+    if (!second) throw new Error("no second request");
+    act(() => second.uploadProgress(500, 10000));
+    act(() => result.current.stop());
+
+    expect(result.current.state.status).toBe("stopped");
+    expect(second.aborted).toBe(true);
+  });
+
+  it("does not survive a reset either", async () => {
+    // `reset()` is the other way out of an upload: picking a different video.
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const req = xhr.instances[0];
+    if (!req) throw new Error("no request");
+    act(() => req.uploadComplete());
+    act(() => result.current.reset());
+    act(() => result.current.stop());
+
+    expect(result.current.state.status).toBe("stopped");
+  });
+});

@@ -123,6 +123,13 @@ export default function UploadStatesLab() {
           </p>
         </section>
 
+        <section data-lab="stop-refused">
+          <p className="text-base font-semibold">
+            Too late to stop. The whole video was sent, so this finishes on its
+            own.
+          </p>
+        </section>
+
         <section data-lab="stopped">
           <p className="text-base font-semibold">
             Upload stopped. Your video is still attached.

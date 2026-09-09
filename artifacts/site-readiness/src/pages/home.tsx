@@ -52,6 +52,7 @@ import {
 } from "lucide-react";
 import {
   useListReports,
+  useListReportJobs,
   useGetReportStats,
   getListReportsQueryKey,
   getListReportJobsQueryKey,
@@ -59,6 +60,7 @@ import {
   getListReportOwnersQueryKey,
   type ReportJobAccepted,
 } from "@workspace/api-client-react";
+import { acceptedJobFailed, nextFailedJobIds } from "@/lib/accepted-banner";
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
@@ -123,9 +125,39 @@ export function Home() {
    * renders nothing.
    */
   const [lastAccepted, setLastAccepted] = useState<{
+    jobId: number;
     duplicate: boolean;
     status: ReportJobAccepted["status"];
   } | null>(null);
+
+  /**
+   * The jobs list, read here only to stop this screen claiming a report is
+   * building after that report's job has failed.
+   *
+   * THE KEY AND NOTHING ELSE. `JobStatusPanel` below owns the polling, and a
+   * second observer declaring its own interval would double the request rate
+   * against a list both of them already share.
+   */
+  const { data: jobs = [] } = useListReportJobs({
+    query: { queryKey: getListReportJobsQueryKey() },
+  });
+  // STATE rather than a ref, because the render depends on it. A ref written in
+  // a passive effect and read while rendering is only correct while passive
+  // effects always flush before the next update is processed, which React does
+  // not promise.
+  const [failedJobIds, setFailedJobIds] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
+  useEffect(() => {
+    setFailedJobIds((previous) => nextFailedJobIds(previous, jobs));
+  }, [jobs]);
+  // Dismissing the failed row removes it from `jobs`, which is exactly when the
+  // sentence below would otherwise point at a panel that renders nothing.
+  const acceptedFailed = acceptedJobFailed(
+    lastAccepted ? lastAccepted.jobId : null,
+    jobs,
+    failedJobIds,
+  );
 
   // The key that makes a resend safe. It lives in sessionStorage rather than in
   // this component, because the event that produces the failure it fences, a
@@ -259,7 +291,11 @@ export function Home() {
       // so setting it first meant the success statement was switched on and
       // then immediately off by the next line, and nothing was ever shown.
       clearSelectedFile();
-      setLastAccepted({ duplicate: job.duplicate, status: job.status });
+      setLastAccepted({
+        jobId: job.job_id,
+        duplicate: job.duplicate,
+        status: job.status,
+      });
       setProject(null);
       // Wake the panel immediately instead of waiting for its next poll: it
       // only polls while something is active, and this is what makes
@@ -1397,7 +1433,22 @@ export function Home() {
                           worse than no control.
                         */
                         <p className="text-base font-semibold">
-                          Upload sent. Confirming receipt…
+                          {upload.state.stopRefused
+                            ? /*
+                                SAYS WHAT HAPPENS NEXT, not just that the tap
+                                did nothing. This is the only way a PM reaches
+                                this state on purpose, and from here the picker,
+                                the protocol box and the project picker are all
+                                locked, Stop is gone and Generate is disabled.
+                                Told only that they cannot stop, they are
+                                looking at a frozen screen.
+
+                                It says the video WAS SENT, never that the
+                                server has it: the answer has not arrived and
+                                can still be a refusal.
+                              */
+                              "Too late to stop. The whole video was sent, so this finishes on its own."
+                            : "Upload sent. Confirming receipt…"}
                         </p>
                       )}
 
@@ -1515,19 +1566,30 @@ export function Home() {
                               */}
                               {lastAccepted.status === "succeeded"
                                 ? "That walkthrough is already done. The report is in Recent Inspections below."
-                                : lastAccepted.status === "failed"
+                                : lastAccepted.status === "failed" ||
+                                    acceptedFailed
                                   ? "The earlier attempt failed. The row under Uploads below says what happened and what to do next."
                                   : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
                             </p>
                           </div>
                         ) : (
-                          <p
-                            data-testid="upload-accepted"
-                            className="text-base font-semibold"
-                          >
-                            Upload received. The report is building, see Uploads
-                            below.
-                          </p>
+                          /*
+                            GONE, rather than reworded, once the job it names
+                            has failed. The row under Uploads carries the
+                            server's own sentence and the control to press, and
+                            after a dismissal there is no row at all, so a
+                            second statement here would either repeat it or send
+                            the PM to look at a blank space.
+                          */
+                          !acceptedFailed && (
+                            <p
+                              data-testid="upload-accepted"
+                              className="text-base font-semibold"
+                            >
+                              Upload received. The report is building, see
+                              Uploads below.
+                            </p>
+                          )
                         ))}
                     </div>
 

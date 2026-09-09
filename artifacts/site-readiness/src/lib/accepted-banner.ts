@@ -1,0 +1,63 @@
+import type { ReportJob } from "@workspace/api-client-react";
+
+/**
+ * Whether the upload screen may still claim the accepted walkthrough is
+ * building.
+ *
+ * Two rules rather than a condition in the render, because the `jobs` half
+ * below only decides the single paint between the failed row arriving and the
+ * effect that remembers it committing. jsdom cannot observe that paint, so an
+ * inline gate would ship a branch nothing could kill; driven here it is one
+ * call with an argument.
+ */
+
+/**
+ * The ids this screen has seen fail, minus any that are back in the list under
+ * another status.
+ *
+ * THE PRUNE IS NOT TIDINESS. Retry re-queues the SAME job id, so a set that
+ * only ever grew would suppress the building sentence for ever on a job that is
+ * building again, which is this screen's own defect pointing the other way.
+ *
+ * Returns `previous` unchanged when nothing moved, so the three second poll
+ * behind these jobs does not re-render the page on every tick.
+ */
+export function nextFailedJobIds(
+  previous: ReadonlySet<number>,
+  jobs: readonly ReportJob[],
+): ReadonlySet<number> {
+  const next = new Set(previous);
+  let moved = false;
+  for (const job of jobs) {
+    if (job.status === "failed") {
+      if (!next.has(job.id)) {
+        next.add(job.id);
+        moved = true;
+      }
+    } else if (next.delete(job.id)) {
+      moved = true;
+    }
+  }
+  return moved ? next : previous;
+}
+
+/**
+ * Did the job this screen was told about fail?
+ *
+ * Matched by id, never by "any job failed": an unrelated failure sitting in the
+ * list would otherwise silence a perfectly good upload's banner. The live
+ * `jobs` half covers the paint before `failedJobIds` has caught up; the
+ * remembered half covers the row being dismissed, which removes it from `jobs`
+ * entirely.
+ */
+export function acceptedJobFailed(
+  jobId: number | null,
+  jobs: readonly ReportJob[],
+  failedJobIds: ReadonlySet<number>,
+): boolean {
+  if (jobId === null) return false;
+  return (
+    failedJobIds.has(jobId) ||
+    jobs.some((job) => job.id === jobId && job.status === "failed")
+  );
+}
