@@ -12,6 +12,11 @@ import os from "os";
 import path from "path";
 import express from "express";
 import request from "supertest";
+// The REAL leaf, deliberately not stubbed. `../lib/job-runner` is mocked
+// wholesale below, so a predicate living there would be undefined in every test
+// in this file, and stubbing it in the mock factory would make every assertion
+// here measure the fake instead of the route.
+import { REFUSED_WALKTHROUGH } from "../lib/refused-walkthrough";
 
 // What this file protects: the fact that every query in this router is scoped to
 // the caller. The reports list deliberately shows everyone's reports, so the
@@ -485,6 +490,125 @@ describe("can_retry", () => {
   });
 });
 
+describe("needs_new_recording", () => {
+  const refused = (id: number, videoPath: string) =>
+    jobRow({ id, status: "failed", videoPath, error: REFUSED_WALKTHROUGH });
+
+  /**
+   * THE WALKTHROUGH IS ON DISK IN BOTH ROWS, so nothing here can pass by
+   * accident of the file being gone. The provider read those exact bytes and
+   * refused them, so the retry that the second row is offered is the one this
+   * row must not be.
+   */
+  it("suppresses the retry for a refused walkthrough that is still stored", async () => {
+    const refusedVideo = walkthrough("refused.mov");
+    const transientVideo = walkthrough("transient.mov");
+    queryResults = [
+      [
+        refused(5, refusedVideo),
+        jobRow({
+          id: 6,
+          status: "failed",
+          videoPath: transientVideo,
+          error: "Something went wrong while building this report.",
+        }),
+      ],
+    ];
+
+    const res = await request(app).get("/");
+
+    // THE SENTENCE TRAVELS WITH THE FLAG, and asserting the flag alone is not
+    // enough. `needs_new_recording` tells the panel to print no recovery line
+    // of its own because `error` already carries one, so a `jobShape` that
+    // stopped sending `error` would satisfy every flag assertion here and
+    // leave the row with a generic failure, no Retry, and nothing telling the
+    // PM what to do.
+    expect(res.body[0]).toMatchObject({
+      id: 5,
+      error: REFUSED_WALKTHROUGH,
+      can_retry: false,
+      needs_new_recording: true,
+    });
+    expect(res.body[1]).toMatchObject({
+      id: 6,
+      error: "Something went wrong while building this report.",
+      can_retry: true,
+      needs_new_recording: false,
+    });
+  });
+
+  // The detail route computes both fields on its own, and it is the one the
+  // watching tab polls. The list passing says nothing about it.
+  it("answers both fields on the single-job shape too", async () => {
+    queryResults = [[refused(5, walkthrough("refused-detail.mov"))]];
+
+    const res = await request(app).get("/5");
+
+    expect(res.body.can_retry).toBe(false);
+    expect(res.body.needs_new_recording).toBe(true);
+    expect(res.body.error).toBe(REFUSED_WALKTHROUGH);
+  });
+
+  /**
+   * NOT A PERFORMANCE ASSERTION. It pins the ORDER: the refusal is answered
+   * before the filesystem is asked, and the file being present is exactly what
+   * makes a stat-first implementation look correct on the outcome alone.
+   */
+  it("never stats the walkthrough of a refused row", async () => {
+    queryResults = [[refused(5, walkthrough("refused-nostat.mov"))]];
+
+    const res = await request(app).get("/");
+
+    expect(res.body[0].can_retry).toBe(false);
+    expect(fsCalls.filter((c) => c === "stat")).toEqual([]);
+  });
+
+  // THE POSITIVE CONTROL for the assertion above, and it is not optional. That
+  // one asserts an ABSENCE against a recorder, so it stays green if the
+  // recorder stops recording: drop `stat` from the fs wrapper, or move
+  // `canRetryJob` to `fs.access`, and an empty list reads as proof of an order
+  // nothing is checking any more. This is the same render through the same
+  // recorder, differing only in the stored sentence, and it has to see one.
+  it("does stat the walkthrough of a failure that is not a refusal", async () => {
+    queryResults = [
+      [
+        jobRow({
+          id: 5,
+          status: "failed",
+          videoPath: walkthrough("transient-stat.mov"),
+          error: "Something went wrong while building this report.",
+        }),
+      ],
+    ];
+
+    const res = await request(app).get("/");
+
+    expect(res.body[0].can_retry).toBe(true);
+    expect(fsCalls.filter((c) => c === "stat")).toHaveLength(1);
+  });
+
+  // Nothing clears `error` when a job is requeued or when the reclaim promotes
+  // one to succeeded, so without the status guard a row that recovered would
+  // keep telling the panel to hide its recovery line for ever.
+  it("is false for a job that is no longer failed but still carries the sentence", async () => {
+    queryResults = [
+      [
+        jobRow({
+          id: 5,
+          status: "running",
+          videoPath: walkthrough("requeued.mov"),
+          error: REFUSED_WALKTHROUGH,
+        }),
+      ],
+    ];
+
+    const res = await request(app).get("/");
+
+    expect(res.body[0].can_retry).toBe(false);
+    expect(res.body[0].needs_new_recording).toBe(false);
+  });
+});
+
 describe("POST /:jobId/retry", () => {
   const failedRow = (videoPath: string) =>
     jobRow({ id: 5, status: "failed", videoPath });
@@ -549,6 +673,42 @@ describe("POST /:jobId/retry", () => {
     expect(fs.existsSync(original)).toBe(false);
 
     expect(kickJobRunner).toHaveBeenCalledTimes(1);
+  });
+
+  // THE ROUTE DOES NOT REFUSE WHAT `can_retry` REFUSES, and that asymmetry is a
+  // decision rather than an oversight, so it is pinned here. The edit this
+  // stops reads as a consistency fix: mirroring `isRefusedWalkthroughMessage`
+  // into the route as a 409. It must not land. A current bundle cannot reach
+  // this path at all, since it renders no control; the only caller left is a
+  // bundle cached before the deploy, and that bundle renders every 409 from
+  // this route as one fixed pair of sentences saying the video is no longer
+  // stored. For a refusal the video IS stored, so the refusal would buy a new
+  // false explanation in the only window it can fire and lose the sentence the
+  // runner wrote. Without it the press behaves as it did before this field.
+  it("still retries a walkthrough the provider refused", async () => {
+    const original = walkthrough("refused.mov");
+    const refused = jobRow({
+      id: 5,
+      status: "failed",
+      videoPath: original,
+      error: REFUSED_WALKTHROUGH,
+    });
+    queryResults = [[refused], [{ id: 5 }]];
+    insertReturns = [{ ...refused.job, id: 99, status: "queued", attempts: 3 }];
+    deleteReturns = [{ id: 5 }];
+
+    const res = await request(app).post("/5/retry");
+
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe(99);
+    expect(inserts).toHaveLength(1);
+    expect(kickJobRunner).toHaveBeenCalledTimes(1);
+    // The replacement carries neither flag, and the fixture still holds the
+    // refusal sentence on purpose: `queued` is what makes both answers false,
+    // which is the status guard doing its job on the one row that reaches this
+    // shape carrying an `error` it did not earn.
+    expect(res.body.needs_new_recording).toBe(false);
+    expect(res.body.can_retry).toBe(false);
   });
 
   it("takes a row lock before it writes", async () => {

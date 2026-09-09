@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.27.0
+ * OpenAPI spec version: 0.28.0
  */
 import type { ReportJobStage } from './reportJobStage';
 import type { ReportJobStatus } from './reportJobStatus';
@@ -27,7 +27,10 @@ export interface ReportJob {
   error: string | null;
   created_at: Date;
   updated_at: Date;
-  /** Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.
+  /** Whether pressing retry on this job can work. A client must not offer the control when this is false, and there are two reasons it can be: the walkthrough has been reclaimed, so there is nothing to send again, or the analysis provider refused the recording itself, in which case `needs_new_recording` is true and sending the same bytes again is the one thing certain to fail. Read that field before writing a recovery line, because the two cases need opposite ones. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.
    */
   can_retry: boolean;
+  /** Whether `error` already tells the PM what to do, which today means the analysis provider refused the recording itself and only a new one can succeed. A client must render no recovery instruction of its own when this is true, or the row carries two, the second of them wrong. Always travels with `can_retry: false`, and is false for every job that has not failed, because nothing clears `error` when a job is requeued or reclaimed.
+   */
+  needs_new_recording: boolean;
 }

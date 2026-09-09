@@ -329,12 +329,18 @@ export function JobStatusPanel() {
                   whether a retry is possible depends on whether the walkthrough
                   is still stored, which changes afterwards. So the row says
                   what happened and this line says what is left to do, and it
-                  appears only when the button does not. */}
+                  appears only when the button does not.
+
+                  UNLESS THE STORED SENTENCE ALREADY PRESCRIBES ONE, which is
+                  what needs_new_recording says. A walkthrough the provider
+                  refused cannot be sent again at all, so this line would tell
+                  the PM to do the one thing that is certain not to work, under
+                  a sentence that has just told them to film a new one. */}
               {/* NOT muted. This is the only thing on the screen telling the
                   PM what is left to do, read on a phone in daylight on a
                   jobsite, and the lowest-contrast token in the theme is the
                   wrong place for the one actionable sentence in the row. */}
-              {!job.can_retry && (
+              {!job.can_retry && !job.needs_new_recording && (
                 <p className="text-xs text-foreground break-words">
                   Upload the walkthrough again to try.
                 </p>

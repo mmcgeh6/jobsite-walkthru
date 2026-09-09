@@ -9,6 +9,7 @@ import {
 } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECK_VIOLATION } from "./pg-error";
+import { isRefusedWalkthroughMessage } from "./refused-walkthrough";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -677,6 +678,10 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     // stored, which changes afterwards. A stored "upload it again" goes stale
     // beside a button that would have worked.
     expect(terminal!.values.error).not.toMatch(/upload/i);
+    // Negative control for the refusal predicate: this row keeps its Retry.
+    expect(isRefusedWalkthroughMessage(String(terminal!.values.error))).toBe(
+      false,
+    );
     expect(updates.some((u) => u.values.status === "queued")).toBe(false);
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
@@ -1772,6 +1777,11 @@ describe("the boot reconcile", () => {
     // after the row is written.
     expect(String(failure?.values.error)).not.toMatch(/upload/i);
     expect(String(failure?.values.error)).not.toMatch(/restart/i);
+    // Negative control for the refusal predicate: an interrupted walkthrough is
+    // still on disk and still worth sending again, so it keeps its Retry.
+    expect(isRefusedWalkthroughMessage(String(failure?.values.error))).toBe(
+      false,
+    );
 
     // Guarded on the run here too, and this is the arm where a miss used to
     // cost a file rather than a counter.
@@ -3465,6 +3475,14 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     // suggesting a next step, on the one failure where pressing it is certain
     // to fail again.
     expect(terminal!.values.error).toMatch(/upload a new recording/i);
+    // THE END OF THE WIRE. `routes/jobs.ts` recognises a refusal by asking this
+    // predicate about the stored sentence, so the two have to be pinned to each
+    // other rather than each to its own copy of the string: an edit here that
+    // left the predicate behind would take a refused row back to offering a
+    // Retry that cannot succeed, with both files still green on their own.
+    expect(isRefusedWalkthroughMessage(String(terminal!.values.error))).toBe(
+      true,
+    );
   });
 
   it("keeps the walkthrough, because the classification could be wrong", async () => {

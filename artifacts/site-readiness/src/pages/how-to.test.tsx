@@ -426,3 +426,55 @@ describe("every name the guide quotes is a name a screen shows", () => {
     });
   }
 });
+
+/**
+ * The one sentence the guide describes that no screen under `src/` writes.
+ *
+ * The `<Ui>` scan above cannot reach it: the refusal sentence is written by the
+ * api-server, so the guide paraphrases it in prose instead of quoting it, and a
+ * rewording there leaves the guide telling a PM to look for words the product
+ * no longer shows. Nothing else pins the two together, because this package
+ * does not depend on that one, which is why the source is read rather than
+ * imported.
+ */
+describe("the guide's account of a refused walkthrough", () => {
+  const PHRASE = "upload a new recording";
+  const guide = renderedStrings(readFileSync(PAGE, "utf8"), "how-to.tsx");
+
+  it("tells the PM the words the failed row will carry", () => {
+    expect(
+      guide.painted.some((s) => s.toLowerCase().includes(PHRASE)),
+      "the guide no longer says what a refused row tells the PM to do",
+    ).toBe(true);
+  });
+
+  it("matches what the server actually stores", () => {
+    const stored = readFileSync(
+      path.resolve(
+        SRC,
+        "..",
+        "..",
+        "api-server",
+        "src",
+        "lib",
+        "refused-walkthrough.ts",
+      ),
+      "utf8",
+    );
+    // THE CURRENT DECLARATION, never the whole file. That list is append only,
+    // so every sentence the product has ever stored stays in this file for
+    // ever: a substring search over it is satisfied by a wording that was
+    // retired two releases ago, and this test would keep passing while the
+    // guide described a sentence no row will ever carry again.
+    const current = stored.match(
+      /export const REFUSED_WALKTHROUGH\s*=([\s\S]*?);/,
+    );
+    expect(current, "REFUSED_WALKTHROUGH is no longer declared here").not.toBe(
+      null,
+    );
+    expect(
+      current![1].toLowerCase().includes(PHRASE),
+      "the stored refusal sentence no longer says what the guide promises it says",
+    ).toBe(true);
+  });
+});

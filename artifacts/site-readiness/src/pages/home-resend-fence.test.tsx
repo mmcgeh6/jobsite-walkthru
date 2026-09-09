@@ -320,20 +320,32 @@ describe("what the screen says about a replay", () => {
     expect(panel).not.toHaveTextContent(/building/i);
   });
 
-  it("points a failed walkthrough at Retry, so nobody waits for nothing", async () => {
+  it("sends a failed walkthrough to the row, so nobody waits for nothing", async () => {
     const panel = await replayAnswering("failed");
     expect(panel).toHaveTextContent(/earlier attempt failed/i);
-    expect(panel).toHaveTextContent(/press retry/i);
+    expect(panel).toHaveTextContent(/uploads below/i);
     expect(panel).not.toHaveTextContent(/building/i);
+    // NAMES NO CONTROL. This screen learns only that the earlier job failed,
+    // never why, so it cannot know whether a retry is offered on that row: a
+    // reclaimed video, a row past 24 hours and a walkthrough the provider
+    // refused all render without one. Pointing at a control that is not there
+    // is the defect live QA caught on this screen once already.
+    expect(panel).not.toHaveTextContent(/retry/i);
   });
 
-  it("names that control exactly as the uploads panel labels it", async () => {
-    // A SOURCE RULE, because the two live in different files and nothing else
-    // connects them. The copy above told the PM to "use Try again" while the
-    // uploads panel renders `label="Retry"`, so it pointed at a button that
-    // does not exist under that name. This screen has already shipped one
-    // defect of exactly that shape, sending the PM to a list that would be
-    // empty, and only live QA caught it.
+  it("points at a place that says what happened and what to do", async () => {
+    // A SOURCE RULE, because the promise and the thing that keeps it live in
+    // different files and nothing else connects them. The copy sends the PM to
+    // the row instead of to a named control, so what has to hold is that the
+    // row still carries BOTH halves: the failure sentence the server wrote,
+    // and the recovery line for the case where the stored sentence does not
+    // prescribe one itself.
+    //
+    // The rule this replaces asserted `label="Retry"` appeared in the panel's
+    // source. It did, and it always will, but on the panel's own fetch-failure
+    // button rather than on any row: the per-row control is an icon whose
+    // accessible name is "Try <project> again" and which carries no visible
+    // label at all. The guard was reading the right file and the wrong control.
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
     // Resolved from the package root, the way the other source rules in this
@@ -344,10 +356,10 @@ describe("what the screen says about a replay", () => {
       "utf8",
     );
     // A positive control on the read itself: a path that resolved to something
-    // unexpected would make the assertion below fail for the wrong reason, and
-    // a `toContain` on an empty string would pass nothing useful.
-    expect(panelSource).toContain("RetryButton");
-    expect(panelSource).toContain('label="Retry"');
+    // unexpected would make the assertions below fail for the wrong reason.
+    expect(panelSource).toContain("JobStatusPanel");
+    expect(panelSource).toContain("{job.error ??");
+    expect(panelSource).toContain("Upload the walkthrough again to try.");
   });
 
   it("falls back to the pre-fence wording when the API sends no duplicate field", async () => {
