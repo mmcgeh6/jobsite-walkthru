@@ -12,7 +12,10 @@ info:
   # which one is routine. The API ships before the static site, so an OLD
   # bundle against this API is a window of every deploy: it reads `can_retry`
   # false, hides the control, and prints its own recovery line under a sentence
-  # that already carries one. One redundant sentence, no wrong control. A NEW
+  # that already carries one. The two do not agree, they contradict: the old
+  # line says to send the same walkthrough again, which for a refusal is the
+  # one action certain to fail. A contradictory instruction, never a wrong
+  # control, and never a control that acts on the press. A NEW
   # bundle against an old API reads the field as undefined and behaves exactly
   # as the previous version did, which is the rollback direction and is inert.
   # The window is an open tab's lifetime rather than the deploy's, since a page
@@ -2749,9 +2752,13 @@ components:
         can_retry:
           type: boolean
           description: >
-            Whether pressing retry on this job can work: it has failed and its
-            walkthrough is still stored. A failed job whose walkthrough has been
-            reclaimed reads false, and a client must not offer the control then.
+            Whether pressing retry on this job can work. A client must not
+            offer the control when this is false, and there are two reasons it
+            can be: the walkthrough has been reclaimed, so there is nothing to
+            send again, or the analysis provider refused the recording itself,
+            in which case `needs_new_recording` is true and sending the same
+            bytes again is the one thing certain to fail. Read that field before
+            writing a recovery line, because the two cases need opposite ones.
             It is a fact about this instant, not a promise: the answer can turn
             false between reading it and pressing, which is why the retry
             operation can still answer 409.

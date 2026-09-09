@@ -5,6 +5,24 @@ import {
   isRefusedWalkthroughMessage,
 } from "./refused-walkthrough";
 
+/**
+ * Every sentence this product has ever stored for a refusal, AS A LITERAL.
+ *
+ * Never read from the module. A test that derives the history from the current
+ * constant moves with the edit it exists to catch: rewording
+ * `REFUSED_WALKTHROUGH` would rewrite the list, the derived expectation and the
+ * assertion together, and stay green while every row already written under the
+ * old wording went back to offering a Retry that cannot succeed.
+ *
+ * So a wording change goes red here, and the way to make it green again is to
+ * append the previous sentence to `REFUSAL_MESSAGES`. Add a line here at the
+ * same time; never edit or delete one.
+ */
+const EVER_STORED: readonly string[] = [
+  "This walkthrough could not be read as a video, so no report was built. " +
+    "Upload a new recording.",
+];
+
 describe("isRefusedWalkthroughMessage", () => {
   const cases: Array<[string, string | null | undefined, boolean]> = [
     ["the sentence the runner writes today", REFUSED_WALKTHROUGH, true],
@@ -30,11 +48,18 @@ describe("isRefusedWalkthroughMessage", () => {
     });
   }
 
-  it("recognises every frozen member", () => {
-    for (const message of REFUSAL_MESSAGES) {
-      expect(isRefusedWalkthroughMessage(message)).toBe(true);
-    }
-  });
+  // The append-only invariant, and the only assertion here that a reworded
+  // sentence cannot satisfy by moving with it. Removing a member breaks it too,
+  // at any list size, which counting members does not.
+  it.each(EVER_STORED)(
+    "still recognises a sentence already stored: %s",
+    (stored) => {
+      expect(
+        isRefusedWalkthroughMessage(stored),
+        "a job row holding this sentence would go back to offering a Retry that cannot succeed",
+      ).toBe(true);
+    },
+  );
 });
 
 describe("REFUSAL_MESSAGES", () => {
@@ -43,10 +68,8 @@ describe("REFUSAL_MESSAGES", () => {
     expect(REFUSAL_MESSAGES).toContain(REFUSED_WALKTHROUGH);
   });
 
-  // Append only. A member disappearing takes every row written under it back to
-  // offering a Retry that cannot succeed, so shrinking this list fails here.
-  it("has never shrunk", () => {
-    expect(REFUSAL_MESSAGES.length).toBeGreaterThanOrEqual(1);
+  it("carries at least one member per sentence ever stored", () => {
+    expect(REFUSAL_MESSAGES.length).toBeGreaterThanOrEqual(EVER_STORED.length);
   });
 
   // What makes the field's name true, and what makes the panel's suppression of

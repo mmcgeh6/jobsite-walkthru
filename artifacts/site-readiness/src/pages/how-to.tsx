@@ -276,10 +276,10 @@ const SECTIONS: { id: string; title: string; body: ReactNode }[] = [
         <li>
           A failure shows as <Ui>Report failed</Ui> and leaves a row under{" "}
           <Ui>Uploads</Ui>. Tap the retry arrow on that row to try again with
-          the same video. The arrow is not there when a retry cannot work: if
-          the video is no longer stored the row says{" "}
-          <Ui>Upload the walkthrough again to try.</Ui>, and if it could not be
-          read as a video the row says to upload a new recording, which means
+          the same video. The arrow is not there when a retry cannot work. If
+          the video is no longer stored, the row says{" "}
+          <Ui>Upload the walkthrough again to try.</Ui> If it could not be read
+          as a video, the row says to upload a new recording, which means
           filming the walkthrough again.
         </li>
       </>

@@ -2,18 +2,19 @@
  * What the PM is told when the analysis provider refused the file itself.
  *
  * A SECOND SENTENCE rather than a reason appended to the first, because the
- * two describe different situations and the recovery differs. The generic one
- * is right for a fault nobody has named, where sending the same walkthrough
+ * two describe different situations and the recovery differs. The generic
+ * one, `GENERIC_FAILURE` in `job-runner.ts`, is right for a fault nobody has
+ * named, where sending the same walkthrough
  * again is a reasonable thing to try. This one is right where the provider has
  * already looked at those exact bytes and said no, and where the recording
  * itself is what has to change.
  *
- * IT CARRIES NOTHING FROM THE PROVIDER, under the same rule as its sibling. The
+ * IT CARRIES NOTHING FROM THE PROVIDER, under the same rule as `GENERIC_FAILURE`. The
  * provider's own words are attacker-influenced text in a field the PM reads,
  * and they are already in the server log where an operator can find them. What
  * survives the crossing is the fact, not the quote.
  *
- * IT PRESCRIBES, WHERE ITS SIBLING MUST NOT, and the difference is whether the
+ * IT PRESCRIBES, WHERE `GENERIC_FAILURE` MUST NOT, and the difference is whether the
  * instruction can go stale. The generic sentence says nothing about what to do
  * because the recovery depends on whether the walkthrough is still stored,
  * which changes after this row is written. Here it cannot change: the provider

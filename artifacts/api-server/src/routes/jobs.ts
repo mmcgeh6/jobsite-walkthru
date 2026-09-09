@@ -80,15 +80,17 @@ function jobShape(
 /**
  * Can this job be retried right now?
  *
- * TWO FACTS, and neither of them is the retention policy. The row has failed,
- * and the walkthrough is still on disk. Restating the budget here would be a
- * second copy of a rule that lives in `failed-video-retention.ts`, and the two
- * would drift in the direction of a control that is offered and then refuses.
+ * THREE FACTS, and none of them is the retention policy. The row has failed,
+ * the provider has not refused the recording itself, and the walkthrough is
+ * still on disk. Restating the budget here would be a second copy of a rule
+ * that lives in `failed-video-retention.ts`, and the two would drift in the
+ * direction of a control that is offered and then refuses.
  *
  * It touches the filesystem, which is why it is a function rather than a
  * column: the file can go at any time, and the answer has to be about this
- * instant. It is also only ever asked about the caller's own failed jobs inside
- * a 24 hour window, so the number of stats per response is small.
+ * instant. The stats per response stay few because the LIST route bounds
+ * itself to the caller's own failed jobs inside a 24 hour window; the detail
+ * route has no such bound and answers about one row.
  *
  * It is NOT a lock, and the route does not treat it as one. Between this answer
  * and the press, the sweep can reclaim the file, which is what the retry's 409

@@ -642,6 +642,42 @@ describe("POST /:jobId/retry", () => {
     expect(kickJobRunner).toHaveBeenCalledTimes(1);
   });
 
+  // THE ROUTE DOES NOT REFUSE WHAT `can_retry` REFUSES, and that asymmetry is a
+  // decision rather than an oversight, so it is pinned here. The edit this
+  // stops reads as a consistency fix: mirroring `isRefusedWalkthroughMessage`
+  // into the route as a 409. It must not land. A current bundle cannot reach
+  // this path at all, since it renders no control; the only caller left is a
+  // bundle cached before the deploy, and that bundle renders every 409 from
+  // this route as one fixed pair of sentences saying the video is no longer
+  // stored. For a refusal the video IS stored, so the refusal would buy a new
+  // false explanation in the only window it can fire and lose the sentence the
+  // runner wrote. Without it the press behaves as it did before this field.
+  it("still retries a walkthrough the provider refused", async () => {
+    const original = walkthrough("refused.mov");
+    const refused = jobRow({
+      id: 5,
+      status: "failed",
+      videoPath: original,
+      error: REFUSED_WALKTHROUGH,
+    });
+    queryResults = [[refused], [{ id: 5 }]];
+    insertReturns = [{ ...refused.job, id: 99, status: "queued", attempts: 3 }];
+    deleteReturns = [{ id: 5 }];
+
+    const res = await request(app).post("/5/retry");
+
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe(99);
+    expect(inserts).toHaveLength(1);
+    expect(kickJobRunner).toHaveBeenCalledTimes(1);
+    // The replacement carries neither flag, and the fixture still holds the
+    // refusal sentence on purpose: `queued` is what makes both answers false,
+    // which is the status guard doing its job on the one row that reaches this
+    // shape carrying an `error` it did not earn.
+    expect(res.body.needs_new_recording).toBe(false);
+    expect(res.body.can_retry).toBe(false);
+  });
+
   it("takes a row lock before it writes", async () => {
     const original = walkthrough("locked.mov");
     queryResults = [[failedRow(original)], [{ id: 5 }]];

@@ -157,6 +157,27 @@ describe("the Retry on a failed upload", () => {
   });
 
   /**
+   * THE KEY IS ABSENT, NOT FALSE, which is the rollback direction the contract
+   * note commits to being inert: this bundle against an API that predates the
+   * field. Every other fixture here carries it, so nothing else drives that
+   * shape, and it holds today only because `!undefined` is truthy. A later
+   * tightening to `needs_new_recording === false` satisfies every other
+   * assertion in this file and silently drops the recovery line from every row
+   * an older API served.
+   */
+  it("keeps the recovery line when the server sends no such field", async () => {
+    const { needs_new_recording: _absent, ...OLD_API } = FAILED_WITHOUT_VIDEO;
+    stubFetch(() => jsonResponse([OLD_API]));
+
+    renderWithClient(<JobStatusPanel />);
+
+    await screen.findByText("Buc-ee's - Luling");
+    expect(
+      screen.getByText("Upload the walkthrough again to try."),
+    ).toBeInTheDocument();
+  });
+
+  /**
    * A REAL SECOND REQUEST, to the old job's path.
    *
    * The id in the path is the FAILED job's, and the answer carries a different
