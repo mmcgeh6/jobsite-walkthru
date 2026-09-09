@@ -2,6 +2,22 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.28.0 adds a REQUIRED ReportJob.needs_new_recording.
+  #
+  # It says the stored failure already prescribes the recovery, so the client
+  # must not add one of its own. It travels with `can_retry: false` for the one
+  # population that reads it, a walkthrough the analysis provider refused.
+  #
+  # The two skew directions are NOT symmetric, and the deploy order decides
+  # which one is routine. The API ships before the static site, so an OLD
+  # bundle against this API is a window of every deploy: it reads `can_retry`
+  # false, hides the control, and prints its own recovery line under a sentence
+  # that already carries one. One redundant sentence, no wrong control. A NEW
+  # bundle against an old API reads the field as undefined and behaves exactly
+  # as the previous version did, which is the rollback direction and is inert.
+  # The window is an open tab's lifetime rather than the deploy's, since a page
+  # loaded before the deploy keeps its bundle for as long as it stays open.
+  #
   # 0.27.0 adds an optional ReportGenerateInput.idempotency_key, a REQUIRED
   # ReportJobAccepted.duplicate, a WIDENED ReportJobAccepted.status, and a
   # documented 409 on generateReport.
@@ -448,7 +464,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.27.0
+  version: 0.28.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -2739,6 +2755,16 @@ components:
             It is a fact about this instant, not a promise: the answer can turn
             false between reading it and pressing, which is why the retry
             operation can still answer 409.
+        needs_new_recording:
+          type: boolean
+          description: >
+            Whether `error` already tells the PM what to do, which today means
+            the analysis provider refused the recording itself and only a new
+            one can succeed. A client must render no recovery instruction of
+            its own when this is true, or the row carries two, the second of
+            them wrong. Always travels with `can_retry: false`, and is false
+            for every job that has not failed, because nothing clears `error`
+            when a job is requeued or reclaimed.
       required:
         - id
         - status
@@ -2749,6 +2775,7 @@ components:
         - created_at
         - updated_at
         - can_retry
+        - needs_new_recording
 
     DropboxFolderLink:
       type: object

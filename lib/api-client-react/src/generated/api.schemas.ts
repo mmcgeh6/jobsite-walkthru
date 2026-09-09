@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.27.0
+ * OpenAPI spec version: 0.28.0
  */
 export type HealthStatusStatus = typeof HealthStatusStatus[keyof typeof HealthStatusStatus];
 
@@ -112,6 +112,9 @@ export interface ReportJob {
   /** Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.
    */
   can_retry: boolean;
+  /** Whether `error` already tells the PM what to do, which today means the analysis provider refused the recording itself and only a new one can succeed. A client must render no recovery instruction of its own when this is true, or the row carries two, the second of them wrong. Always travels with `can_retry: false`, and is false for every job that has not failed, because nothing clears `error` when a job is requeued or reclaimed.
+   */
+  needs_new_recording: boolean;
 }
 
 /**

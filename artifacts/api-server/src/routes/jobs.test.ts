@@ -12,6 +12,11 @@ import os from "os";
 import path from "path";
 import express from "express";
 import request from "supertest";
+// The REAL leaf, deliberately not stubbed. `../lib/job-runner` is mocked
+// wholesale below, so a predicate living there would be undefined in every test
+// in this file, and stubbing it in the mock factory would make every assertion
+// here measure the fake instead of the route.
+import { REFUSED_WALKTHROUGH } from "../lib/refused-walkthrough";
 
 // What this file protects: the fact that every query in this router is scoped to
 // the caller. The reports list deliberately shows everyone's reports, so the
@@ -482,6 +487,92 @@ describe("can_retry", () => {
     const res = await request(app).get("/");
 
     expect(res.body[0].can_retry).toBe(false);
+  });
+});
+
+describe("needs_new_recording", () => {
+  const refused = (id: number, videoPath: string) =>
+    jobRow({ id, status: "failed", videoPath, error: REFUSED_WALKTHROUGH });
+
+  /**
+   * THE WALKTHROUGH IS ON DISK IN BOTH ROWS, so nothing here can pass by
+   * accident of the file being gone. The provider read those exact bytes and
+   * refused them, so the retry that the second row is offered is the one this
+   * row must not be.
+   */
+  it("suppresses the retry for a refused walkthrough that is still stored", async () => {
+    const refusedVideo = walkthrough("refused.mov");
+    const transientVideo = walkthrough("transient.mov");
+    queryResults = [
+      [
+        refused(5, refusedVideo),
+        jobRow({
+          id: 6,
+          status: "failed",
+          videoPath: transientVideo,
+          error: "Something went wrong while building this report.",
+        }),
+      ],
+    ];
+
+    const res = await request(app).get("/");
+
+    expect(res.body[0]).toMatchObject({
+      id: 5,
+      can_retry: false,
+      needs_new_recording: true,
+    });
+    expect(res.body[1]).toMatchObject({
+      id: 6,
+      can_retry: true,
+      needs_new_recording: false,
+    });
+  });
+
+  // The detail route computes both fields on its own, and it is the one the
+  // watching tab polls. The list passing says nothing about it.
+  it("answers both fields on the single-job shape too", async () => {
+    queryResults = [[refused(5, walkthrough("refused-detail.mov"))]];
+
+    const res = await request(app).get("/5");
+
+    expect(res.body.can_retry).toBe(false);
+    expect(res.body.needs_new_recording).toBe(true);
+  });
+
+  /**
+   * NOT A PERFORMANCE ASSERTION. It pins the ORDER: the refusal is answered
+   * before the filesystem is asked, and the file being present is exactly what
+   * makes a stat-first implementation look correct on the outcome alone.
+   */
+  it("never stats the walkthrough of a refused row", async () => {
+    queryResults = [[refused(5, walkthrough("refused-nostat.mov"))]];
+
+    const res = await request(app).get("/");
+
+    expect(res.body[0].can_retry).toBe(false);
+    expect(fsCalls.filter((c) => c === "stat")).toEqual([]);
+  });
+
+  // Nothing clears `error` when a job is requeued or when the reclaim promotes
+  // one to succeeded, so without the status guard a row that recovered would
+  // keep telling the panel to hide its recovery line for ever.
+  it("is false for a job that is no longer failed but still carries the sentence", async () => {
+    queryResults = [
+      [
+        jobRow({
+          id: 5,
+          status: "running",
+          videoPath: walkthrough("requeued.mov"),
+          error: REFUSED_WALKTHROUGH,
+        }),
+      ],
+    ];
+
+    const res = await request(app).get("/");
+
+    expect(res.body[0].can_retry).toBe(false);
+    expect(res.body[0].needs_new_recording).toBe(false);
   });
 });
 

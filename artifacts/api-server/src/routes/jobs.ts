@@ -9,11 +9,36 @@ import {
   projectsTable,
   MAX_REPORT_JOB_ATTEMPTS,
 } from "@workspace/db";
+import type { ReportJob } from "@workspace/api-zod";
 import { VIDEOS_DIR } from "../lib/storage-paths";
 import { containedIn } from "../lib/report-artifacts";
 import { kickJobRunner } from "../lib/job-runner";
+import { isRefusedWalkthroughMessage } from "../lib/refused-walkthrough";
 
 const router = Router();
+
+/**
+ * The contract's `ReportJob`, on the wire.
+ *
+ * Annotating `jobShape` with it is the only thing that makes a required field
+ * in `openapi.yaml` enforceable here: the client parses without validating and
+ * every frontend fixture is an untyped literal, so nothing else fails when the
+ * server stops sending one. The two timestamps are restated because the
+ * generator coerces `date-time` into a `Date` for the client while the wire
+ * carries the ISO text this route writes. `status` and `stage` are restated
+ * for the opposite reason: both columns are `text` with no enum behind them,
+ * so this route relays whatever the row holds and narrowing it here would be
+ * an assertion nothing checks.
+ */
+type JobResponse = Omit<
+  ReportJob,
+  "created_at" | "updated_at" | "status" | "stage"
+> & {
+  created_at: string;
+  updated_at: string;
+  status: string;
+  stage: string | null;
+};
 
 // How long a failed job stays on the home page before it ages out on its own.
 // Long enough that a PM who uploaded at the end of a walkthrough still sees the
@@ -32,7 +57,7 @@ function jobShape(
     projectName: string | null;
   },
   canRetry: boolean,
-) {
+): JobResponse {
   return {
     id: row.job.id,
     status: row.job.status,
@@ -44,6 +69,11 @@ function jobShape(
     created_at: row.job.createdAt.toISOString(),
     updated_at: row.job.updatedAt.toISOString(),
     can_retry: canRetry,
+    // Derived from the sentence the runner stored, and guarded on `failed`
+    // because nothing clears `error` when a job is requeued or when the
+    // reclaim promotes one to succeeded.
+    needs_new_recording:
+      row.job.status === "failed" && isRefusedWalkthroughMessage(row.job.error),
   };
 }
 
@@ -68,6 +98,9 @@ async function canRetryJob(
   job: typeof reportJobsTable.$inferSelect,
 ): Promise<boolean> {
   if (job.status !== "failed") return false;
+  // The provider read these exact bytes and refused them, so the walkthrough
+  // being on disk is true and beside the point: sending it again cannot work.
+  if (isRefusedWalkthroughMessage(job.error)) return false;
   try {
     await fs.stat(job.videoPath);
     return true;
@@ -229,6 +262,16 @@ class RetryRaceLost extends Error {}
 //
 // THE ORDER OF THE FOUR STEPS IS THE WHOLE DESIGN. Read them before changing
 // any of them, because each one is load-bearing against a different writer.
+//
+// IT DELIBERATELY DOES NOT REFUSE A WALKTHROUGH THE PROVIDER REFUSED, even
+// though `can_retry` now answers false for one. A current bundle cannot reach
+// this path, since it renders no control and a terminal row cannot change
+// under it; the only caller left is a bundle cached before the deploy, and
+// this route's 409 is rendered by exactly one fixed pair of sentences saying
+// the video is no longer stored. For a refusal the video IS stored, so the
+// refusal would buy a new false explanation in the only window it can fire,
+// and lose the sentence the runner wrote. Without it that press behaves as it
+// did before this field existed.
 router.post("/:jobId/retry", async (req: Request, res: Response) => {
   const jobId = Number(req.params.jobId);
   if (!Number.isInteger(jobId) || jobId <= 0) {

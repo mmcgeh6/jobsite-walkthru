@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.27.0
+ * OpenAPI spec version: 0.28.0
  */
 import * as zod from 'zod';
 
@@ -160,7 +160,8 @@ export const ListReportJobsResponseItem = zod.object({
   "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
   "created_at": zod.coerce.date(),
   "updated_at": zod.coerce.date(),
-  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n')
+  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n'),
+  "needs_new_recording": zod.boolean().describe('Whether `error` already tells the PM what to do, which today means the analysis provider refused the recording itself and only a new one can succeed. A client must render no recovery instruction of its own when this is true, or the row carries two, the second of them wrong. Always travels with `can_retry: false`, and is false for every job that has not failed, because nothing clears `error` when a job is requeued or reclaimed.\n')
 }).describe('One upload on its way to becoming a report.')
 export const ListReportJobsResponse = zod.array(ListReportJobsResponseItem)
 
@@ -183,7 +184,8 @@ export const GetReportJobResponse = zod.object({
   "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
   "created_at": zod.coerce.date(),
   "updated_at": zod.coerce.date(),
-  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n')
+  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n'),
+  "needs_new_recording": zod.boolean().describe('Whether `error` already tells the PM what to do, which today means the analysis provider refused the recording itself and only a new one can succeed. A client must render no recovery instruction of its own when this is true, or the row carries two, the second of them wrong. Always travels with `can_retry: false`, and is false for every job that has not failed, because nothing clears `error` when a job is requeued or reclaimed.\n')
 }).describe('One upload on its way to becoming a report.')
 
 
@@ -219,7 +221,8 @@ export const RetryReportJobResponse = zod.object({
   "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
   "created_at": zod.coerce.date(),
   "updated_at": zod.coerce.date(),
-  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n')
+  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n'),
+  "needs_new_recording": zod.boolean().describe('Whether `error` already tells the PM what to do, which today means the analysis provider refused the recording itself and only a new one can succeed. A client must render no recovery instruction of its own when this is true, or the row carries two, the second of them wrong. Always travels with `can_retry: false`, and is false for every job that has not failed, because nothing clears `error` when a job is requeued or reclaimed.\n')
 }).describe('One upload on its way to becoming a report.')
 
 

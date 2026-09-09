@@ -28,6 +28,7 @@ const FAILED_WITH_VIDEO = {
   created_at: "2026-08-29T10:00:00.000Z",
   updated_at: "2026-08-29T10:05:00.000Z",
   can_retry: true,
+  needs_new_recording: false,
 };
 
 const FAILED_WITHOUT_VIDEO = {
@@ -35,6 +36,20 @@ const FAILED_WITHOUT_VIDEO = {
   id: 6,
   project_name: "Buc-ee's - Luling",
   can_retry: false,
+};
+
+// The provider read these exact bytes and refused them. The walkthrough is
+// still stored, so nothing about the file distinguishes this row: the stored
+// sentence does, and it already prescribes the recovery.
+const REFUSED = {
+  ...FAILED_WITH_VIDEO,
+  id: 7,
+  project_name: "Whataburger - Seguin",
+  error:
+    "This walkthrough could not be read as a video, so no report was built. " +
+    "Upload a new recording.",
+  can_retry: false,
+  needs_new_recording: true,
 };
 
 const QUEUED_RETRY = {
@@ -94,6 +109,51 @@ describe("the Retry on a failed upload", () => {
     expect(
       within(retryable).queryByText("Upload the walkthrough again to try."),
     ).not.toBeInTheDocument();
+  });
+
+  /**
+   * TWO ROWS THAT BOTH LOST THE BUTTON, FOR DIFFERENT REASONS, in one render.
+   *
+   * The refused row must carry no second instruction: its stored sentence
+   * already says to film a new walkthrough, and "Upload the walkthrough again
+   * to try." under it tells the PM to do the one thing that cannot work. The
+   * reclaimed row beside it is what keeps the new condition honest, since
+   * dropping `needs_new_recording` from it would take that line off both.
+   */
+  it("shows one recovery instruction on a refused row and the other on a reclaimed one", async () => {
+    stubFetch(() => jsonResponse([REFUSED, FAILED_WITHOUT_VIDEO]));
+
+    renderWithClient(<JobStatusPanel />);
+
+    await screen.findByText("Whataburger - Seguin");
+    const rows = screen.getAllByRole("listitem");
+    const refused = rows.find((r) =>
+      within(r).queryByText("Whataburger - Seguin"),
+    )!;
+    const reclaimed = rows.find((r) =>
+      within(r).queryByText("Buc-ee's - Luling"),
+    )!;
+
+    expect(
+      within(refused).getByText(REFUSED.error, { exact: false }),
+    ).toBeInTheDocument();
+    expect(
+      within(refused).queryByText("Upload the walkthrough again to try."),
+    ).not.toBeInTheDocument();
+    expect(
+      within(reclaimed).getByText("Upload the walkthrough again to try."),
+    ).toBeInTheDocument();
+
+    // Neither row offers the control, and the refused one still has its
+    // dismiss, so the row is present rather than the panel being empty.
+    expect(
+      screen.queryByRole("button", { name: "Try Whataburger - Seguin again" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(refused).getByRole("button", {
+        name: "Dismiss the failed upload for Whataburger - Seguin",
+      }),
+    ).toBeInTheDocument();
   });
 
   /**
