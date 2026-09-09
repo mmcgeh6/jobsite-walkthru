@@ -64,8 +64,15 @@ export type UploadState =
   /** Sent, but the transport has reported nothing yet. */
   | { status: "starting" }
   | { status: "sending"; percent: number | null; totalBytes: number | null }
-  /** Every byte is gone; the server has not answered. */
-  | { status: "finishing" }
+  /**
+   * Every byte is gone; the server has not answered.
+   *
+   * `stopRefused` marks the one way a project manager reaches this state
+   * deliberately: pressing Stop after the last byte left. The screen has to say
+   * something different there, because a control was pressed and nothing it
+   * promised happened.
+   */
+  | { status: "finishing"; stopRefused: boolean }
   | { status: "stopped" }
   | { status: "failed"; failure: UploadFailure };
 
@@ -287,6 +294,11 @@ export function useWalkthroughUpload(options: {
   const [announcement, setAnnouncement] = useState("");
   const bandRef = useRef<number | null>(null);
 
+  // PER HOOK, where `metrics.bodyFullySent` is per attempt. `stop()` has no
+  // attempt to read, and reading the wrong one is how a fresh upload inherits
+  // the previous attempt's answer.
+  const bodyFullySentRef = useRef(false);
+
   const controllerRef = useRef<AbortController | null>(null);
   // Fences EVERY async continuation, not just the transport's handlers: a
   // mutation callback, a progress event and a cleanup can all land after the
@@ -336,8 +348,20 @@ export function useWalkthroughUpload(options: {
           }
           if (attempt !== attemptRef.current) return;
           if (progress.phase === "finishing") {
-            setState({ status: "finishing" });
-            setAnnouncement("Upload sent. Confirming receipt.");
+            // FIRST finishing sample only, gated on the latch this branch is
+            // about to set. Every later sample reports `finishing` too, and
+            // `stop()` writes its refusal into this same state and this same
+            // live region, so a later sample must neither replace the state
+            // object nor read a second sentence over the one just heard.
+            if (!bodyFullySentRef.current) {
+              bodyFullySentRef.current = true;
+              setAnnouncement("Upload sent. Confirming receipt.");
+            }
+            setState((previous) =>
+              previous.status === "finishing"
+                ? previous
+                : { status: "finishing", stopRefused: false },
+            );
             return;
           }
           const band = announcementBand(progress.percent);
@@ -493,6 +517,7 @@ export function useWalkthroughUpload(options: {
     (input: WalkthroughUploadInput, owner: UploadOwner) => {
       attemptRef.current += 1;
       bandRef.current = null;
+      bodyFullySentRef.current = false;
       setState({ status: "starting" });
       setAnnouncement("Upload starting.");
       // Announced to the store BEFORE the mutation, so a screen mounting during
@@ -518,6 +543,24 @@ export function useWalkthroughUpload(options: {
   );
 
   const stop = useCallback(() => {
+    // NOTHING LEFT TO STOP. Once the last byte has gone the server may already
+    // have queued the report, and no request from this device can un-send a
+    // body or cancel a job. Aborting here would only throw away the answer,
+    // leaving a report building that nobody is waiting for and a screen that
+    // says the upload was stopped. So the control tells the truth instead, and
+    // the attempt is left alone to finish: no abort, and no token bump, or the
+    // answer would arrive fenced out.
+    //
+    // Reachable as a race rather than as a mistake: this button renders only
+    // while the state is `starting` or `sending`, and the latch is set inside
+    // the same progress sample that schedules the render which removes it.
+    if (bodyFullySentRef.current) {
+      setState({ status: "finishing", stopRefused: true });
+      setAnnouncement(
+        "Too late to stop. The whole video was sent, so this finishes on its own.",
+      );
+      return;
+    }
     // The state is set HERE rather than left to the abort's own callback,
     // because bumping the token below deliberately silences that callback. The
     // ordering is the contract: say what happened, then stop listening, then
@@ -531,6 +574,7 @@ export function useWalkthroughUpload(options: {
   const reset = useCallback(() => {
     attemptRef.current += 1;
     bandRef.current = null;
+    bodyFullySentRef.current = false;
     // ABORTS, rather than only forgetting. Picking a new file during an upload
     // reaches here, and clearing the state while leaving the controller alive
     // hides a request that is still running: Generate goes live again, a second

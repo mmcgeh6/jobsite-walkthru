@@ -193,6 +193,23 @@ export default function UploadStatesLab() {
             Your walkthrough was not sent. Choose the video again to send it.
           </p>
         </section>
+
+        {/*
+          Stop pressed after the last byte left, which the gate cannot reach on
+          the real screen for the same reason as the three above: it needs an
+          upload in flight, and route interception emits no upload progress.
+
+          At the bottom under the rule stated above, not beside the `finishing`
+          state it belongs to. Between `finishing` and `stopped` it pushed every
+          measured section below it down, which is the regression that rule was
+          written for.
+        */}
+        <section data-lab="stop-refused">
+          <p className="text-base font-semibold">
+            Too late to stop. The whole video was sent, so this finishes on its
+            own.
+          </p>
+        </section>
       </div>
     </Layout>
   );

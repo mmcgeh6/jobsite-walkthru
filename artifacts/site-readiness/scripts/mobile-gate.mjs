@@ -6511,6 +6511,29 @@ console.log("\n-- the upload states, at /lab/upload --");
       uncertainText ? "" : "(panel not rendered)",
     );
 
+    // 6b. The one sentence a project manager reads after pressing a control
+    //     that could not do what it said. Stop disappears at that moment, so
+    //     this line is the entire explanation for why the screen stopped
+    //     offering it, and it has to promise the upload still finishes or the
+    //     PM is looking at a frozen page.
+    const refused = page.locator('[data-lab="stop-refused"]');
+    const refusedText = await refused.innerText().catch(() => "");
+    check(
+      "the refused-Stop sentence says the video went and that it finishes alone",
+      /too late to stop/i.test(refusedText) &&
+        /whole video was sent/i.test(refusedText) &&
+        /finishes on its own/i.test(refusedText) &&
+        // NEVER "the server has it": the answer has not arrived and can still
+        // be a refusal. That distinction is the reason for this wording.
+        !/received|building/i.test(refusedText),
+      refusedText ? "" : "(section not rendered)",
+    );
+    // THE COPY, NOT THE CONTRAST, and the omission is deliberate. This section
+    // sits at the bottom under the ordering rule the lab page states, and the
+    // contrast probe clips a single pixel at page coordinates, so it cannot
+    // reach a target below the fold. `innerText` can. The typography is the
+    // same `text-base font-semibold` the failure sentence above is measured on.
+
     // 7. Nothing overflows at the narrowest phone still in use. One viewport is
     //    not a responsive strategy, and 320px is where a long filename and a
     //    full-width control start fighting.
