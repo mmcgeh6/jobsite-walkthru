@@ -38,8 +38,8 @@ describe("what this screen remembers about failed jobs", () => {
   });
 
   it("returns the very same set when nothing moved", () => {
-    // Identity, not equality: a new object here re-renders the page on every
-    // three second poll.
+    // Identity, not equality: a new object here costs a second render pass on
+    // every three second poll that changed a stage or a timestamp.
     const previous = new Set([7]);
     expect(nextFailedJobIds(previous, [job(7, "failed")])).toBe(previous);
     expect(nextFailedJobIds(previous, [job(9, "running")])).toBe(previous);

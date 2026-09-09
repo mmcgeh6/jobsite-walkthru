@@ -6511,6 +6511,35 @@ console.log("\n-- the upload states, at /lab/upload --");
       uncertainText ? "" : "(panel not rendered)",
     );
 
+    // 6b. The one sentence a project manager reads after pressing a control
+    //     that could not do what it said. Stop disappears at that moment, so
+    //     this line is the entire explanation for why the screen stopped
+    //     offering it, and it has to promise the upload still finishes or the
+    //     PM is looking at a frozen page.
+    const refused = page.locator('[data-lab="stop-refused"]');
+    const refusedText = await refused.innerText().catch(() => "");
+    check(
+      "the refused-Stop sentence says the video went and that it finishes alone",
+      /too late to stop/i.test(refusedText) &&
+        /whole video was sent/i.test(refusedText) &&
+        /finishes on its own/i.test(refusedText) &&
+        // NEVER "the server has it": the answer has not arrived and can still
+        // be a refusal. That distinction is the reason for this wording.
+        !/received|building/i.test(refusedText),
+      refusedText ? "" : "(section not rendered)",
+    );
+    const refusedContrast = await paintedTextContrast(
+      page,
+      '[data-lab="stop-refused"] p',
+    ).catch(() => null);
+    check(
+      "the refused-Stop sentence is legible",
+      refusedContrast !== null && refusedContrast >= LABEL_FLOOR,
+      refusedContrast === null
+        ? "(not measured)"
+        : `contrast ${refusedContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+    );
+
     // 7. Nothing overflows at the narrowest phone still in use. One viewport is
     //    not a responsive strategy, and 320px is where a long filename and a
     //    full-width control start fighting.

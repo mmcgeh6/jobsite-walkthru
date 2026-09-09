@@ -19,8 +19,14 @@ import type { ReportJob } from "@workspace/api-client-react";
  * only ever grew would suppress the building sentence for ever on a job that is
  * building again, which is this screen's own defect pointing the other way.
  *
- * Returns `previous` unchanged when nothing moved, so the three second poll
- * behind these jobs does not re-render the page on every tick.
+ * Returns `previous` unchanged when no job's failed-ness moved, so a poll that
+ * only changed a stage or a timestamp costs no render of its own. It does not
+ * bound what the query itself does: that is the observer's `notifyOnChangeProps`
+ * in `home.tsx`.
+ *
+ * The memory is keyed to no particular job on purpose. It is populated from the
+ * whole list before anything is accepted, so the accepted job's failure is
+ * already known on the paint that first reads it.
  */
 export function nextFailedJobIds(
   previous: ReadonlySet<number>,

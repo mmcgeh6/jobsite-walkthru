@@ -58,6 +58,7 @@ import {
   getListReportJobsQueryKey,
   getListProjectsQueryKey,
   getListReportOwnersQueryKey,
+  type ReportJob,
   type ReportJobAccepted,
 } from "@workspace/api-client-react";
 import { acceptedJobFailed, nextFailedJobIds } from "@/lib/accepted-banner";
@@ -78,6 +79,12 @@ import {
 } from "@/lib/report-filters";
 import { useToast } from "@/hooks/use-toast";
 import { useQueryClient, keepPreviousData } from "@tanstack/react-query";
+
+// Module scope so the identity holds while the jobs query has no data yet, on
+// the first load and on an error. A fresh `[]` per render would be a new
+// dependency every render, and this page re-renders on every upload progress
+// sample.
+const NO_JOBS: readonly ReportJob[] = [];
 
 export function Home() {
   const { toast, dismiss } = useToast();
@@ -134,12 +141,22 @@ export function Home() {
    * The jobs list, read here only to stop this screen claiming a report is
    * building after that report's job has failed.
    *
-   * THE KEY AND NOTHING ELSE. `JobStatusPanel` below owns the polling, and a
-   * second observer declaring its own interval would double the request rate
-   * against a list both of them already share.
+   * NO INTERVAL. `JobStatusPanel` below owns the polling, and a second observer
+   * declaring its own would double the request rate against a list both of them
+   * already share.
+   *
+   * `notifyOnChangeProps` is the other half and it is not a micro-optimisation.
+   * The generated hook returns `{ ...query, queryKey }`, and spreading the
+   * result reads every field, which defeats the default that would have
+   * notified this page only about `data`. Left alone, every poll's
+   * `isFetching` flip re-renders this whole page and its unmemoised children,
+   * twice a tick, for the minutes a report takes to build, on a phone.
    */
-  const { data: jobs = [] } = useListReportJobs({
-    query: { queryKey: getListReportJobsQueryKey() },
+  const { data: jobs = NO_JOBS } = useListReportJobs({
+    query: {
+      queryKey: getListReportJobsQueryKey(),
+      notifyOnChangeProps: ["data"],
+    },
   });
   // STATE rather than a ref, because the render depends on it. A ref written in
   // a passive effect and read while rendering is only correct while passive

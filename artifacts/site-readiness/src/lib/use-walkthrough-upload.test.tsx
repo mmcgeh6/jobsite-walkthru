@@ -330,6 +330,39 @@ describe("Stop, once the whole body has gone", () => {
     );
   });
 
+  it("does not leave the refusal standing when the answer never comes", async () => {
+    // The promise this refusal makes is "this finishes on its own", and the
+    // request it declined to abort can still die. Leaving it alive is the whole
+    // decision, so the path where that goes wrong is the one that has to be
+    // pinned: the body WAS sent, so a job may exist, and the screen must reach
+    // the receipt-unknown treatment rather than keep saying it is finishing.
+    const xhr = stubXhr();
+    const { result } = renderUpload();
+
+    act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
+    await requestCount(xhr, 1);
+    const req = xhr.instances[0];
+    if (!req) throw new Error("no request");
+    act(() => req.uploadComplete());
+    act(() => result.current.stop());
+    expect(result.current.state).toEqual({
+      status: "finishing",
+      stopRefused: true,
+    });
+
+    act(() => req.failTransport());
+
+    await waitFor(() =>
+      expect(result.current.state).toEqual({
+        status: "failed",
+        failure: { kind: "receipt-unknown" },
+      }),
+    );
+    expect(result.current.announcement).not.toBe(
+      "Too late to stop. The whole video was sent, so this finishes on its own.",
+    );
+  });
+
   it("still stops an upload whose body is still going, which is the control", async () => {
     const xhr = stubXhr();
     const { result } = renderUpload();

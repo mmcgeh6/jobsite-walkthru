@@ -245,6 +245,12 @@ describe("stopping an upload", () => {
     request.uploadProgress(9000, 10000);
 
     const stopButton = screen.getByRole("button", { name: /stop upload/i });
+    // FOCUSED FIRST, or the assertion below is vacuous: Generate already holds
+    // focus from the press that started this upload, so it stays there whether
+    // or not the handler hands focus anywhere. Focused here, the handoff is the
+    // only thing standing between this and `document.body`.
+    stopButton.focus();
+    expect(document.activeElement).toBe(stopButton);
     act(() => {
       request.uploadComplete();
       stopButton.click();
@@ -261,8 +267,9 @@ describe("stopping an upload", () => {
     );
     expect(said.some((el) => el.getAttribute("aria-live") === null)).toBe(true);
     expect(request.aborted).toBe(false);
-    // The pressed control unmounts either way, so focus still has to be handed
-    // somewhere: the browser's fallback is the top of the document.
+    // The pressed control unmounts, so focus has to be handed somewhere. Left
+    // to the browser it falls to the document body, which reads to a screen
+    // reader as the page starting over.
     expect(document.activeElement).toBe(generateButton());
     // NOT the stopped panel, which is the sentence this replaces.
     expect(screen.queryByTestId("upload-stopped")).toBeNull();

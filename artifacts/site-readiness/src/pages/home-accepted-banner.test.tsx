@@ -154,10 +154,13 @@ describe("the building sentence, after the job it names fails", () => {
 
     jobs = [job(5, "queued")];
     await queryClient.invalidateQueries();
+    // REACHES THE SCENARIO FIRST. The banner is already on screen from the 202,
+    // so a `waitFor` on its presence is satisfied by the render before this
+    // one, and a gate that suppressed the banner for every polled job would
+    // still pass. The queued row is what proves the new list was rendered.
+    await screen.findByText(/analyzing the walkthrough/i);
 
-    await waitFor(() =>
-      expect(screen.getByTestId("upload-accepted")).toBeTruthy(),
-    );
+    expect(screen.getByTestId("upload-accepted")).toBeTruthy();
   });
 
   it("stays when the job that failed is somebody else's upload", async () => {
