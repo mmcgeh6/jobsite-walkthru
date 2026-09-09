@@ -61,7 +61,11 @@ import {
   type ReportJob,
   type ReportJobAccepted,
 } from "@workspace/api-client-react";
-import { acceptedJobFailed, nextFailedJobIds } from "@/lib/accepted-banner";
+import {
+  acceptedJobFailed,
+  acceptedJobFailedRowListed,
+  nextFailedJobIds,
+} from "@/lib/accepted-banner";
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
@@ -174,6 +178,10 @@ export function Home() {
     lastAccepted ? lastAccepted.jobId : null,
     jobs,
     failedJobIds,
+  );
+  const acceptedFailedRowListed = acceptedJobFailedRowListed(
+    lastAccepted ? lastAccepted.jobId : null,
+    jobs,
   );
 
   // The key that makes a resend safe. It lives in sessionStorage rather than in
@@ -1584,9 +1592,14 @@ export function Home() {
                               {lastAccepted.status === "succeeded"
                                 ? "That walkthrough is already done. The report is in Recent Inspections below."
                                 : lastAccepted.status === "failed" ||
-                                    acceptedFailed
+                                    acceptedFailedRowListed
                                   ? "The earlier attempt failed. The row under Uploads below says what happened and what to do next."
-                                  : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
+                                  : acceptedFailed
+                                    ? // Remembered rather than listed, which is
+                                      // what a dismissal leaves behind, so this
+                                      // sentence names no row.
+                                      "The earlier attempt failed, so no report was made."
+                                    : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
                             </p>
                           </div>
                         ) : (

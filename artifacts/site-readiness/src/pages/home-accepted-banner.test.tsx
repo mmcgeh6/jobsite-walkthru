@@ -207,5 +207,46 @@ describe("the building sentence, after the job it names fails", () => {
       expect(panel).toHaveTextContent(/the earlier attempt failed/i),
     );
     expect(panel).not.toHaveTextContent(/it is building/i);
+    // The row is listed, so pointing at it is the accurate sentence: it carries
+    // the server's own words and, when a retry could work, the control.
+    expect(panel).toHaveTextContent(/the row under uploads below/i);
+  });
+
+  it("stops sending the replay to a row the dismissal took away", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+    await startUpload(user);
+    (await firstRequest(xhr)).respond(202, {
+      job_id: 5,
+      status: "queued",
+      duplicate: true,
+    });
+
+    const panel = await screen.findByTestId("upload-duplicate");
+    expect(panel).toHaveTextContent(/it is building/i);
+
+    jobs = [job(5, "failed")];
+    await queryClient.invalidateQueries();
+    await screen.findByRole("button", { name: /dismiss the failed upload/i });
+    // REACHES THE ROW-POINTING SENTENCE FIRST, so the absence below is the
+    // dismissal doing it rather than the panel never having said it.
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(/the row under uploads below/i),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /dismiss the failed upload/i }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /dismiss the failed/i }),
+      ).toBeNull(),
+    );
+
+    expect(panel).toHaveTextContent(/so no report was made/i);
+    expect(panel).not.toHaveTextContent(/the row under uploads below/i);
+    expect(panel).not.toHaveTextContent(/it is building/i);
   });
 });

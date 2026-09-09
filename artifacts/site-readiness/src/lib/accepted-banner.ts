@@ -62,8 +62,21 @@ export function acceptedJobFailed(
   failedJobIds: ReadonlySet<number>,
 ): boolean {
   if (jobId === null) return false;
-  return (
-    failedJobIds.has(jobId) ||
-    jobs.some((job) => job.id === jobId && job.status === "failed")
-  );
+  return failedJobIds.has(jobId) || acceptedJobFailedRowListed(jobId, jobs);
+}
+
+/**
+ * Is that failure still on screen, as a row under Uploads?
+ *
+ * A separate question from the one above, and the replay panel needs this one:
+ * it may only send the project manager to the row while the row is there. The
+ * remembered half of `acceptedJobFailed` is true precisely when it is not, a
+ * dismissal being what empties the list.
+ */
+export function acceptedJobFailedRowListed(
+  jobId: number | null,
+  jobs: readonly ReportJob[],
+): boolean {
+  if (jobId === null) return false;
+  return jobs.some((job) => job.id === jobId && job.status === "failed");
 }

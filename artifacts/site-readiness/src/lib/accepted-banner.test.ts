@@ -1,6 +1,10 @@
 import { describe, it, expect } from "vitest";
 import type { ReportJob } from "@workspace/api-client-react";
-import { acceptedJobFailed, nextFailedJobIds } from "./accepted-banner";
+import {
+  acceptedJobFailed,
+  acceptedJobFailedRowListed,
+  nextFailedJobIds,
+} from "./accepted-banner";
 
 function job(id: number, status: ReportJob["status"]): ReportJob {
   return {
@@ -68,5 +72,27 @@ describe("whether the accepted walkthrough's job failed", () => {
 
   it("is false while the accepted job is still working", () => {
     expect(acceptedJobFailed(7, [job(7, "running")], new Set())).toBe(false);
+  });
+});
+
+describe("whether that failure is still listed under Uploads", () => {
+  it("is false when nothing was accepted", () => {
+    expect(acceptedJobFailedRowListed(null, [job(7, "failed")])).toBe(false);
+  });
+
+  it("is true while the failed row is in the list", () => {
+    expect(acceptedJobFailedRowListed(7, [job(7, "failed")])).toBe(true);
+  });
+
+  it("is false once the row has been dismissed, which the memory cannot see", () => {
+    // The whole point of the split: `acceptedJobFailed` is TRUE here, off the
+    // remembered half, and the replay panel may not send anyone to a row that
+    // has left the list.
+    expect(acceptedJobFailed(7, [], new Set([7]))).toBe(true);
+    expect(acceptedJobFailedRowListed(7, [])).toBe(false);
+  });
+
+  it("ignores a failed row belonging to a different job", () => {
+    expect(acceptedJobFailedRowListed(7, [job(9, "failed")])).toBe(false);
   });
 });
