@@ -1493,28 +1493,30 @@ export function Home() {
                             </p>
                             <p className="text-base text-pretty">
                               {/*
-                                NAMES THE CONTROL EXACTLY AS IT IS LABELLED.
-                                The uploads panel renders `label="Retry"`, so
-                                "use Try again" sends the PM hunting for a
-                                button that does not exist under that name.
-                                This screen has already shipped one defect of
-                                exactly this shape, pointing at a list that
-                                would be empty, and live QA is what caught it.
+                                NAMES NO CONTROL, and that is the second
+                                correction this sentence has taken. It first
+                                said "use Try again" while the panel labelled
+                                the control something else, then named the
+                                control and pointed at one that is often
+                                absent: Uploads drops failed rows after 24
+                                hours, a row whose video the retention purge
+                                reclaimed renders without a retry, and a
+                                walkthrough the analysis provider refused now
+                                renders without one too. A weekend between the
+                                two attempts is ordinary on a jobsite. Naming
+                                the exit from here cannot be right, because
+                                this screen is told only that the earlier job
+                                failed and never why: the 202 replay answers
+                                the job's id and status and nothing else. THE
+                                ROW KNOWS. It carries the failure sentence the
+                                server wrote and, when a retry could work, the
+                                control to press, so this sentence sends the PM
+                                to the one place that is accurate per row.
                               */}
                               {lastAccepted.status === "succeeded"
                                 ? "That walkthrough is already done. The report is in Recent Inspections below."
                                 : lastAccepted.status === "failed"
-                                  ? // NAMES A SECOND EXIT, because the first one
-                                    // can be absent. Uploads drops failed rows
-                                    // after 24 hours, and a row whose video the
-                                    // retention purge has reclaimed renders
-                                    // without a Retry at all. A weekend between
-                                    // the two attempts is ordinary on a jobsite,
-                                    // and pointing at a control that is not there
-                                    // is the defect live QA already caught once on
-                                    // this screen. Choosing the video again always
-                                    // works: this answer released the key.
-                                    "The earlier attempt failed. Press Retry on it under Uploads below, or choose the video again to start over."
+                                  ? "The earlier attempt failed. The row under Uploads below says what happened and what to do next."
                                   : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
                             </p>
                           </div>

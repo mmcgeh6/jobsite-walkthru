@@ -563,6 +563,30 @@ describe("needs_new_recording", () => {
     expect(fsCalls.filter((c) => c === "stat")).toEqual([]);
   });
 
+  // THE POSITIVE CONTROL for the assertion above, and it is not optional. That
+  // one asserts an ABSENCE against a recorder, so it stays green if the
+  // recorder stops recording: drop `stat` from the fs wrapper, or move
+  // `canRetryJob` to `fs.access`, and an empty list reads as proof of an order
+  // nothing is checking any more. This is the same render through the same
+  // recorder, differing only in the stored sentence, and it has to see one.
+  it("does stat the walkthrough of a failure that is not a refusal", async () => {
+    queryResults = [
+      [
+        jobRow({
+          id: 5,
+          status: "failed",
+          videoPath: walkthrough("transient-stat.mov"),
+          error: "Something went wrong while building this report.",
+        }),
+      ],
+    ];
+
+    const res = await request(app).get("/");
+
+    expect(res.body[0].can_retry).toBe(true);
+    expect(fsCalls.filter((c) => c === "stat")).toHaveLength(1);
+  });
+
   // Nothing clears `error` when a job is requeued or when the reclaim promotes
   // one to succeeded, so without the status guard a row that recovered would
   // keep telling the panel to hide its recovery line for ever.

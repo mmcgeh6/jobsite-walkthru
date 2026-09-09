@@ -461,8 +461,19 @@ describe("the guide's account of a refused walkthrough", () => {
       ),
       "utf8",
     );
+    // THE CURRENT DECLARATION, never the whole file. That list is append only,
+    // so every sentence the product has ever stored stays in this file for
+    // ever: a substring search over it is satisfied by a wording that was
+    // retired two releases ago, and this test would keep passing while the
+    // guide described a sentence no row will ever carry again.
+    const current = stored.match(
+      /export const REFUSED_WALKTHROUGH\s*=([\s\S]*?);/,
+    );
+    expect(current, "REFUSED_WALKTHROUGH is no longer declared here").not.toBe(
+      null,
+    );
     expect(
-      stored.toLowerCase().includes(PHRASE),
+      current![1].toLowerCase().includes(PHRASE),
       "the stored refusal sentence no longer says what the guide promises it says",
     ).toBe(true);
   });
