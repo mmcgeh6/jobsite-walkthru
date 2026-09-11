@@ -850,7 +850,7 @@ export function Home() {
       // under this account, whose key slot is empty, so the server sees a fresh
       // key and the general contractor gets it twice.
       upload.disowned && file
-      ? "That video was added by somebody else. Choose your own to continue."
+      ? "Somebody else added this video. Choose your own to continue."
       : !file
         ? "Add a video to continue."
         : !project

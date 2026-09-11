@@ -356,17 +356,13 @@ describe("a failure this screen was ALREADY showing when the phone changed hands
     // takes its two-tap resend down with it, and the video and the jobsite that
     // produced it are still attached, so an unqualified Generate here is a
     // one-tap second report of somebody else's walkthrough.
-    expect(
-      screen.getByText(/that video was added by somebody else/i),
-    ).toBeTruthy();
+    expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
 
     await handOverTo(queryClient, TEST_USER);
     expect(await screen.findByTestId("upload-failure")).toBeTruthy();
     // Their own submission is untouched, which is what makes the panel's Retry
     // a control that can still work.
-    expect(
-      screen.queryByText(/that video was added by somebody else/i),
-    ).toBeNull();
+    expect(screen.queryByText(/somebody else added this video/i)).toBeNull();
     expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
   });
 });
