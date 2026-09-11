@@ -269,6 +269,9 @@ describe("an answer that lands after the phone changed hands", () => {
     const request = await firstRequest(xhr);
 
     await handOverTo(queryClient, OTHER_USER);
+    // The whole body went first, which is what makes the outcome worth keeping
+    // for the person who sent it rather than dropping on the floor.
+    request.uploadComplete();
     request.failTransport();
 
     await settled();
@@ -281,6 +284,17 @@ describe("an answer that lands after the phone changed hands", () => {
     expect(
       screen.queryByText(/that walkthrough may already be building/i),
     ).toBeNull();
+
+    // AND IT IS WITHHELD, NOT DISCARDED. This failure sent the whole body, so a
+    // report may exist: it is the one outcome whose warning and two-tap resend
+    // are the only thing standing between the person who sent it and a second
+    // report at the general contractor. Dropping it here would hand them back a
+    // one-tap Generate over the same video with nothing said about it.
+    await handOverTo(queryClient, TEST_USER);
+    expect(await screen.findByTestId("upload-failure")).toBeTruthy();
+    expect(
+      screen.getByText(/that walkthrough may already be building/i),
+    ).toBeTruthy();
   });
 });
 

@@ -572,14 +572,15 @@ export function useWalkthroughUpload(options: {
       // bump the token and both set the state they want, so dropping the paint
       // loses nothing. The measurement above is not dropped with it.
       if (attempt !== attemptRef.current) return;
-      // See `handedOver`. The failure panel carries the CURRENT jobsite label,
-      // so painting it here tells the newcomer their own walkthrough failed,
-      // and `receiptUncertain` then blocks their Generate behind a warning
-      // about somebody else's.
-      if (handedOver(owner)) {
-        setState({ status: "idle" });
-        return;
-      }
+      // RECORDED WHOEVER IS LOOKING, and hidden at the render below rather than
+      // dropped here. The panel carries the CURRENT jobsite label, so painting
+      // it for the newcomer tells them their own walkthrough failed and blocks
+      // their Generate over somebody else's receipt. Dropping it was the first
+      // fix and it was worse: a body that was fully sent with the answer lost
+      // is the one outcome whose warning and two-tap resend are all that stand
+      // between the person who sent it and a second report at the general
+      // contractor, and they came back to a one-tap Generate over the same
+      // video with nothing said about it.
       setState({ status: "failed", failure });
       // The panel itself carries role="alert", so this stays polite rather
       // than announcing the same thing twice with two different urgencies.
