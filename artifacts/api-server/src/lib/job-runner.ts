@@ -1054,9 +1054,11 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // A FAILURE NO LONGER DISCARDS. `keepVideo` used to sit here, keeping the
   // file only for a failure `isRetryableRunFailure` could name, and it is gone
   // rather than inverted: retention owns a failed walkthrough's lifetime now,
-  // bounded in bytes rather than by which error arrived, so a second rule here
-  // could only disagree with it. What that buys the project manager is a retry
-  // instead of a second drive to the jobsite.
+  // so a second rule here could only disagree with it. Retention bounds the
+  // rest in bytes and drops a refusal on its next pass, which is the one case
+  // where the error DOES decide, and it decides there rather than here. What
+  // that buys the project manager is a retry instead of a second drive to the
+  // jobsite.
   if (recorded === "succeeded") {
     // THE ARCHIVE GOES HERE, one statement before the unlink that has always
     // removed this file, because this is the last moment the footage exists.

@@ -3485,7 +3485,7 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     );
   });
 
-  it("keeps the walkthrough, because the classification could be wrong", async () => {
+  it("leaves the walkthrough for retention rather than deleting it here", async () => {
     const queued = job();
     const claimed = { ...queued, status: "running", attempts: 1 };
     selectResults = [[queued], []];
@@ -3495,10 +3495,14 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     kickJobRunner();
     await settle();
 
-    // Deleting on one refusal is the irreversible direction and this branch is
-    // new, so it takes the same answer the cap already takes: keep the file,
-    // let retention bound it in bytes. A press of Retry now costs seconds
-    // rather than the whole budget.
+    // The runner does not delete a walkthrough on any failure; retention owns
+    // that decision for every `failed` row, and it is the pass that drops a
+    // refused one. Keeping both rules in one place is the point: a second
+    // delete here could only disagree with it, and this is the terminal write
+    // rather than the cleanup.
+    //
+    // Retention is mocked in this file, so this assertion says what the RUNNER
+    // did and nothing about what survives on disk.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
     // PAIRED WITH THE OUTCOME, because the file assertion alone passes with
     // this whole feature reverted: the old code requeued attempt 1 and kept

@@ -270,10 +270,12 @@ class RetryRaceLost extends Error {}
 // this path, since it renders no control and a terminal row cannot change
 // under it; the only caller left is a bundle cached before the deploy, and
 // this route's 409 is rendered by exactly one fixed pair of sentences saying
-// the video is no longer stored. For a refusal the video IS stored, so the
-// refusal would buy a new false explanation in the only window it can fire,
-// and lose the sentence the runner wrote. Without it that press behaves as it
-// did before this field existed.
+// the video is no longer stored. That press behaves as it did before this
+// field existed, and the runner's own sentence survives it.
+//
+// Retention now deletes a refused walkthrough on its next pass, so this window
+// also closes on its own: once the file is gone the read below finds nothing
+// to run over and answers with the same 409 it always did.
 router.post("/:jobId/retry", async (req: Request, res: Response) => {
   const jobId = Number(req.params.jobId);
   if (!Number.isInteger(jobId) || jobId <= 0) {

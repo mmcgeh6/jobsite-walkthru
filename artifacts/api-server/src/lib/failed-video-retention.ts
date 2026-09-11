@@ -3,6 +3,7 @@ import { desc, eq } from "drizzle-orm";
 import { db, reportJobsTable } from "@workspace/db";
 import { VIDEOS_DIR } from "./storage-paths";
 import { containedIn } from "./report-artifacts";
+import { isRefusedWalkthroughMessage } from "./refused-walkthrough";
 import { DISK_LOW_BYTES } from "./orphan-artifact-sweep";
 import { diskUsage } from "./orphan-artifact-sweep-boot";
 import { logger } from "./logger";
@@ -36,6 +37,16 @@ export type FailedVideoCandidate = {
   /** When the row reached `failed`. `updated_at`, stamped by the terminal write. */
   failedAt: Date;
   sizeBytes: number;
+  /**
+   * Did the analysis provider refuse these exact bytes?
+   *
+   * REQUIRED, not optional, and that is what makes it safe. Optional would let
+   * any fixture or caller that forgets it classify a refused walkthrough as
+   * retryable, which is the failure this field exists to prevent, and the
+   * rendered-SQL pin cannot see a fake's projection. A missing field is a
+   * compile error instead.
+   */
+  refused: boolean;
 };
 
 /**
@@ -88,6 +99,13 @@ export function retentionBudget(
  * The tie-break on path is not decoration. Two rows can carry the same
  * `updated_at`, and without it the kept set depends on the order the database
  * happened to return, which is a test that passes until it does not.
+ *
+ * A REFUSED WALKTHROUGH IS NOT A CANDIDATE AT ALL, ahead of the rank and ahead
+ * of the arithmetic. The provider read those exact bytes and said no, so the
+ * retry control is already withheld and nothing in the product will open the
+ * file again. Ranking it last instead would hold it until something else
+ * needed the space, which leaves a walkthrough nobody can act on outliving one
+ * somebody can whenever the disk is roomy.
  */
 export function selectRetainedVideos(
   candidates: readonly FailedVideoCandidate[],
@@ -101,6 +119,11 @@ export function selectRetainedVideos(
   const retained: string[] = [];
   let spent = 0;
   for (const candidate of ordered) {
+    // BEFORE THE ARITHMETIC, not merely before the push. A refused walkthrough
+    // that still adds its size to `spent` evicts a retryable one to pay for a
+    // file it is not keeping, and returns the same paths as this does whenever
+    // the budget is generous, so the obvious test cannot tell the two apart.
+    if (candidate.refused) continue;
     if (spent + candidate.sizeBytes > budgetBytes) continue;
     spent += candidate.sizeBytes;
     retained.push(candidate.videoPath);
@@ -117,11 +140,15 @@ export function selectRetainedVideos(
   // live uploads, not from these files, so the delete buys the disk a moment
   // and costs several people a drive back to a jobsite.
   //
-  // One file, the newest failure, which is the one somebody is most likely to
-  // be pressing Retry on right now. What actually answers a full disk is the
-  // orphan sweep and the upload ceiling, not this.
-  if (retained.length === 0 && ordered.length > 0) {
-    retained.push(ordered[0].videoPath);
+  // One file, the newest failure somebody can still retry. What actually
+  // answers a full disk is the orphan sweep and the upload ceiling, not this.
+  // The newest RETRYABLE one, never the head of the ordering: at a budget of
+  // zero the floor is the only thing keeping anything, so reaching for
+  // `ordered[0]` would hand back a file nobody can open and delete the one
+  // somebody is pressing Retry on. Nothing retryable means nothing to floor to.
+  if (retained.length === 0) {
+    const newestRetryable = ordered.find((c) => !c.refused);
+    if (newestRetryable) retained.push(newestRetryable.videoPath);
   }
   return retained;
 }
@@ -152,8 +179,16 @@ async function defaultStatBytes(videoPath: string): Promise<StatAnswer> {
   }
 }
 
+/** One `failed` row, as the database hands it over. */
+export type FailedVideoRow = {
+  videoPath: string;
+  failedAt: Date;
+  /** The sentence the runner stored. The refusal is derived from it. */
+  error: string | null;
+};
+
 export type FailedVideoRetentionDeps = {
-  readFailedVideos?: () => Promise<{ videoPath: string; failedAt: Date }[]>;
+  readFailedVideos?: () => Promise<FailedVideoRow[]>;
   statBytes?: (videoPath: string) => Promise<StatAnswer>;
   unlink?: (videoPath: string) => Promise<void>;
   freeBytes?: () => Promise<number | null>;
@@ -163,7 +198,10 @@ export type FailedVideoRetentionDeps = {
 export type FailedVideoRetentionOutcome = {
   /** The paths this pass decided to keep. The video sweep protects these. */
   retained: Set<string>;
+  /** Every walkthrough this pass unlinked, for either reason. */
   removed: number;
+  /** How many of those were refused rather than evicted for space. */
+  removedRefused: number;
 };
 
 /**
@@ -181,15 +219,14 @@ export function failedVideoRowsQuery() {
     .select({
       videoPath: reportJobsTable.videoPath,
       failedAt: reportJobsTable.updatedAt,
+      error: reportJobsTable.error,
     })
     .from(reportJobsTable)
     .where(eq(reportJobsTable.status, "failed"))
     .orderBy(desc(reportJobsTable.updatedAt));
 }
 
-async function readFailedVideosFromDb(): Promise<
-  { videoPath: string; failedAt: Date }[]
-> {
+async function readFailedVideosFromDb(): Promise<FailedVideoRow[]> {
   return await failedVideoRowsQuery();
 }
 
@@ -199,7 +236,10 @@ async function readFailedVideosFromDb(): Promise<
  * IT THROWS WHEN IT CANNOT READ WHAT IT PROTECTS, and that is the safety
  * property rather than an oversight. An empty keep set is permission to delete
  * everything, which is the same rule `orphan-artifact-sweep.ts` states for its
- * own population. The two callers each handle the throw the way their own
+ * own population. Since the refusal rule landed an empty `retained` is
+ * REACHABLE on its own, from a population that is entirely refused, so the
+ * throw is the only thing separating "nothing is worth keeping" from "nothing
+ * could be read". The two callers each handle the throw the way their own
  * failure mode requires: the sweep lets it abort the pass, so nothing is
  * unlinked, and the runner catches and logs, because a cleanup failure that
  * rejects out of `runJob` crashes the drain and stalls the queue.
@@ -296,6 +336,7 @@ export async function enforceFailedVideoRetention(
       videoPath: row.videoPath,
       failedAt: row.failedAt,
       sizeBytes: size.bytes,
+      refused: isRefusedWalkthroughMessage(row.error),
     });
   }
 
@@ -307,11 +348,13 @@ export async function enforceFailedVideoRetention(
   ]);
 
   let removed = 0;
+  let removedRefused = 0;
   for (const candidate of candidates) {
     if (retained.has(candidate.videoPath)) continue;
     try {
       await unlink(candidate.videoPath);
       removed++;
+      if (candidate.refused) removedRefused++;
     } catch (err) {
       log.warn(
         { err, videoPath: candidate.videoPath },
@@ -320,12 +363,21 @@ export async function enforceFailedVideoRetention(
     }
   }
 
-  if (removed > 0) {
+  // TWO LINES, because the single one they replace named the budget for every
+  // removal. An operator reading it saw disk pressure evicting a walkthrough
+  // where the pass had cleared up one that could never have been retried.
+  if (removedRefused > 0) {
     log.warn(
-      { removed, budget, totalFailedBytes },
+      { removedRefused },
+      "removed refused walkthroughs, which cannot be retried",
+    );
+  }
+  if (removed > removedRefused) {
+    log.warn(
+      { removed: removed - removedRefused, budget, totalFailedBytes },
       "removed failed walkthroughs past the retention budget",
     );
   }
 
-  return { retained, removed };
+  return { retained, removed, removedRefused };
 }
