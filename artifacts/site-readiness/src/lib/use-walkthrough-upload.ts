@@ -20,6 +20,7 @@ import {
   settleUpload,
   type SettledOutcome,
 } from "./upload-activity";
+import { confirmedTabUser } from "./auth";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -284,8 +285,30 @@ function measured(metrics: UploadMetrics) {
   };
 }
 
+/**
+ * The tab changed hands while this attempt was on the wire.
+ *
+ * A SECOND FENCE BESIDE THE ATTEMPT ONE, and it answers a different question.
+ * The attempt fence asks whether this hook still cares; this asks whether the
+ * person in front of the phone is the one who started the upload. Only one path
+ * reaches it: a second tab signs in, the cookie is shared and session storage is
+ * not, so this tab's background probe answers 200 as somebody else and React
+ * re-renders the same mounted tree under a new person. A 4xx and a timed out
+ * login both unmount the screen instead.
+ *
+ * `confirmed !== null` is load-bearing and a bare inequality is wrong. A 401
+ * sets the tab's person to null before the next one signs in, which is the
+ * sign out window, and firing there would silence the outcome of an upload the
+ * person who started it is still watching. `clearUploadActivityExcept` records
+ * the same trap from the other direction.
+ */
+function handedOver(owner: UploadOwner): boolean {
+  const confirmed = confirmedTabUser();
+  return confirmed !== null && confirmed !== owner.userId;
+}
+
 export function useWalkthroughUpload(options: {
-  onAccepted: (job: ReportJobAccepted) => void;
+  onAccepted: (job: ReportJobAccepted, ownerId: number) => void;
 }) {
   const { onAccepted } = options;
   const [state, setState] = useState<UploadState>({ status: "idle" });
@@ -435,6 +458,13 @@ export function useWalkthroughUpload(options: {
       });
       if (attempt !== attemptRef.current) return;
       setState({ status: "idle" });
+      // SETTLED FIRST, THEN SILENT. An early return above would leave the
+      // previous person's progress bar and Stop button on the newcomer's screen
+      // for the life of the tab, because nothing else takes this hook out of
+      // "sending". Everything above this line runs either way: the store, the
+      // key spend and the outcome report all belong to the upload rather than
+      // to whoever is looking at it.
+      if (handedOver(owner)) return;
       // The ONLY thing a project manager using VoiceOver gets out of this. The
       // panel that appears is visual; without a sentence here the screen goes
       // from "Upload sent. Confirming receipt." straight to silence, and the
@@ -448,7 +478,7 @@ export function useWalkthroughUpload(options: {
       // Nothing to hand on without a body: there is no job id to open. The
       // upload is booked and announced, and the report list picks it up on its
       // next fetch.
-      if (accepted) onAccepted(accepted);
+      if (accepted) onAccepted(accepted, owner.userId);
     },
     onError: (error, { attempt, metrics, owner, input, uploadId }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not
@@ -511,6 +541,14 @@ export function useWalkthroughUpload(options: {
       // bump the token and both set the state they want, so dropping the paint
       // loses nothing. The measurement above is not dropped with it.
       if (attempt !== attemptRef.current) return;
+      // See `handedOver`. The failure panel carries the CURRENT jobsite label,
+      // so painting it here tells the newcomer their own walkthrough failed,
+      // and `receiptUncertain` then blocks their Generate behind a warning
+      // about somebody else's.
+      if (handedOver(owner)) {
+        setState({ status: "idle" });
+        return;
+      }
       setState({ status: "failed", failure });
       // The panel itself carries role="alert", so this stays polite rather
       // than announcing the same thing twice with two different urgencies.

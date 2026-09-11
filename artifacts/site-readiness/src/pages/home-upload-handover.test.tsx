@@ -1,0 +1,294 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { screen, waitFor, act, renderHook } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { QueryClient } from "@tanstack/react-query";
+import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
+import { Home } from "./home";
+import { Toaster } from "@/components/ui/toaster";
+import {
+  renderSignedIn,
+  stubFetch,
+  stubXhr,
+  jsonResponse,
+  TEST_USER,
+  type FetchStub,
+  type XhrStub,
+} from "@/test/utils";
+import { noteSessionConfirmed, resetSessionSignals } from "@/lib/auth";
+import { beginUpload, settleUpload } from "@/lib/upload-activity";
+import { useToast } from "@/hooks/use-toast";
+
+/**
+ * What one project manager's upload is allowed to say to the next one holding
+ * the phone.
+ *
+ * ONE PATH REACHES THIS, and naming it is what keeps the tests honest. A
+ * settled 4xx and a login that timed out both unmount this screen, so their
+ * component state dies on its own. What survives is the cross-tab case: the
+ * session cookie is shared between tabs and session storage is not, so a tab
+ * sitting on the dashboard has its background probe answer 200 as somebody
+ * else, and React re-renders the SAME mounted tree under a new person.
+ */
+
+const OTHER_USER = {
+  id: TEST_USER.id + 1,
+  email: "second@x.example",
+  name: "Second PM",
+};
+
+function stubAll(): FetchStub {
+  return stubFetch((url) => {
+    if (url.startsWith("/api/jobs")) return jsonResponse([]);
+    if (url.startsWith("/api/auth/me"))
+      return jsonResponse({ user: TEST_USER });
+    if (url.startsWith("/api/projects"))
+      return jsonResponse([
+        { id: 4, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+        { id: 5, name: "Hillside Steel", created_at: "2026-07-02" },
+      ]);
+    if (url.startsWith("/api/reports/owners"))
+      return jsonResponse({ owners: [], has_unowned: false });
+    if (url.startsWith("/api/reports/stats"))
+      return jsonResponse({ total: 0, ready: 0, needs_attention: 0 });
+    return jsonResponse([]);
+  });
+}
+
+const generateButton = () =>
+  screen.getByRole("button", { name: /generate report|uploading|finishing/i });
+
+const fileInput = () => {
+  const input = document.querySelector('input[type="file"]');
+  if (!input) throw new Error("no file input rendered");
+  return input as HTMLInputElement;
+};
+
+const videoFile = (name: string) =>
+  new File([new Uint8Array(64)], name, { type: "video/mp4" });
+
+async function signedInAnchor() {
+  await screen.findByRole("button", { name: /choose or drag a video here/i });
+}
+
+/** Attach a video and pick a jobsite, without pressing Generate. */
+async function pick(
+  user: ReturnType<typeof userEvent.setup>,
+  name: string,
+  project: RegExp,
+) {
+  await signedInAnchor();
+  await user.upload(fileInput(), videoFile(name));
+  await screen.findByText(name);
+  const picker = document.querySelector("#project-picker");
+  if (!picker) throw new Error("no project picker rendered");
+  await user.click(picker);
+  await user.click(await screen.findByRole("option", { name: project }));
+}
+
+async function startUpload(
+  user: ReturnType<typeof userEvent.setup>,
+  name = "walkthrough.mp4",
+  project = /Cypress Wood/i,
+) {
+  await pick(user, name, project);
+  await user.click(generateButton());
+}
+
+async function firstRequest(xhr: XhrStub) {
+  await waitFor(() => expect(xhr.instances.length).toBeGreaterThan(0));
+  return xhr.last();
+}
+
+/**
+ * The handover itself, and it needs BOTH halves inside one `act`.
+ *
+ * `setQueryData` is what `useCurrentUser` reads; `noteSessionConfirmed` is the
+ * only place the tab records who it belongs to, and `auth.tsx` carries the same
+ * pair for the same reason. Seeding one alone leaves the two disagreeing, which
+ * is a state the product never reaches, so a test driven that way proves
+ * nothing about the one it does.
+ */
+async function handOverTo(
+  queryClient: QueryClient,
+  person: { id: number; email: string; name: string },
+) {
+  // THE `setTimeout` IS THE WHOLE POINT OF THIS HELPER, and it was measured
+  // rather than guessed. React Query schedules its observer notifications on a
+  // macrotask, so `setQueryData` does not reach this screen inside a plain
+  // `act`, nor inside an async one, which only drains microtasks. Awaiting a
+  // macrotask here lands the re-render before the assertion, so every test
+  // below asserts directly. `waitFor` was the other candidate and it hands the
+  // same question to a one second poll that a loaded machine loses.
+  await act(async () => {
+    queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: person });
+    noteSessionConfirmed(person.id);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+beforeEach(() => {
+  resetSessionSignals();
+  // The toast store is MODULE state, so a toast raised by an earlier test in
+  // this file is still queued when the next one mounts a Toaster. Without this
+  // the absence assertion below reads somebody else's toast and fails, which is
+  // the same shape of leak the tests are about, one layer up.
+  const { result } = renderHook(() => useToast());
+  act(() => result.current.dismiss());
+});
+
+describe("an accepted walkthrough this screen is still speaking about", () => {
+  it("stops speaking to the next person, and speaks again to the one it belongs to", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    (await firstRequest(xhr)).respond(202, { job_id: 7, status: "queued" });
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /report is building/i,
+    );
+
+    // ASSERTED DIRECTLY, not through `waitFor`. The handover is flushed by the
+    // `act` inside `handOverTo`, so the statement is gone by the time that
+    // returns; polling for it would only add a one second race that a loaded
+    // machine loses.
+    await handOverTo(queryClient, OTHER_USER);
+    expect(screen.queryByTestId("upload-accepted")).toBeNull();
+
+    // THE POSITIVE CONTROL, and it is not decoration here. Every assertion
+    // above is an absence, and this screen renders without `RequireAuth`, so a
+    // tree that simply stopped painting would satisfy all of them.
+    await handOverTo(queryClient, TEST_USER);
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /report is building/i,
+    );
+  });
+});
+
+describe("an outcome copied out of the store on mount", () => {
+  it("stops speaking to the next person, and speaks again to the one it belongs to", async () => {
+    stubAll();
+    stubXhr();
+    act(() => {
+      beginUpload({
+        uploadId: 1,
+        ownerId: TEST_USER.id,
+        fileName: "walkthrough.mp4",
+        projectLabel: "Perry's - Cypress Wood",
+        startedAt: 1000,
+      });
+      settleUpload(1, { kind: "failed" });
+    });
+    const { queryClient } = renderSignedIn(<Home />);
+
+    expect(
+      await screen.findByTestId("detached-upload-outcome"),
+    ).toHaveTextContent(/did not finish/i);
+
+    await handOverTo(queryClient, OTHER_USER);
+    expect(screen.queryByTestId("detached-upload-outcome")).toBeNull();
+
+    await handOverTo(queryClient, TEST_USER);
+    expect(
+      await screen.findByTestId("detached-upload-outcome"),
+    ).toHaveTextContent(/did not finish/i);
+  });
+});
+
+describe("an answer that lands after the phone changed hands", () => {
+  /**
+   * The newcomer cannot attach a video of their own while this is on the wire:
+   * Remove File is not rendered during an upload, so the dropzone stays
+   * occupied until the answer lands. That bounds this case to what the ANSWER
+   * paints.
+   *
+   * The anchor is the Generate button dropping "Uploading", which is true
+   * whether the answer paints or is fenced. Anchoring on anything the FIX
+   * produces would pass for the wrong reason, and an absence assertion with no
+   * anchor at all resolves on the first frame and never goes red.
+   */
+  const settled = () =>
+    waitFor(() =>
+      expect(generateButton()).toHaveAccessibleName(/generate report/i),
+    );
+
+  it("raises no toast and no banner for a walkthrough the newcomer never sent", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    // The Toaster is mounted because `App.tsx` mounts it OUTSIDE the router, so
+    // it survives everything a handover unmounts. Without it here the toast
+    // assertion below is vacuous.
+    const { queryClient } = renderSignedIn(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+
+    await handOverTo(queryClient, OTHER_USER);
+    request.respond(202, { job_id: 7, status: "queued" });
+
+    await settled();
+    expect(screen.queryByText(/building the report now/i)).toBeNull();
+    expect(screen.queryByTestId("upload-accepted")).toBeNull();
+    // Nothing was asked about a job the newcomer cannot see.
+    expect(
+      xhr.instances.filter((i) => i.url.includes("/api/jobs/")).length,
+    ).toBe(0);
+  });
+
+  it("paints no failure panel, and speaks none of it, to the newcomer", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+
+    await handOverTo(queryClient, OTHER_USER);
+    request.failTransport();
+
+    await settled();
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+    // The page's one live region, which the failure path writes into. A panel
+    // suppressed while the sentence still speaks is the same leak, read aloud.
+    expect(screen.queryByText(/the upload did not finish/i)).toBeNull();
+    // Generate stays blocked for the newcomer's OWN reason, never over a
+    // receipt only the previous person has any doubt about.
+    expect(
+      screen.queryByText(/that walkthrough may already be building/i),
+    ).toBeNull();
+  });
+});
+
+describe("the newcomer's own walkthrough", () => {
+  it("is still reported to them in full, which is the control for the fence", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+
+    await signedInAnchor();
+    await handOverTo(queryClient, OTHER_USER);
+    await startUpload(user, "hillside.mp4", /Hillside Steel/i);
+    (await firstRequest(xhr)).respond(202, { job_id: 9, status: "queued" });
+
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /report is building/i,
+    );
+    // The toast's own sentence, which the banner does not carry: matching on
+    // "Upload received" alone finds both and proves neither.
+    expect(await screen.findByText(/building the report now/i)).toBeTruthy();
+  });
+});

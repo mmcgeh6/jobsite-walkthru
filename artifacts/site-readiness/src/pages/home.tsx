@@ -146,7 +146,8 @@ export function Home() {
    * a report that finished ten minutes ago sends the PM to look in a panel that
    * renders nothing.
    */
-  const [lastAccepted, setLastAccepted] = useState<{
+  const [acceptedRecord, setAcceptedRecord] = useState<{
+    ownerId: number;
     jobId: number;
     duplicate: boolean;
     status: ReportJobAccepted["status"];
@@ -271,7 +272,7 @@ export function Home() {
   const upload = useWalkthroughUpload({
     // The job id is deliberately unused: there is no report to navigate to yet,
     // and the uploads panel below already tracks what was queued.
-    onAccepted: (job) => {
+    onAccepted: (job, ownerId) => {
       // RELEASED ON ANY ANSWER, including a duplicate. The key answers "did the
       // server receive the previous attempt", and it now has. Holding it past a
       // duplicate would make a genuine second walkthrough of the same jobsite
@@ -315,7 +316,12 @@ export function Home() {
       // so setting it first meant the success statement was switched on and
       // then immediately off by the next line, and nothing was ever shown.
       clearSelectedFile();
-      setLastAccepted({
+      setAcceptedRecord({
+        // FROM THE HOOK, never from `currentUser` here. This callback runs when
+        // the server answers, which can be after the tab changed hands, and a
+        // callback reading the live person is how one PM's key was spent under
+        // another's name.
+        ownerId,
         jobId: job.job_id,
         duplicate: job.duplicate,
         status: job.status,
@@ -370,9 +376,37 @@ export function Home() {
    * Local state also settles the ownership question. Once copied, the statement
    * belongs to this mount and no later publish can move it.
    */
-  const [detachedOutcome, setDetachedOutcome] = useState<{
+  const [detachedRecord, setDetachedRecord] = useState<{
+    ownerId: number;
     outcome: SettledOutcome;
   } | null>(null);
+
+  /**
+   * Both statements, shown only to the project manager they are about.
+   *
+   * THE SCREEN OUTLIVES THE PERSON. A second tab signing in changes who this
+   * one belongs to with no unmount here, so component state written for one PM
+   * is still mounted and still painting for the next. `useUploadActivity`
+   * filters the STORE the same way and says the same thing: the filter is
+   * inside the hook so a consumer cannot forget it.
+   *
+   * HIDDEN RATHER THAN CLEARED, and that is the difference between this and a
+   * sweep on identity change. The session probe answering as somebody else and
+   * back again inside one tab is ordinary, and a PM who comes back to their own
+   * screen should still find the outcome of the walkthrough they sent.
+   *
+   * The same object when it matches, never a fresh literal: the focus effect
+   * below keys on this value, and a new identity per render would move focus on
+   * every render for as long as the statement is up.
+   */
+  const lastAccepted =
+    acceptedRecord && acceptedRecord.ownerId === currentUser?.id
+      ? acceptedRecord
+      : null;
+  const detachedOutcome =
+    detachedRecord && detachedRecord.ownerId === currentUser?.id
+      ? detachedRecord
+      : null;
   /**
    * LATCHED SEPARATELY FROM THE STATEMENT, and it outlives picking a new video.
    *
@@ -421,7 +455,10 @@ export function Home() {
     // said it. Retire the record without painting a second copy of the same
     // sentence beside the first.
     if (!startedHereRef.current) {
-      setDetachedOutcome({ outcome: activity.outcome });
+      setDetachedRecord({
+        ownerId: activity.ownerId,
+        outcome: activity.outcome,
+      });
       // The doubt is NOT recorded here. `settleUpload` records it against the
       // owner, so it is already set whether or not a screen was mounted to see
       // this, and it is not retired by the acknowledgement below.
@@ -623,12 +660,12 @@ export function Home() {
       // screen together, one of them offering to retry a file the other one is
       // refusing. Found by review; the test drives that exact sequence.
       setRefusedForSize(null);
-      setLastAccepted(null);
+      setAcceptedRecord(null);
       // The statement about the walkthrough they left behind. Picking a new
       // video is the moment it stops being the answer to anything: without this
       // "that upload did not finish" sits above the new one and survives its
       // success, so the screen carries two contradictory verdicts at once.
-      setDetachedOutcome(null);
+      setDetachedRecord(null);
       // Disarmed by a new pick, like the panel's own confirm: the second tap
       // must commit to the submission the PM is looking at now.
       setConfirmingDetachedResend(false);
@@ -749,7 +786,7 @@ export function Home() {
     // Without this line a finished report leaves a stale refusal panel beside
     // an empty dropzone, describing a file the PM dealt with minutes ago.
     setRefusedForSize(null);
-    setLastAccepted(null);
+    setAcceptedRecord(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -944,7 +981,7 @@ export function Home() {
     // and taps Try again must get the jobsite they can see. Filing a report
     // against the previous one would be silent and would reach the general
     // contractor.
-    setLastAccepted(null);
+    setAcceptedRecord(null);
 
     // Computed at PRESS time from the same `file` and `project` the send uses,
     // so the key can never describe a different submission than the one going
