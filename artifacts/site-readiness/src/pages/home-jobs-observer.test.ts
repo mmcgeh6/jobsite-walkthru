@@ -113,6 +113,18 @@ describe("the upload screen's observer on the jobs list", () => {
     expect(probe).toMatch(/select:\s*\(job\) => job\.status/);
   });
 
+  it("bounds each request, so a stalled one cannot end the asking", () => {
+    // `customFetch` applies no deadline unless it is given one, and an
+    // interval tick does not replace a request that is still in flight: it
+    // joins it. One response that never arrives would leave the interval
+    // ticking into the same dead promise for as long as the tab is open, with
+    // the building sentence standing and nothing left that could revise it.
+    // The three other requests on this screen that must not stall are bounded
+    // the same way.
+    const probe = acceptedJobProbeCall(sourceWithoutComments(HOME));
+    expect(probe).toMatch(/request:\s*\{\s*timeoutMs:/);
+  });
+
   it("finds an interval where one exists, which is the control", () => {
     // Without this, both assertions above would pass against a scanner that
     // reads nothing at all.

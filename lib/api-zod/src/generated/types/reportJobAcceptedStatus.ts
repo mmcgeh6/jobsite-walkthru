@@ -8,7 +8,7 @@
 
 /**
  * What the job named by job_id is actually doing. Always `queued` on a fresh job; on a replay it can be any of the four, and the distinction is what the screen needs: a finished job must not be described as still building, and a failed one has to point the project manager at retrying rather than at waiting.
-WIDENED rather than joined by a second field. The alternative considered was keeping this at `queued` forever and adding `job_status` beside it, which would have meant shipping a field that states something false on the replay path, next to a field one word away that states the truth. Nothing reads this today (the uploader casts the body and `home.tsx` uses only job_id), so widening costs nothing now and removes a field that would be believed later.
+WIDENED rather than joined by a second field. The alternative considered was keeping this at `queued` forever and adding `job_status` beside it, which would have meant shipping a field that states something false on the replay path, next to a field one word away that states the truth. The upload screen reads this field: it is what that screen says about the job until a direct read of the job by id answers, so the alternative would have been believed.
 
  */
 export type ReportJobAcceptedStatus = typeof ReportJobAcceptedStatus[keyof typeof ReportJobAcceptedStatus];

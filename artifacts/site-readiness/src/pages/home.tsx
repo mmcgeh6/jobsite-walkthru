@@ -96,6 +96,10 @@ import { useQueryClient, keepPreviousData } from "@tanstack/react-query";
 // sample.
 const NO_JOBS: readonly ReportJob[] = [];
 
+/** Matches the session probe's budget: long enough for a cold API, short
+ * enough that a stall is one wasted tick rather than the end of the asking. */
+const ACCEPTED_JOB_PROBE_TIMEOUT_MS = 6_000;
+
 export function Home() {
   const { toast, dismiss } = useToast();
   const queryClient = useQueryClient();
@@ -452,12 +456,13 @@ export function Home() {
    *
    * Four options here are load-bearing rather than tuning:
    *
-   * `notifyOnChangeProps` must include `error`. The generated hook spreads its
-   * result, which defeats the default tracking, and without `error` this page
-   * never learns the probe failed: a 404 would leave the last answer on screen
-   * while the interval kept asking about a deleted row, on a phone, for ever.
-   * Nothing wider belongs in it: `isFetching` and friends flip on every poll
-   * and re-render this whole page twice a tick.
+   * `notifyOnChangeProps` is `data` ALONE, and `error` is deliberately not in
+   * it. The generated hook spreads its result, which defeats the default
+   * tracking, so the list has to be written out; nothing here renders from the
+   * error, and the observer recomputes the interval on every query update
+   * whatever the component subscribes to, so adding `error` would buy a
+   * re-render of this whole page per failed attempt and nothing else. Nothing
+   * wider belongs in it either: `isFetching` and friends flip on every poll.
    *
    * `select` narrows the subscription to the one field any sentence reads. The
    * endpoint also returns `stage` and `updated_at`, so subscribing to the whole
@@ -477,13 +482,22 @@ export function Home() {
       enabled: acceptedJobId !== null,
       notifyOnChangeProps: ["data"],
       select: (job) => job.status,
-      // `JobStatusPanel`'s own cadence, so a phone watching one report sees one
-      // rhythm rather than two request trains beating against each other.
+      // `JobStatusPanel`'s own cadence. Two intervals of the same period are
+      // not one train, their phase is arbitrary, so this is consistency rather
+      // than coalescing: the panel and this probe ask at the same rate about
+      // the same report.
       refetchInterval: (query) =>
         shouldKeepProbing(query.state.data?.status, query.state.error)
           ? JOB_POLL_MS
           : false,
     },
+    // BOUNDED, because an interval tick JOINS a request still in flight rather
+    // than replacing it. `customFetch` applies no deadline unless it is given
+    // one, so a single response that never arrives would leave this asking
+    // into the same dead promise for as long as the tab is open, with the
+    // building sentence standing. A deadline is not retried, so each tick
+    // costs one bounded attempt.
+    request: { timeoutMs: ACCEPTED_JOB_PROBE_TIMEOUT_MS },
   });
   // Whether the failure is still on screen as a row. A separate question from
   // whether it failed: a dismissal empties the list, which is exactly when a
@@ -492,6 +506,12 @@ export function Home() {
     acceptedJobId,
     jobs,
   );
+  // Whether a settle would be TELLING the project manager something. A 202 that
+  // already carried a terminal status told them at acceptance; only a job that
+  // was still working when this screen was told about it can settle later.
+  const settleWouldBeNews =
+    acceptedJob !== null &&
+    (acceptedJob.seed === "queued" || acceptedJob.seed === "running");
   const acceptedState = acceptedReportState(
     acceptedJobId,
     acceptedJob ? acceptedJob.seed : null,
@@ -511,22 +531,33 @@ export function Home() {
    * also what an unverifiable state collapses to, so re-announcing here would
    * spend the PM's one interruption saying nothing they can act on.
    */
+  /**
+   * The one sentence a VoiceOver user gets about the SETTLE, or nothing.
+   *
+   * SILENT ON THE RETURNING PATH. The panel carrying the revised sentence
+   * there is itself a `role="status"`, already mounted, so rewriting its
+   * second line is announced; saying it here as well reads one outcome twice.
+   *
+   * SILENT WHEN THE 202 ITSELF SAID IT. A resend of a finished walkthrough is
+   * answered `succeeded` in the same breath, and the fact worth hearing there
+   * is the hook's: no second report was made. A settle computed from that same
+   * answer is not news and would replace the only sentence that was.
+   *
+   * NAMES NO PLACE ON FAILURE, and that is the retry. Retry inserts a new job
+   * and deletes this one, so the row this id names disappears while the report
+   * is being built after all. A sentence that named the row would be REWRITTEN
+   * at that moment, and a live region announces every rewrite: the PM would be
+   * told the report failed a second time, on the evidence of an id the server
+   * no longer has. The visible copy still names the row, where a rewrite is
+   * read rather than spoken.
+   */
   const settleAnnouncement =
-    detachedOutcome !== null
-      ? // SILENT ON THE RETURNING PATH. The panel that carries the revised
-        // sentence there is itself a `role="status"`, already mounted, so
-        // rewriting its second line is announced. Saying it here as well reads
-        // the same outcome to a VoiceOver user twice.
-        null
+    detachedOutcome !== null || !settleWouldBeNews
+      ? null
       : acceptedState === "succeeded"
         ? "The report is ready. It is in Recent Inspections."
         : acceptedState === "failed"
-          ? acceptedFailedRowListed
-            ? "The report failed. The row under Uploads says what to do next."
-            : // Remembered, or answered by id after the row went. Naming
-              // Uploads sends the PM to a panel that renders nothing, which is
-              // the same lie this card exists to remove, one surface over.
-              "The report failed, so no report was made."
+          ? "The report failed."
           : null;
   // Otherwise every sentence below that names Recent Inspections points at a
   // list that has not asked the server since before the report existed:

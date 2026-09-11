@@ -286,16 +286,19 @@ describe("the building sentence, after the job it names fails", () => {
  * was in Recent Inspections the whole time.
  */
 describe("the building sentence, after the job it names finishes", () => {
-  async function acceptQueuedJob(duplicate = false) {
+  async function acceptQueuedJob(
+    duplicate = false,
+    status: ReportJob["status"] = "queued",
+  ) {
     const fetchStub = stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
     const rendered = renderSignedIn(<Home />);
     await startUpload(user);
-    jobDetail = job(5, "queued");
+    jobDetail = job(5, status);
     (await firstRequest(xhr)).respond(202, {
       job_id: 5,
-      status: "queued",
+      status,
       duplicate,
     });
     return { ...rendered, fetchStub };
@@ -436,32 +439,54 @@ describe("the building sentence, after the job it names finishes", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("upload-accepted")).toBeNull(),
     );
-    // NAMES NO ROW, because there is none: the list is empty and the failure
-    // came back by id. A VoiceOver user sent to Uploads here is sent to a
-    // panel that renders nothing, which is this screen's own defect wearing
-    // the other face.
-    expect(liveRegion()).toHaveTextContent(
-      "The report failed, so no report was made.",
-    );
+    // NAMES NO PLACE. A VoiceOver user sent to Uploads is sent to a panel that
+    // renders nothing whenever the row is gone, which is this screen's own
+    // defect wearing the other face.
+    expect(liveRegion()).toHaveTextContent("The report failed.");
     expect(liveRegion()).not.toHaveTextContent(/uploads/i);
   });
 
-  it("sends a VoiceOver user to the row when the row is really there", async () => {
-    // The counterpart, and the reason the sentence above is not simply the
-    // shorter one everywhere: the row carries the server's own words and the
-    // control to press, so it is worth naming whenever it exists.
+  it("says the same thing whether or not the row is listed", async () => {
+    // NOT A DUPLICATE OF THE TEST ABOVE, and the reason is the retry. Retry
+    // inserts a new job and deletes this one, so the row this screen's id
+    // names disappears while the report is being built after all. A sentence
+    // that changed with the row's presence would be REWRITTEN at that moment,
+    // and a live region announces every rewrite: the project manager would be
+    // told the report failed a second time, by a screen whose only evidence is
+    // a job id the server no longer has.
     const { queryClient } = await acceptQueuedJob();
     await screen.findByTestId("upload-accepted");
 
     jobs = [job(5, "failed")];
     jobDetail = job(5, "failed");
     await queryClient.invalidateQueries();
-
     await waitFor(() =>
-      expect(liveRegion()).toHaveTextContent(
-        "The report failed. The row under Uploads says what to do next.",
-      ),
+      expect(liveRegion()).toHaveTextContent("The report failed."),
     );
+
+    // The row goes, the way a retry or a dismissal takes it.
+    jobs = [];
+    await queryClient.invalidateQueries();
+    await waitFor(() =>
+      expect(screen.queryByTestId("job-status-row")).toBeNull(),
+    );
+    expect(liveRegion()).toHaveTextContent("The report failed.");
+    expect(liveRegion()).not.toHaveTextContent(/uploads/i);
+  });
+
+  it("leaves a replay's own answer alone, rather than talking over it", async () => {
+    // A resend of a walkthrough the server already finished answers 202 with
+    // `succeeded` in the same breath. The one fact a VoiceOver user needs
+    // there is that no second report was made, which the hook says; a settle
+    // announcement computed from that same 202 is not news, and it replaces
+    // the only sentence that was.
+    const { queryClient } = await acceptQueuedJob(true, "succeeded");
+    await waitFor(() =>
+      expect(liveRegion()).toHaveTextContent(/no second report/i),
+    );
+    expect(liveRegion()).not.toHaveTextContent(/recent inspections/i);
+    await queryClient.invalidateQueries();
+    expect(liveRegion()).toHaveTextContent(/no second report/i);
   });
 
   it("asks about no job at all until one has been accepted", async () => {
