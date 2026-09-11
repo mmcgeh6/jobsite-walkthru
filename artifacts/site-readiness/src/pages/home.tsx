@@ -1079,7 +1079,10 @@ export function Home() {
    * defect the Generate button and the dropzone both already guard against.
    */
   const refreshJobs = useCallback(() => {
-    void refreshReportJobs(queryClient, viewer);
+    // The person at PRESS time, like every other identity read in this file: a
+    // tap can land after a probe has confirmed somebody new and before the
+    // render that reports them, and this names the cache entry to refresh.
+    void refreshReportJobs(queryClient, confirmedTabUser() ?? viewer);
   }, [queryClient, viewer]);
 
   /**
@@ -1192,6 +1195,14 @@ export function Home() {
     // panel and the detached resend reach this handler without passing the
     // button at all. Found by review.
     if (submissionOwner !== null && submissionOwner !== actingUser) return;
+    // THE JOBSITE'S TWIN, and it is kept even though no sequence reaches it:
+    // reaching it needs the confirmed person to have changed since the jobsite
+    // was picked but not since the video was, and picking a video renders,
+    // which is what takes the jobsite away. The same reasoning as the
+    // `currentUser` guard above, and the same answer, because being wrong here
+    // files the newcomer's walkthrough against somebody else's jobsite and the
+    // general contractor is the one who reads it.
+    if (projectOwner !== null && projectOwner !== actingUser) return;
     writeHeldKey(actingUser, minted);
 
     upload.start(

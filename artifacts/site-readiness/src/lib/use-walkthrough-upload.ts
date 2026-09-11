@@ -311,7 +311,7 @@ function measured(metrics: UploadMetrics) {
  * `confirmed !== null` is load-bearing and a bare inequality is wrong. A 401
  * sets the tab's person to null before the next one signs in, which is the
  * sign out window, and firing there would silence the outcome of an upload the
- * person who started it is still watching. `noteSessionEnded` in `auth.tsx` is
+ * person who started it is still watching. `noteProbeAnswer` in `auth.tsx` is
  * where that null is written.
  */
 function handedOver(owner: UploadOwner): boolean {
