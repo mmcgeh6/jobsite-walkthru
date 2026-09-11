@@ -29,6 +29,11 @@ let queryResults: unknown[][] = [];
 let queryIndex = 0;
 const conditions: string[] = [];
 let deleteReturns: unknown[] = [];
+// The SET of every UPDATE, in order, and what its RETURNING answered. Dismissal
+// stamps a row rather than removing it, so the columns it writes are the whole
+// of it and a fake that executes no SQL cannot show them any other way.
+const updates: Record<string, unknown>[] = [];
+let updateReturns: unknown[] = [];
 // Every `.for(...)` the router asked for. The row lock is the whole of the
 // retry's concurrency argument and is invisible to a fake that executes no SQL,
 // so the request for it is recorded and asserted instead.
@@ -133,6 +138,15 @@ vi.mock("@workspace/db", () => {
     operations.push("delete");
     return c;
   };
+  c.update = () => {
+    updatePending = true;
+    operations.push("update");
+    return c;
+  };
+  c.set = (values: unknown) => {
+    updates.push(values as Record<string, unknown>);
+    return c;
+  };
   c.where = (cond: unknown) => {
     const described = describeCondition(cond);
     conditions.push(described);
@@ -151,6 +165,7 @@ vi.mock("@workspace/db", () => {
   // queue could not express "the insert landed and the delete matched nothing",
   // which is the case that proves the delete reads its own match count.
   let insertPending = false;
+  let updatePending = false;
   c.insert = () => {
     insertPending = true;
     operations.push("insert");
@@ -165,6 +180,10 @@ vi.mock("@workspace/db", () => {
     if (insertPending) {
       insertPending = false;
       return Promise.resolve(insertReturns);
+    }
+    if (updatePending) {
+      updatePending = false;
+      return Promise.resolve(updateReturns);
     }
     return Promise.resolve(deleteReturns);
   };
@@ -211,6 +230,7 @@ vi.mock("@workspace/db", () => {
     db: {
       select: (...args: unknown[]) => c.select(...args),
       delete: (...args: unknown[]) => c.delete(...args),
+      update: (...args: unknown[]) => c.update(...args),
       transaction,
     },
     reportJobsTable,
@@ -302,6 +322,8 @@ beforeEach(() => {
   queryIndex = 0;
   conditions.length = 0;
   deleteReturns = [];
+  updates.length = 0;
+  updateReturns = [];
   rowLocks.length = 0;
   fsCalls.length = 0;
   operations.length = 0;
@@ -422,8 +444,8 @@ describe("GET /:jobId", () => {
 });
 
 describe("DELETE /:jobId", () => {
-  it("only ever deletes a failed job belonging to the caller", async () => {
-    deleteReturns = [{ id: 5 }];
+  it("only ever dismisses a failed job belonging to the caller", async () => {
+    updateReturns = [{ id: 5 }];
 
     const res = await request(app).delete("/5");
 
@@ -431,14 +453,57 @@ describe("DELETE /:jobId", () => {
     const all = conditions.join("|");
     expect(all).toContain("report_jobs.id");
     expect(all).toContain("report_jobs.createdBy");
-    // The status guard is the important one: deleting a queued or running job
-    // leaves the runner writing to a row that no longer exists and orphans the
-    // video it is reading from.
+    // The status guard is the important one: dismissing a queued or running job
+    // leaves the runner writing to a row it is about to change under itself.
     expect(all).toContain("report_jobs.status");
   });
 
+  /**
+   * THE ROW SURVIVES THE DISMISSAL, and this is the whole of the fix.
+   *
+   * The job row is the only thing in the product that names the walkthrough
+   * file on disk. Retention reads `status = 'failed'` rows to decide what to
+   * keep, and the video sweep deletes every file that keep set does not name,
+   * one hour after its mtime. So removing the row does not merely hide the
+   * failure, it hands a walkthrough the hold is supposed to keep for seven days
+   * to a sweep that takes it within the hour.
+   *
+   * Asserting the ABSENCE of the delete rather than just the presence of the
+   * update, because a version that stamped the row and then removed it anyway
+   * would satisfy every other assertion here.
+   */
+  it("stamps the row rather than removing the only thing that names the walkthrough", async () => {
+    updateReturns = [{ id: 5 }];
+
+    const res = await request(app).delete("/5");
+
+    expect(res.status).toBe(204);
+    expect(operations).toContain("update");
+    expect(operations).not.toContain("delete");
+    expect(updates).toHaveLength(1);
+    expect(updates[0].dismissedAt).toBeDefined();
+  });
+
+  /**
+   * AND IT RELEASES THE FENCE, which removing the row used to do for free.
+   *
+   * `report_jobs_owner_idempotency_key` is what turns a resend into a conflict
+   * instead of a second report. Keeping the row would keep that pair occupied,
+   * so a project manager who dismissed a failure and sent the same walkthrough
+   * again would get a 409 where they used to get an accepted upload. Postgres
+   * treats NULLs as distinct, so nulling the key releases the pair exactly the
+   * way deleting the row did.
+   */
+  it("releases the idempotency key it was holding", async () => {
+    updateReturns = [{ id: 5 }];
+
+    await request(app).delete("/5");
+
+    expect(updates[0].idempotencyKey).toBeNull();
+  });
+
   it("404s when nothing matched", async () => {
-    deleteReturns = [];
+    updateReturns = [];
 
     const res = await request(app).delete("/5");
 

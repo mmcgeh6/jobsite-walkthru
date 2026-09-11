@@ -44,8 +44,9 @@ function candidate(
   iso: string,
   sizeBytes: number,
   refused = false,
+  dismissed = false,
 ) {
-  return { videoPath: name, failedAt: at(iso), sizeBytes, refused };
+  return { videoPath: name, failedAt: at(iso), sizeBytes, refused, dismissed };
 }
 
 describe("selectRetainedVideos", () => {
@@ -293,9 +294,54 @@ describe("the statement retention judges rows with", () => {
     );
 
     expect(text).toBe(
-      'select "video_path", "updated_at", "error" from "report_jobs" where "report_jobs"."status" = $1 order by "report_jobs"."updated_at" desc',
+      'select "video_path", "updated_at", "error", "dismissed_at" from "report_jobs" where "report_jobs"."status" = $1 order by "report_jobs"."updated_at" desc',
     );
     expect(params).toEqual(["failed"]);
+  });
+});
+
+describe("selectRetainedVideos, after a dismissal", () => {
+  /**
+   * DROPPED AHEAD OF THE ARITHMETIC, the same way a refusal is.
+   *
+   * A dismissed walkthrough that merely ranked last would still hold its slot
+   * whenever the disk was roomy, which is most of the time, so a file nobody
+   * can retry would outlive one somebody can. Removing it from the population
+   * answers that and the eviction at once.
+   */
+  it("drops a dismissed walkthrough from the retryable population", () => {
+    const live = candidate("/v/live.mov", "2026-08-29T09:00:00Z", 100);
+    const dismissed = candidate(
+      "/v/dismissed.mov",
+      "2026-08-29T11:00:00Z",
+      100,
+      false,
+      true,
+    );
+
+    // Budget is roomy: both fit, so the only thing that can exclude one is the
+    // dismissal rather than the bytes.
+    expect(selectRetainedVideos([live, dismissed], 10_000)).toEqual([
+      "/v/live.mov",
+    ]);
+  });
+
+  /**
+   * AND THE FLOOR DOES NOT RESURRECT IT. The floor exists so the newest
+   * RETRYABLE failure survives a budget of zero, because the panel offers a
+   * Retry beside it. A dismissed row has no panel, so a floor that reached for
+   * it would keep footage nobody can act on while the disk fills.
+   */
+  it("does not fall back to a dismissed walkthrough at a budget of zero", () => {
+    const dismissed = candidate(
+      "/v/only-dismissed.mov",
+      "2026-08-29T11:00:00Z",
+      100,
+      false,
+      true,
+    );
+
+    expect(selectRetainedVideos([dismissed], 0)).toEqual([]);
   });
 });
 
@@ -828,6 +874,92 @@ describe("enforceFailedVideoRetention", () => {
     expect(outcome.retained.has(refused)).toBe(true);
     expect(fs.existsSync(refused)).toBe(true);
     expect(fs.existsSync(retryable)).toBe(true);
+  });
+
+  /**
+   * THE DISMISSAL, which is what this card is about.
+   *
+   * Dismissing a refusal used to remove the job row, and the job row is the
+   * only thing in the product that names the file. So the walkthrough stopped
+   * being a candidate here, fell out of the keep set the video sweep takes from
+   * this pass, and was unlinked one hour later: a seven day hold cut to one
+   * hour by a button whose whole job is to clear a panel.
+   *
+   * SAME FIXTURE AS THE HOLD TEST ABOVE, one field different, because that is
+   * the only honest way to show the dismissal is what moved. The budget still
+   * binds to the byte, so a version that quietly stopped crediting the hold
+   * would fail here too.
+   */
+  it("holds a refusal that was dismissed, for the rest of its window", async () => {
+    const refused = video("dismissed-refused.mov", 400);
+    const retryable = video("dismissed-hold-retryable.mov", 400);
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+          dismissedAt: at("2026-08-29T12:05:00Z"),
+        },
+        {
+          videoPath: retryable,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+          dismissedAt: null,
+        },
+      ],
+      freeBytes: async () => DISK_LOW_BYTES,
+      now: () => at("2026-08-30T12:00:00Z"),
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(outcome.retained.has(refused)).toBe(true);
+    expect(fs.existsSync(refused)).toBe(true);
+  });
+
+  /**
+   * AND THE DISMISSAL STILL ENDS A RETRYABLE WALKTHROUGH, which is today's
+   * behaviour and must not become hoarding.
+   *
+   * Nothing renders a Retry once the panel is gone, so a dismissed retryable
+   * file is footage nobody can act on. Keeping it would put it in competition
+   * for the 2GiB budget that walkthroughs somebody CAN retry depend on, and it
+   * would evict them by failure time without anyone choosing that. The hold
+   * exists for refusals because a refusal can be wrong; a dismissal cannot.
+   *
+   * The disk here is roomy, so nothing is under pressure and the only reason
+   * this file goes is the dismissal itself.
+   */
+  it("still ends a retryable walkthrough that was dismissed", async () => {
+    const dismissed = video("dismissed-retryable.mov", 400);
+    const kept = video("live-retryable.mov", 400);
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: dismissed,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: null,
+          dismissedAt: at("2026-08-29T12:05:00Z"),
+        },
+        {
+          videoPath: kept,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+          dismissedAt: null,
+        },
+      ],
+      freeBytes: async () => FAILED_VIDEO_BUDGET_BYTES,
+      now: () => at("2026-08-30T12:00:00Z"),
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(outcome.retained.has(dismissed)).toBe(false);
+    expect(fs.existsSync(dismissed)).toBe(false);
+    // The pair, so this cannot pass by the pass having deleted everything.
+    expect(outcome.retained.has(kept)).toBe(true);
+    expect(fs.existsSync(kept)).toBe(true);
   });
 
   /**
