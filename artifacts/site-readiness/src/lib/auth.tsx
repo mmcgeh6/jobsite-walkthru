@@ -15,10 +15,7 @@ import {
   shouldRetryQuery,
 } from "@/lib/query-retry";
 import { clearAllDrafts, clearDraftsExcept } from "./draft-stash";
-import {
-  clearUploadActivity,
-  clearUploadActivityExcept,
-} from "./upload-activity";
+import { clearUploadActivity } from "./upload-activity";
 
 /**
  * How long the session probe waits before giving up, and how long the whole
@@ -482,22 +479,13 @@ export function noteSessionConfirmed(userId: number): void {
    * signing back in sweeps, and keeps their draft.
    */
   clearDraftsExcept(userId);
-  // BESIDE THE DRAFT SWEEP, unconditional and owner-aware for the same reason
-  // that one is. This is the path that matters rather than the sign out one:
-  // `draft-stash.ts` states it, a session expiring followed by somebody else
-  // signing in passes through no sign out at all, and a second tab can change
-  // this tab's person with no sign in here either. On that path the previous
-  // person's upload record would survive for the life of the tab, and
-  // `UploadLifecycle` does not filter by owner, so it would keep a wake lock
-  // and an unload prompt alive for an upload the person holding the phone
-  // cannot see and cannot stop.
-  //
-  // NOT GUARDED ON `tabUserId`. A red team found that a 401 sets it to null
-  // before the next person signs in, so any guard of the form "only sweep if
-  // somebody else held this tab" is disarmed by exactly the sequence it was
-  // written for. Asking who the RECORD belongs to cannot be disarmed that way,
-  // and it keeps the confirmed person's own upload when they sign back in.
-  clearUploadActivityExcept(userId);
+  // THE UPLOAD STORE IS NOT SWEPT HERE, and it was. The sweep dropped every
+  // record not belonging to the confirmed person, which is right about who may
+  // READ one and wrong about whether it should exist: this function runs on
+  // every confirmation, the ordinary background probe included, so a record
+  // was retired one probe after it settled and its owner came back to nothing.
+  // `upload-activity.ts` carries the whole argument and the owner filter that
+  // replaced it.
   if (tabUserId !== userId) identityEpoch += 1;
   tabUserId = userId;
   signOutRequestedFor = null;
@@ -737,6 +725,27 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 /** The current user, or undefined when not loaded / not authenticated. */
 export function useCurrentUser() {
   return useGetCurrentUser(AUTH_QUERY_OPTIONS).data?.user;
+}
+
+/**
+ * Who this tab belongs to, for every question whose answer has to match the
+ * request the server will see.
+ *
+ * FROM THE MODULE FIRST. `useCurrentUser` is a rendered value and React Query
+ * updates its observer before it notifies React, so between a probe confirming
+ * a new person and the re-render that reports them a screen reading the
+ * rendered value alone would answer with the previous one. Asked in two places
+ * with two different sources, that window let a block read as satisfied while
+ * the request went out under somebody else.
+ *
+ * ONE DERIVATION, which is why this is a hook rather than a line each screen
+ * writes for itself. The uploads list is cached under this id, and two readers
+ * deriving it differently would mean two cache entries for one list and twice
+ * the poll rate against it.
+ */
+export function useViewerId(): number | null {
+  const currentUser = useCurrentUser();
+  return confirmedTabUser() ?? currentUser?.id ?? null;
 }
 
 /**

@@ -169,17 +169,25 @@ describe("coming back while a walkthrough is still uploading", () => {
     expect(screen.getByText(/add a video to continue/i)).toBeTruthy();
   });
 
-  it("ignores an upload belonging to somebody else", async () => {
-    // A shared jobsite phone. The record outlives a sign out only until the
-    // sweep runs, and a consumer that trusted it would show one person's
-    // walkthrough to the next.
+  it("says a walkthrough is uploading, and nothing about whose", async () => {
+    // A shared jobsite phone: the record belongs to whoever was signed in
+    // before, and the transfer is genuinely still going out of this tab.
+    // Saying nothing would leave the person holding the phone looking at an
+    // idle screen with a blocked Generate, and closing the tab would lose four
+    // minutes of somebody's work. What they get is the fact, never the file
+    // name and never the jobsite.
     stubAll();
     stubXhr();
     act(() => beginUpload(record({ ownerId: TEST_USER.id + 1 })));
     renderSignedIn(<Home />);
     await signedInAnchor();
 
-    expect(screen.queryByTestId("detached-upload-in-flight")).toBeNull();
+    expect(screen.getByTestId("detached-upload-in-flight")).toBeTruthy();
+    expect(screen.queryByText("walkthrough.mp4")).toBeNull();
+    expect(screen.queryByText(/Perry's - Cypress Wood/)).toBeNull();
+    expect(
+      screen.getByText(/a walkthrough is still uploading\. wait/i),
+    ).toBeTruthy();
   });
 });
 
