@@ -52,8 +52,13 @@ const job = (id: number, status: ReportJob["status"]): ReportJob => ({
 
 function stubAll(): FetchStub {
   return stubFetch((url) => {
-    if (/^\/api\/jobs\/\d+/.test(url)) {
-      if (!jobDetail) return new Response(null, { status: 404 });
+    const byId = /^\/api\/jobs\/(\d+)/.exec(url);
+    if (byId) {
+      // ANSWERS FOR THAT ID ONLY. A stub answering every id with the same
+      // fixture would hand the configured status to a screen probing the wrong
+      // job, and every assertion below would pass on it.
+      if (!jobDetail || jobDetail.id !== Number(byId[1]))
+        return new Response(null, { status: 404 });
       return jsonResponse(jobDetail);
     }
     if (url.startsWith("/api/jobs")) return jsonResponse(jobsList);

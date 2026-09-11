@@ -66,7 +66,8 @@ function stubAll(): FetchStub {
     // `/api/jobs`, so matching the list route first answers the detail probe
     // with the ARRAY, every status read comes back undefined, and every
     // assertion below passes whatever the screen does.
-    if (/^\/api\/jobs\/\d+/.test(url)) {
+    const byId = /^\/api\/jobs\/(\d+)/.exec(url);
+    if (byId) {
       if (init?.method === "DELETE") {
         // What a dismissal really does: the row leaves the list for good, and
         // the row itself is deleted, so asking for it by id answers 404.
@@ -74,7 +75,11 @@ function stubAll(): FetchStub {
         jobDetail = null;
         return new Response(null, { status: 204 });
       }
-      if (!jobDetail) return new Response(null, { status: 404 });
+      // ANSWERS FOR THAT ID ONLY. A stub that answered every id with the same
+      // fixture would give the configured status to a screen probing the wrong
+      // job, and every assertion below would pass on it.
+      if (!jobDetail || jobDetail.id !== Number(byId[1]))
+        return new Response(null, { status: 404 });
       return jsonResponse(jobDetail);
     }
     if (url.startsWith("/api/jobs")) return jsonResponse(jobs);
@@ -168,7 +173,7 @@ describe("the building sentence, after the job it names fails", () => {
     );
     await waitFor(() =>
       expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
-        "The report failed, so no report was made.",
+        "The report failed, so nothing was made.",
       ),
     );
     expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
@@ -525,7 +530,7 @@ describe("the building sentence, after the job it names finishes", () => {
 
     await waitFor(() =>
       expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
-        "The report failed, so no report was made.",
+        "The report failed, so nothing was made.",
       ),
     );
     expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(

@@ -1777,7 +1777,7 @@ export function Home() {
                                   // Removing the sentence there leaves them
                                   // looking at the upload prompt, which reads
                                   // as the walkthrough never having been sent.
-                                  "The report failed, so no report was made."
+                                  "The report failed, so nothing was made."
                                 : acceptedState === "succeeded"
                                   ? // Uploads has already dropped this job, so
                                     // pointing there would be pointing at blank
