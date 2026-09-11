@@ -77,7 +77,7 @@ import {
 import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
 import { ManageProjectsSection } from "@/components/manage-projects";
-import { useCurrentUser } from "@/lib/auth";
+import { confirmedTabUser, useCurrentUser } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
 import {
@@ -106,6 +106,18 @@ export function Home() {
   const queryClient = useQueryClient();
 
   const [file, setFile] = useState<File | null>(null);
+  /**
+   * Who put that video in the dropzone.
+   *
+   * The statements above this screen are owner-tagged so they can be hidden
+   * from the next person and handed back to the one they are about. The
+   * submission needs the same tag for a different reason: it is not a sentence,
+   * it can be sent. The dropzone survives a handover, and so does the jobsite
+   * beside it, so without this the next person to sign in has a loaded Generate
+   * over somebody else's walkthrough, and their own key slot is empty, so the
+   * server sees a fresh key and the general contractor gets a second report.
+   */
+  const [submissionOwner, setSubmissionOwner] = useState<number | null>(null);
   const [project, setProject] = useState<ProjectSelection | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -146,7 +158,8 @@ export function Home() {
    * a report that finished ten minutes ago sends the PM to look in a panel that
    * renders nothing.
    */
-  const [lastAccepted, setLastAccepted] = useState<{
+  const [acceptedRecord, setAcceptedRecord] = useState<{
+    ownerId: number;
     jobId: number;
     duplicate: boolean;
     status: ReportJobAccepted["status"];
@@ -234,6 +247,27 @@ export function Home() {
   };
 
   const currentUser = useCurrentUser();
+  /**
+   * Who this tab belongs to, for every question on this screen whose answer has
+   * to match the request the server will see.
+   *
+   * FROM THE MODULE FIRST. `useCurrentUser` is a rendered value and React Query
+   * updates its observer before it notifies React, so between a probe
+   * confirming a new person and the re-render that reports them this screen
+   * would answer with the previous one. Asked in two places with two different
+   * sources, that window let the block read as satisfied while the request went
+   * out under somebody else. `report-editors.tsx` reads the session this way
+   * for the same reason, and `handleGenerate` asks again at tap time, because a
+   * tap can land after a confirmation and before any render at all.
+   *
+   * THE TWO STORE HOOKS BELOW ARE EXEMPT, and asked with the rendered value on
+   * purpose. `noteSessionConfirmed` sweeps the store through
+   * `clearUploadActivityExcept` in the same synchronous step that changes the
+   * confirmed person, so by the first render after it there is nothing of the
+   * previous person's left for either of them to select. Reading the module
+   * there would answer the same question against an already empty store.
+   */
+  const viewer = confirmedTabUser() ?? currentUser?.id ?? null;
   const { data: stats } = useGetReportStats();
   const reportParams = paramsFromFilters(filters, currentUser?.id);
 
@@ -271,7 +305,7 @@ export function Home() {
   const upload = useWalkthroughUpload({
     // The job id is deliberately unused: there is no report to navigate to yet,
     // and the uploads panel below already tracks what was queued.
-    onAccepted: (job) => {
+    onAccepted: (job, acceptedBy) => {
       // RELEASED ON ANY ANSWER, including a duplicate. The key answers "did the
       // server receive the previous attempt", and it now has. Holding it past a
       // duplicate would make a genuine second walkthrough of the same jobsite
@@ -294,19 +328,25 @@ export function Home() {
       // received, building the report now" as a fresh upload tells them the
       // duplicate happened. They go hunting in Uploads, or they call the
       // general contractor to apologise, which is the exact cost this removes.
-      toast(
-        job.duplicate
-          ? {
-              title: "Already received",
-              description:
-                "This is the same walkthrough, so there is no second report.",
-            }
-          : {
-              title: "Upload received",
-              description:
-                "Building the report now. You can close this page and come back to it.",
-            },
-      );
+      // THE ONE THING WITHHELD when the phone changed hands mid-upload. Every
+      // other line in this callback is the page tidying up after a submission
+      // that is now finished, and it has to happen whoever is holding the
+      // phone; a toast is addressed to somebody, and this one is not addressed
+      // to them.
+      if (!acceptedBy.disowned)
+        toast(
+          job.duplicate
+            ? {
+                title: "Already received",
+                description:
+                  "This is the same walkthrough, so there is no second report.",
+              }
+            : {
+                title: "Upload received",
+                description:
+                  "Building the report now. You can close this page and come back to it.",
+              },
+        );
       // A statement that outlives the toast, for the same reason the failure
       // panel is not a toast: the PM may have pocketed the phone for the whole
       // upload, and Radix closes a toast after five seconds. Cleared by the
@@ -315,7 +355,13 @@ export function Home() {
       // so setting it first meant the success statement was switched on and
       // then immediately off by the next line, and nothing was ever shown.
       clearSelectedFile();
-      setLastAccepted({
+      setAcceptedRecord({
+        // FROM THE HOOK, never from `currentUser` here. This callback runs when
+        // the server answers, which can be after the tab changed hands, and a
+        // callback reading the live person is how one PM's key was spent under
+        // another's name. Written even then: the derive below hides it from the
+        // newcomer and hands it back to the person it is about.
+        ownerId: acceptedBy.userId,
         jobId: job.job_id,
         duplicate: job.duplicate,
         status: job.status,
@@ -370,9 +416,40 @@ export function Home() {
    * Local state also settles the ownership question. Once copied, the statement
    * belongs to this mount and no later publish can move it.
    */
-  const [detachedOutcome, setDetachedOutcome] = useState<{
+  const [detachedRecord, setDetachedRecord] = useState<{
+    ownerId: number;
     outcome: SettledOutcome;
   } | null>(null);
+
+  /**
+   * Both statements, shown only to the project manager they are about.
+   *
+   * THE SCREEN OUTLIVES THE PERSON. A second tab signing in changes who this
+   * one belongs to with no unmount here, so component state written for one PM
+   * is still mounted and still painting for the next. `useUploadActivity`
+   * filters the STORE the same way and says the same thing: the filter is
+   * inside the hook so a consumer cannot forget it.
+   *
+   * HIDDEN RATHER THAN CLEARED, and that is the difference between this and a
+   * sweep on identity change. The session probe answering as somebody else and
+   * back again inside one tab is ordinary, and a PM who comes back to their own
+   * screen still finds the statement that was already on it.
+   *
+   * WHAT DOES NOT COME BACK is an answer that lands while the tab belongs to
+   * somebody else. The fence in the hook skips `onAccepted` for it, and the
+   * store cannot stand in: `clearUploadActivityExcept` retires the in-flight
+   * record the moment the newcomer is confirmed, so the `settleUpload` that
+   * follows publishes nothing. The report is still built and still listed in
+   * Recent Inspections; it is the sentence on this screen that is lost.
+   *
+   * The same object when it matches, never a fresh literal: the focus effect
+   * below keys on this value, and a new identity per render would move focus on
+   * every render for as long as the statement is up.
+   */
+  const lastAccepted =
+    acceptedRecord && acceptedRecord.ownerId === viewer ? acceptedRecord : null;
+  const detachedOutcome =
+    detachedRecord && detachedRecord.ownerId === viewer ? detachedRecord : null;
   /**
    * LATCHED SEPARATELY FROM THE STATEMENT, and it outlives picking a new video.
    *
@@ -421,7 +498,10 @@ export function Home() {
     // said it. Retire the record without painting a second copy of the same
     // sentence beside the first.
     if (!startedHereRef.current) {
-      setDetachedOutcome({ outcome: activity.outcome });
+      setDetachedRecord({
+        ownerId: activity.ownerId,
+        outcome: activity.outcome,
+      });
       // The doubt is NOT recorded here. `settleUpload` records it against the
       // owner, so it is already set whether or not a screen was mounted to see
       // this, and it is not retired by the acknowledgement below.
@@ -623,15 +703,19 @@ export function Home() {
       // screen together, one of them offering to retry a file the other one is
       // refusing. Found by review; the test drives that exact sequence.
       setRefusedForSize(null);
-      setLastAccepted(null);
+      setAcceptedRecord(null);
       // The statement about the walkthrough they left behind. Picking a new
       // video is the moment it stops being the answer to anything: without this
       // "that upload did not finish" sits above the new one and survives its
       // success, so the screen carries two contradictory verdicts at once.
-      setDetachedOutcome(null);
+      setDetachedRecord(null);
       // Disarmed by a new pick, like the panel's own confirm: the second tap
       // must commit to the submission the PM is looking at now.
       setConfirmingDetachedResend(false);
+      // BEFORE the two refusals below, and a red team pass moved it after them
+      // before `home-upload-progress.test.tsx` said why it belongs here: a
+      // failure panel and a size refusal on screen together are two verdicts
+      // about two files, one offering to retry what the other is refusing.
       resetUpload();
 
       if (
@@ -692,9 +776,15 @@ export function Home() {
       }
 
       setFile(candidate);
+      // AFTER BOTH REFUSALS, because a candidate that is turned away is not a
+      // new submission: a refusal leaves the previous person's video attached
+      // on purpose. Read from the module rather than the render, for the reason
+      // `handleGenerate` gives at length: a pick can land in the window where
+      // the probe has confirmed somebody new and the render has not caught up.
+      setSubmissionOwner(confirmedTabUser() ?? currentUser?.id ?? null);
       return true;
     },
-    [toast, dismiss, resetUpload],
+    [toast, dismiss, resetUpload, currentUser?.id],
   );
 
   const handleDrop = useCallback(
@@ -745,11 +835,12 @@ export function Home() {
     // and unmounts itself by running this. Focus therefore has nowhere to go.
     restoreFocusRef.current = true;
     setFile(null);
+    setSubmissionOwner(null);
     // Shared by Remove File and by the form clear on a successful upload.
     // Without this line a finished report leaves a stale refusal panel beside
     // an empty dropzone, describing a file the PM dealt with minutes ago.
     setRefusedForSize(null);
-    setLastAccepted(null);
+    setAcceptedRecord(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -790,13 +881,23 @@ export function Home() {
   // jobsite with no idea what the app wants from them.
   const blockedReason = detachedInFlight
     ? "A walkthrough is still uploading. Wait for it to finish."
-    : !file
-      ? "Add a video to continue."
-      : !project
-        ? "Pick a project, or create one, to continue."
-        : receiptUncertain
-          ? "Check Uploads below first. That walkthrough may already be building."
-          : null;
+    : // AHEAD OF "add a video", because there IS one and it is the problem.
+      // The dropzone still holds the walkthrough the previous person sent and
+      // the jobsite they picked, and the two things that were guarding it have
+      // just been taken down with their outcome: acceptance is what empties the
+      // dropzone, and the resend confirm is what made a doubtful failure cost
+      // two taps. Sending from here files a second report of their walkthrough
+      // under this account, whose key slot is empty, so the server sees a fresh
+      // key and the general contractor gets it twice.
+      file && submissionOwner !== null && submissionOwner !== viewer
+      ? "Somebody else added this video. Tap Remove File, then choose your own."
+      : !file
+        ? "Add a video to continue."
+        : !project
+          ? "Pick a project, or create one, to continue."
+          : receiptUncertain
+            ? "Check Uploads below first. That walkthrough may already be building."
+            : null;
 
   // The dropzone renders as a real <button> when it is empty and a plain <div>
   // once a file is chosen, rather than as one <div> with an onClick in both
@@ -944,7 +1045,25 @@ export function Home() {
     // and taps Try again must get the jobsite they can see. Filing a report
     // against the previous one would be silent and would reach the general
     // contractor.
-    setLastAccepted(null);
+    setAcceptedRecord(null);
+
+    /**
+     * WHO THIS REQUEST WILL BE, asked at press time.
+     *
+     * FROM THE MODULE, NOT FROM THE RENDER, and `report-editors.tsx` froze the
+     * wrong owner in this same window before it read it this way. React Query
+     * updates its observer before it notifies React, and `noteSessionConfirmed`
+     * runs synchronously from the query cache's own success handler, so between
+     * a probe confirming a new person and the re-render that reports them the
+     * rendered value is still the previous one, while the request goes out on
+     * the newcomer's cookie.
+     *
+     * The key is read AND written under this one id. Split between the two
+     * sources, a press in that window looked in one person's slot and wrote
+     * into another's, so a walkthrough the server may already hold went out
+     * under a key it had never seen and the general contractor got it twice.
+     */
+    const actingUser = confirmedTabUser() ?? currentUser.id;
 
     // Computed at PRESS time from the same `file` and `project` the send uses,
     // so the key can never describe a different submission than the one going
@@ -952,7 +1071,7 @@ export function Home() {
     // name it will create; `walkthrough-idempotency.ts` carries why that is not
     // run through the picker's name normaliser.
     const minted = keyForSubmission(
-      currentUser ? readHeldKey(currentUser.id) : null,
+      readHeldKey(actingUser),
       submissionSignature({
         file: {
           name: file.name,
@@ -966,7 +1085,27 @@ export function Home() {
       }),
       mintKey,
     );
-    if (currentUser) writeHeldKey(currentUser.id, minted);
+    /**
+     * FROM THE MODULE, NOT FROM THE RENDER, and `report-editors.tsx` froze the
+     * wrong owner in this same window before it read it this way.
+     *
+     * React Query updates its observer before it notifies React, and
+     * `noteSessionConfirmed` runs from the query cache's own success handler,
+     * synchronously. So between a probe confirming a new person and the
+     * re-render that reports them, `currentUser` is still the PREVIOUS one, and
+     * a tap in that window is served by the newcomer's cookie: the walkthrough
+     * is filed under them. Captured from the render instead, the key went to
+     * one slot while the report went to another account, and every statement
+     * about the upload was then addressed to somebody who had already left.
+     */
+    // THE SAME QUESTION THE BLOCK ASKS, asked against the identity the request
+    // will actually carry, and this is the one that has to hold. The block is
+    // computed during a render, and a render lags the confirmed session by a
+    // macrotask, so a tap inside that window passes it. Retry on the failure
+    // panel and the detached resend reach this handler without passing the
+    // button at all. Found by review.
+    if (submissionOwner !== null && submissionOwner !== actingUser) return;
+    writeHeldKey(actingUser, minted);
 
     upload.start(
       {
@@ -982,7 +1121,7 @@ export function Home() {
       // that read the signed-in person live could spend one person's key under
       // another's name; `use-walkthrough-upload.ts` states the trap in full.
       {
-        userId: currentUser.id,
+        userId: actingUser,
         fileName: file.name,
         projectLabel: project.name,
       },

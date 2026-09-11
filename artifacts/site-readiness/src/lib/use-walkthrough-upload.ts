@@ -20,6 +20,7 @@ import {
   settleUpload,
   type SettledOutcome,
 } from "./upload-activity";
+import { confirmedTabUser } from "./auth";
 
 /**
  * The upload's whole state machine, out of `home.tsx` on purpose.
@@ -75,6 +76,9 @@ export type UploadState =
   | { status: "finishing"; stopRefused: boolean }
   | { status: "stopped" }
   | { status: "failed"; failure: UploadFailure };
+
+/** One object, so a fenced render does not hand out a new one every time. */
+const IDLE: UploadState = { status: "idle" };
 
 const GENERIC_REFUSAL = "The upload could not be queued.";
 
@@ -229,6 +233,15 @@ type UploadAttempt = {
   uploadId: number;
 };
 
+/**
+ * Who the answer belongs to, and whether they are still the one looking.
+ *
+ * `disowned` travels with the answer rather than being asked again by the page,
+ * because the page would have to ask a DIFFERENT question to find out: it knows
+ * who is signed in now, and only this hook knows who started the upload.
+ */
+export type AcceptedBy = { userId: number; disowned: boolean };
+
 export type UploadOwner = {
   userId: number;
   fileName: string;
@@ -284,8 +297,30 @@ function measured(metrics: UploadMetrics) {
   };
 }
 
+/**
+ * The tab changed hands while this attempt was on the wire.
+ *
+ * A SECOND FENCE BESIDE THE ATTEMPT ONE, and it answers a different question.
+ * The attempt fence asks whether this hook still cares; this asks whether the
+ * person in front of the phone is the one who started the upload. Only one path
+ * reaches it: a second tab signs in, the cookie is shared and session storage is
+ * not, so this tab's background probe answers 200 as somebody else and React
+ * re-renders the same mounted tree under a new person. A 4xx and a timed out
+ * login both unmount the screen instead.
+ *
+ * `confirmed !== null` is load-bearing and a bare inequality is wrong. A 401
+ * sets the tab's person to null before the next one signs in, which is the
+ * sign out window, and firing there would silence the outcome of an upload the
+ * person who started it is still watching. `clearUploadActivityExcept` records
+ * the same trap from the other direction.
+ */
+function handedOver(owner: UploadOwner): boolean {
+  const confirmed = confirmedTabUser();
+  return confirmed !== null && confirmed !== owner.userId;
+}
+
 export function useWalkthroughUpload(options: {
-  onAccepted: (job: ReportJobAccepted) => void;
+  onAccepted: (job: ReportJobAccepted, acceptedBy: AcceptedBy) => void;
 }) {
   const { onAccepted } = options;
   const [state, setState] = useState<UploadState>({ status: "idle" });
@@ -305,6 +340,16 @@ export function useWalkthroughUpload(options: {
   // person has started a second attempt. A handler whose token is stale returns
   // without touching anything.
   const attemptRef = useRef(0);
+  // Who the state below is ABOUT, which is not the same question as who is
+  // looking at it. Carried as a ref rather than in the state itself so a
+  // settled outcome can be fenced without rewriting every place that sets it.
+  const ownerRef = useRef<UploadOwner | null>(null);
+  // Who pressed Stop, which is a second audience for the same outcome. The
+  // press belongs to whoever is holding the phone and it really does abort the
+  // transfer, so blanking the answer would leave a control that acts in silence.
+  // It never replaces the owner: the upload that stopped was still theirs, and
+  // that is the one thing they need to find when they come back.
+  const stoppedByRef = useRef<number | null>(null);
 
   const mutation = useMutation({
     ...walkthroughUploadMutationOptions,
@@ -435,11 +480,31 @@ export function useWalkthroughUpload(options: {
       });
       if (attempt !== attemptRef.current) return;
       setState({ status: "idle" });
+      const disownedNow = handedOver(owner);
+      // SETTLED FIRST, AND NOTHING ELSE RETURNS EARLY HERE. A handover withholds
+      // what is SAID about this answer, never the fact of it. The key spend, the
+      // outcome report and the page's own tidying up after a finished
+      // submission all belong to the upload rather than to whoever is looking at
+      // it, and an early return here spent the key while leaving the video and
+      // the jobsite attached: Generate then filed the same walkthrough a second
+      // time under a fresh key, from the newcomer's screen or from the original
+      // person's when they came back to it.
+      //
+      // The store's settle above is the one thing that does not always land:
+      // `clearUploadActivityExcept` retires the in-flight record when the
+      // newcomer is confirmed, so after a handover that call publishes nothing.
       // The ONLY thing a project manager using VoiceOver gets out of this. The
       // panel that appears is visual; without a sentence here the screen goes
       // from "Upload sent. Confirming receipt." straight to silence, and the
       // one fact worth hearing after a resend, that no second report was made,
       // is never spoken.
+      //
+      // SET EVEN WHEN THE TAB HAS CHANGED HANDS, because the fence that matters
+      // for this one is at the render below, where it also covers the sentence
+      // left over from the flight. Withholding it here as well would leave the
+      // person who sent the walkthrough hearing "Confirming receipt" when they
+      // come back to their own screen, which is the one thing that is no longer
+      // true.
       setAnnouncement(
         accepted?.duplicate
           ? "Already received. The same walkthrough, so there is no second report."
@@ -448,7 +513,9 @@ export function useWalkthroughUpload(options: {
       // Nothing to hand on without a body: there is no job id to open. The
       // upload is booked and announced, and the report list picks it up on its
       // next fetch.
-      if (accepted) onAccepted(accepted);
+      if (accepted) {
+        onAccepted(accepted, { userId: owner.userId, disowned: disownedNow });
+      }
     },
     onError: (error, { attempt, metrics, owner, input, uploadId }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not
@@ -511,6 +578,15 @@ export function useWalkthroughUpload(options: {
       // bump the token and both set the state they want, so dropping the paint
       // loses nothing. The measurement above is not dropped with it.
       if (attempt !== attemptRef.current) return;
+      // RECORDED WHOEVER IS LOOKING, and hidden at the render below rather than
+      // dropped here. The panel carries the CURRENT jobsite label, so painting
+      // it for the newcomer tells them their own walkthrough failed and blocks
+      // their Generate over somebody else's receipt. Dropping it was the first
+      // fix and it was worse: a body that was fully sent with the answer lost
+      // is the one outcome whose warning and two-tap resend are all that stand
+      // between the person who sent it and a second report at the general
+      // contractor, and they came back to a one-tap Generate over the same
+      // video with nothing said about it.
       setState({ status: "failed", failure });
       // The panel itself carries role="alert", so this stays polite rather
       // than announcing the same thing twice with two different urgencies.
@@ -521,6 +597,8 @@ export function useWalkthroughUpload(options: {
   const start = useCallback(
     (input: WalkthroughUploadInput, owner: UploadOwner) => {
       attemptRef.current += 1;
+      ownerRef.current = owner;
+      stoppedByRef.current = null;
       bandRef.current = null;
       bodyFullySentRef.current = false;
       setState({ status: "starting" });
@@ -548,6 +626,7 @@ export function useWalkthroughUpload(options: {
   );
 
   const stop = useCallback(() => {
+    stoppedByRef.current = confirmedTabUser();
     // NOTHING LEFT TO STOP. Once the last byte has gone the server may already
     // have queued the report, and no request from this device can un-send a
     // body or cancel a job. Aborting here would only throw away the answer,
@@ -587,6 +666,11 @@ export function useWalkthroughUpload(options: {
     // and clears the form under the second. Raised by cross-model review.
     controllerRef.current?.abort();
     controllerRef.current = null;
+    // The submission is being replaced, so nothing here is about the previous
+    // owner any more. Left set, `disowned` would keep the page's block up over
+    // the video the newcomer just chose.
+    ownerRef.current = null;
+    stoppedByRef.current = null;
     setState({ status: "idle" });
     setAnnouncement("");
   }, []);
@@ -596,5 +680,53 @@ export function useWalkthroughUpload(options: {
     state.status === "sending" ||
     state.status === "finishing";
 
-  return { state, announcement, start, stop, reset, isBusy };
+  /**
+   * THE SAME FENCE, ASKED AT RENDER RATHER THAN AT THE ANSWER.
+   *
+   * A fence in the callbacks governs only an outcome that ARRIVES after the
+   * tab changed hands. An outcome that was already on screen when it changed
+   * is state nothing revisits: the tree does not unmount, no effect clears it,
+   * and the only things that call `reset` are gestures. So the previous
+   * person's failure panel stands there for the newcomer with `onRetry` wired
+   * to THEIR Generate, and one tap re-sends a walkthrough under an account
+   * whose key slot is empty, which mints a fresh key and files a second report
+   * with the general contractor.
+   *
+   * ONLY THE SETTLED STATES, which is a narrower rule than it reads as. This
+   * set and the one `isBusy` above is built from are disjoint, so nothing
+   * written here can change whether a transfer still in flight blocks Generate;
+   * an earlier version of this line claimed it could. What it decides is what
+   * is left standing once the transfer is over.
+   */
+  const outcomeOwner = ownerRef.current;
+  // A Stop press is addressed to whoever made it, so the fence lets that one
+  // answer through even when the attempt belongs to somebody else.
+  const pressedStop =
+    stoppedByRef.current !== null &&
+    stoppedByRef.current === confirmedTabUser();
+  // THE PRESS EARNS ITS OWN ANSWER AND NOTHING AFTER IT. Refusing a stop once
+  // the body has gone costs no abort and no token bump, so the attempt is
+  // still running and the outcome it settles on is still the owner's. Exempting
+  // every state instead handed the newcomer the previous person's failure
+  // panel, with Retry wired to their Generate. Found by review.
+  const answersPress =
+    pressedStop &&
+    (state.status === "stopped" ||
+      (state.status === "finishing" && state.stopRefused));
+  const disowned =
+    outcomeOwner !== null && handedOver(outcomeOwner) && !answersPress;
+  const settledOutcome =
+    state.status === "failed" || state.status === "stopped";
+
+  return {
+    state: disowned && settledOutcome ? IDLE : state,
+    // Not narrowed to the settled sentence, because the residue is whatever
+    // was said last and none of it was addressed to this person. Emptying a
+    // live region is silent; only new text speaks.
+    announcement: disowned ? "" : announcement,
+    start,
+    stop,
+    reset,
+    isBusy,
+  };
 }
