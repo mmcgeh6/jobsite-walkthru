@@ -1079,7 +1079,7 @@ export function Home() {
                         : acceptedState === "failed"
                           ? acceptedFailedRowListed
                             ? "The report failed. The row under Uploads below says what happened and what to do next."
-                            : "The report failed, so nothing was made."
+                            : "The report failed, so nothing was made. Upload the walkthrough again to try."
                           : detachedOutcome.outcome.duplicate
                             ? "The same walkthrough, so there is no second report."
                             : "The report is building. See Uploads below."
@@ -1768,7 +1768,7 @@ export function Home() {
                             !acceptedFailedRowListed) && (
                             <p
                               data-testid="upload-accepted"
-                              className="text-base font-semibold"
+                              className="text-base font-semibold text-balance"
                             >
                               {acceptedState === "failed"
                                 ? // Only reached when no row will say it: the
@@ -1777,7 +1777,7 @@ export function Home() {
                                   // Removing the sentence there leaves them
                                   // looking at the upload prompt, which reads
                                   // as the walkthrough never having been sent.
-                                  "The report failed, so nothing was made."
+                                  "The report failed, so nothing was made. Upload the walkthrough again to try."
                                 : acceptedState === "succeeded"
                                   ? // Uploads has already dropped this job, so
                                     // pointing there would be pointing at blank

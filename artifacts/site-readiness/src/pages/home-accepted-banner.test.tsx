@@ -536,6 +536,12 @@ describe("the building sentence, after the job it names finishes", () => {
     expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
       /building/i,
     );
+    // AND WHAT TO DO. With no row there is no Retry control anywhere on the
+    // screen, so a sentence that only names the failure leaves the project
+    // manager holding a walkthrough and no way to spend it.
+    expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
+      "Upload the walkthrough again to try.",
+    );
   });
 
   it("asks about no job the 202 has already settled", async () => {
