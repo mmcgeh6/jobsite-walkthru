@@ -960,12 +960,13 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // destroyed, and the promise that a budget set too low costs an attempt
       // rather than the PM's upload is true at the cap as well as before it.
       //
-      // THE FILE NOW STAYS ON EVERY TERMINAL PATH, and this outcome carries no
-      // opinion about that any more. It was written as "at the cap" when the
-      // cap was the only way to reach a terminal state; the refusal above is
-      // terminal on attempt one and keeps its walkthrough for the same reason,
-      // which is that a classification can be wrong and a deleted 500MB
-      // jobsite recording cannot be undone.
+      // THIS BRANCH NOW KEEPS THE FILE ON EVERY TERMINAL PATH, and it carries
+      // no opinion about how long it survives. It was written as "at the cap"
+      // when the cap was the only way to reach a terminal state; the refusal
+      // above is terminal on attempt one and reaches this branch the same way.
+      // What happens next is retention's call, not this one. For a refusal
+      // that call is made a few lines below, in the same step, and its answer
+      // is to delete the file.
       //
       // Two paragraphs used to sit here arguing the split. The first claimed an
       // unconditional keep and described code this branch never ran; the second
@@ -1054,9 +1055,11 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // A FAILURE NO LONGER DISCARDS. `keepVideo` used to sit here, keeping the
   // file only for a failure `isRetryableRunFailure` could name, and it is gone
   // rather than inverted: retention owns a failed walkthrough's lifetime now,
-  // bounded in bytes rather than by which error arrived, so a second rule here
-  // could only disagree with it. What that buys the project manager is a retry
-  // instead of a second drive to the jobsite.
+  // so a second rule here could only disagree with it. Retention bounds the
+  // rest in bytes and drops a refusal, which is the one case where the error
+  // DOES decide, and it decides there rather than here. What
+  // that buys the project manager is a retry instead of a second drive to the
+  // jobsite.
   if (recorded === "succeeded") {
     // THE ARCHIVE GOES HERE, one statement before the unlink that has always
     // removed this file, because this is the last moment the footage exists.

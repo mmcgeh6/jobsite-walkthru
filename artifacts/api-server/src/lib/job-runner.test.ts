@@ -10,6 +10,7 @@ import {
 import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECK_VIOLATION } from "./pg-error";
 import { isRefusedWalkthroughMessage } from "./refused-walkthrough";
+import type { FailedVideoRow } from "./failed-video-retention";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -185,7 +186,15 @@ vi.mock("./logger", () => ({ logger }));
  * sweep block.
  */
 const enforceFailedVideoRetention = vi.hoisted(() =>
-  vi.fn(async () => ({ retained: new Set<string>(), removed: 0 })),
+  vi.fn<
+    () => Promise<
+      import("./failed-video-retention").FailedVideoRetentionOutcome
+    >
+  >(async () => ({
+    retained: new Set<string>(),
+    removed: 0,
+    removedRefused: 0,
+  })),
 );
 vi.mock("./failed-video-retention", () => ({ enforceFailedVideoRetention }));
 
@@ -358,6 +367,7 @@ beforeEach(() => {
   enforceFailedVideoRetention.mockResolvedValue({
     retained: new Set<string>(),
     removed: 0,
+    removedRefused: 0,
   });
   logger.warn.mockReset();
   logger.info.mockReset();
@@ -1876,6 +1886,7 @@ describe("the orphaned video sweep", () => {
     enforceFailedVideoRetention.mockResolvedValue({
       retained: new Set([retained]),
       removed: 0,
+      removedRefused: 0,
     });
     selectResults = [[]];
 
@@ -1934,9 +1945,17 @@ describe("the orphaned video sweep", () => {
     selectResults = [
       [],
       [
-        { videoPath: newest, failedAt: new Date("2026-08-29T11:00:00Z") },
-        { videoPath: oldest, failedAt: new Date("2026-08-29T09:00:00Z") },
-      ],
+        {
+          videoPath: newest,
+          failedAt: new Date("2026-08-29T11:00:00Z"),
+          error: null,
+        },
+        {
+          videoPath: oldest,
+          failedAt: new Date("2026-08-29T09:00:00Z"),
+          error: null,
+        },
+      ] satisfies FailedVideoRow[],
     ];
 
     // A CONTROL, and without it this test passes with the sweep's unlink loop
@@ -3485,7 +3504,7 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     );
   });
 
-  it("keeps the walkthrough, because the classification could be wrong", async () => {
+  it("leaves the walkthrough for retention rather than deleting it here", async () => {
     const queued = job();
     const claimed = { ...queued, status: "running", attempts: 1 };
     selectResults = [[queued], []];
@@ -3495,10 +3514,14 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     kickJobRunner();
     await settle();
 
-    // Deleting on one refusal is the irreversible direction and this branch is
-    // new, so it takes the same answer the cap already takes: keep the file,
-    // let retention bound it in bytes. A press of Retry now costs seconds
-    // rather than the whole budget.
+    // The runner does not delete a walkthrough on any failure; retention owns
+    // that decision for every `failed` row, and it is the pass that drops a
+    // refused one. Keeping both rules in one place is the point: a second
+    // delete here could only disagree with it, and this is the terminal write
+    // rather than the cleanup.
+    //
+    // Retention is mocked in this file, so this assertion says what the RUNNER
+    // did and nothing about what survives on disk.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
     // PAIRED WITH THE OUTCOME, because the file assertion alone passes with
     // this whole feature reverted: the old code requeued attempt 1 and kept

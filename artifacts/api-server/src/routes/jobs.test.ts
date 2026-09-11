@@ -682,9 +682,10 @@ describe("POST /:jobId/retry", () => {
   // this path at all, since it renders no control; the only caller left is a
   // bundle cached before the deploy, and that bundle renders every 409 from
   // this route as one fixed pair of sentences saying the video is no longer
-  // stored. For a refusal the video IS stored, so the refusal would buy a new
-  // false explanation in the only window it can fire and lose the sentence the
-  // runner wrote. Without it the press behaves as it did before this field.
+  // stored, which is a new false explanation in the only window it can fire.
+  // Without it the press behaves as it did before this field. Retention closes
+  // the window on its own by deleting the file, and then this route's own read
+  // answers.
   it("still retries a walkthrough the provider refused", async () => {
     const original = walkthrough("refused.mov");
     const refused = jobRow({

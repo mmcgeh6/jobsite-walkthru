@@ -38,6 +38,12 @@ export const REFUSED_WALKTHROUGH =
  * bound to lean on: `GET /api/jobs/:id` has no age filter, and the retention
  * sweep evicts by byte budget rather than by age, so a refused row can outlive
  * any window. Removing a member is the one edit this list must never take.
+ *
+ * THE COST OF A FALSE POSITIVE HERE IS NOW A DELETED WALKTHROUGH, not only a
+ * suppressed control: the terminal write runs retention inline, so a refused
+ * walkthrough is unlinked in the same drain step that classifies it.
+ * A sentence added here that a non-refusal could also carry deletes footage a
+ * project manager could still have retried.
  */
 export const REFUSAL_MESSAGES: readonly string[] = Object.freeze([
   REFUSED_WALKTHROUGH,

@@ -19,6 +19,7 @@ const { enforceFailedVideoRetention, retentionBudget, selectRetainedVideos } =
 const { FAILED_VIDEO_BUDGET_BYTES } = await import("./failed-video-retention");
 const { DISK_LOW_BYTES } = await import("./orphan-artifact-sweep");
 const { VIDEOS_DIR } = await import("./storage-paths");
+const { REFUSED_WALKTHROUGH } = await import("./refused-walkthrough");
 
 afterAll(() => {
   fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -32,8 +33,13 @@ function at(iso: string): Date {
   return new Date(iso);
 }
 
-function candidate(name: string, iso: string, sizeBytes: number) {
-  return { videoPath: name, failedAt: at(iso), sizeBytes };
+function candidate(
+  name: string,
+  iso: string,
+  sizeBytes: number,
+  refused = false,
+) {
+  return { videoPath: name, failedAt: at(iso), sizeBytes, refused };
 }
 
 describe("selectRetainedVideos", () => {
@@ -151,6 +157,81 @@ describe("selectRetainedVideos", () => {
   it("keeps nothing when there is nothing to keep", () => {
     expect(selectRetainedVideos([], 0)).toEqual([]);
   });
+
+  /**
+   * A REFUSED WALKTHROUGH IS NEVER RETAINED, however new it is.
+   *
+   * The provider read those exact bytes and said no, so the retry control is
+   * already withheld: nothing left in the product will ever open the file
+   * again. Holding it puts a walkthrough nobody can act on at the front of an
+   * eviction rank ordered newest first, where it displaces the ones somebody
+   * still can.
+   */
+  it("never retains a refused walkthrough, even the newest one", () => {
+    const kept = selectRetainedVideos(
+      [
+        candidate("/refused", "2026-08-29T11:00:00Z", 100 * MB, true),
+        candidate("/retryable", "2026-08-29T09:00:00Z", 100 * MB),
+      ],
+      1000 * MB,
+    );
+
+    expect(kept).toEqual(["/retryable"]);
+  });
+
+  /**
+   * AND IT SPENDS NOTHING, which the case above cannot tell apart from a
+   * refusal dropped at the push.
+   *
+   * TWO RETRYABLE FILES BEHIND THE REFUSED ONE, and the count is the point.
+   * With one, a selector that spends the refused file's bytes and then drops
+   * it leaves nothing retained, the zero-budget floor puts the retryable file
+   * back, and this test passes against the very thing it claims to kill.
+   * Measured. With two, the over-spend evicts the second, the floor never
+   * fires, and the arithmetic is what the assertion reads.
+   */
+  it("does not let a refused walkthrough evict a retryable one", () => {
+    const kept = selectRetainedVideos(
+      [
+        candidate("/refused", "2026-08-29T12:00:00Z", 400 * MB, true),
+        candidate("/newer", "2026-08-29T11:00:00Z", 400 * MB),
+        candidate("/older", "2026-08-29T10:00:00Z", 400 * MB),
+      ],
+      800 * MB,
+    );
+
+    expect(kept).toEqual(["/newer", "/older"]);
+  });
+
+  /**
+   * THE FLOOR PICKS THE NEWEST RETRYABLE, not the head of the ordering with
+   * the refusal rule bolted on afterwards.
+   *
+   * At a budget of zero the floor is the only thing keeping anything at all,
+   * so a floor reaching for `ordered[0]` hands back the one file nobody can
+   * use and deletes the one somebody is pressing Retry on right now.
+   */
+  it("falls back to the newest retryable failure when the budget is zero", () => {
+    expect(
+      selectRetainedVideos(
+        [
+          candidate("/refused", "2026-08-29T11:00:00Z", 500 * MB, true),
+          candidate("/retryable", "2026-08-29T09:00:00Z", 500 * MB),
+        ],
+        0,
+      ),
+    ).toEqual(["/retryable"]);
+  });
+
+  /** And with nothing retryable to floor to, the floor keeps nothing. */
+  it("keeps nothing at a budget of zero when every failure is refused", () => {
+    expect(
+      selectRetainedVideos(
+        [candidate("/refused", "2026-08-29T11:00:00Z", 500 * MB, true)],
+        0,
+      ),
+    ).toEqual([]);
+  });
 });
 
 describe("retentionBudget", () => {
@@ -206,7 +287,7 @@ describe("the statement retention judges rows with", () => {
     );
 
     expect(text).toBe(
-      'select "video_path", "updated_at" from "report_jobs" where "report_jobs"."status" = $1 order by "report_jobs"."updated_at" desc',
+      'select "video_path", "updated_at", "error" from "report_jobs" where "report_jobs"."status" = $1 order by "report_jobs"."updated_at" desc',
     );
     expect(params).toEqual(["failed"]);
   });
@@ -234,8 +315,16 @@ describe("enforceFailedVideoRetention", () => {
 
     const outcome = await enforceFailedVideoRetention({
       readFailedVideos: async () => [
-        { videoPath: newest, failedAt: at("2026-08-29T11:00:00Z") },
-        { videoPath: oldest, failedAt: at("2026-08-29T09:00:00Z") },
+        {
+          videoPath: newest,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
+        {
+          videoPath: oldest,
+          failedAt: at("2026-08-29T09:00:00Z"),
+          error: null,
+        },
       ],
       // Chosen so the budget lands at 1000 bytes: 1200 of failed walkthroughs
       // plus this much free, less the reserve. One 600 byte file fits and the
@@ -266,7 +355,11 @@ describe("enforceFailedVideoRetention", () => {
 
     const outcome = await enforceFailedVideoRetention({
       readFailedVideos: async () => [
-        { videoPath: outside, failedAt: at("2026-08-29T11:00:00Z") },
+        {
+          videoPath: outside,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
       ],
       freeBytes: async () => 0,
       log: { warn, info: vi.fn() },
@@ -306,7 +399,11 @@ describe("enforceFailedVideoRetention", () => {
 
     const outcome = await enforceFailedVideoRetention({
       readFailedVideos: async () => [
-        { videoPath: throughLink, failedAt: at("2026-08-29T11:00:00Z") },
+        {
+          videoPath: throughLink,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
       ],
       freeBytes: async () => 0,
       log: { warn, info: vi.fn() },
@@ -350,6 +447,7 @@ describe("enforceFailedVideoRetention", () => {
         {
           videoPath: path.join(VIDEOS_DIR, "never-existed.mov"),
           failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
         },
       ],
       freeBytes: async () => DISK_LOW_BYTES,
@@ -377,7 +475,11 @@ describe("enforceFailedVideoRetention", () => {
 
     const outcome = await enforceFailedVideoRetention({
       readFailedVideos: async () => [
-        { videoPath: unreadable, failedAt: at("2026-08-29T11:00:00Z") },
+        {
+          videoPath: unreadable,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
       ],
       statBytes: async () => ({
         kind: "unreadable" as const,
@@ -411,7 +513,11 @@ describe("enforceFailedVideoRetention", () => {
 
     const outcome = await enforceFailedVideoRetention({
       readFailedVideos: async () => [
-        { videoPath: outside, failedAt: at("2026-08-29T11:00:00Z") },
+        {
+          videoPath: outside,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
       ],
       freeBytes: async () => 0,
       log: { warn: vi.fn(), info: vi.fn() },
@@ -441,8 +547,12 @@ describe("enforceFailedVideoRetention", () => {
 
     const outcome = await withBlindDisk({
       readFailedVideos: async () => [
-        { videoPath: first, failedAt: at("2026-08-29T11:00:00Z") },
-        { videoPath: second, failedAt: at("2026-08-29T09:00:00Z") },
+        { videoPath: first, failedAt: at("2026-08-29T11:00:00Z"), error: null },
+        {
+          videoPath: second,
+          failedAt: at("2026-08-29T09:00:00Z"),
+          error: null,
+        },
       ],
       log: { warn: vi.fn(), info: vi.fn() },
     });
@@ -470,8 +580,16 @@ describe("enforceFailedVideoRetention", () => {
       // other and the stubborn one is the file this pass tries and fails to
       // remove, which is what the assertions below are about.
       readFailedVideos: async () => [
-        { videoPath: stubborn, failedAt: at("2026-08-29T08:00:00Z") },
-        { videoPath: ordinary, failedAt: at("2026-08-29T09:00:00Z") },
+        {
+          videoPath: stubborn,
+          failedAt: at("2026-08-29T08:00:00Z"),
+          error: null,
+        },
+        {
+          videoPath: ordinary,
+          failedAt: at("2026-08-29T09:00:00Z"),
+          error: null,
+        },
       ],
       unlink: async (p) => {
         if (p === stubborn) throw new Error("EBUSY");
@@ -493,5 +611,176 @@ describe("enforceFailedVideoRetention", () => {
       expect.stringContaining("could not remove"),
     );
     expect(fs.existsSync(stubborn)).toBe(true);
+  });
+
+  /**
+   * THE BUDGET IS FOR THE WALKTHROUGHS THAT CAN STILL BE RETRIED.
+   *
+   * Three 400 byte failures against a budget of 800. Ordered newest first with
+   * no notion of a refusal, the refused one takes half the budget and one of
+   * the two uploads a project manager can still act on is deleted to pay for
+   * it. This is the card's defect, at the level the caller sees it.
+   */
+  it("removes the refused walkthrough rather than a retryable one", async () => {
+    const refused = video("refused.mov", 400);
+    const newer = video("newer.mov", 400);
+    const older = video("older.mov", 400);
+    const warn = vi.fn();
+    const info = vi.fn();
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+        {
+          videoPath: newer,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: "Something went wrong while building this report.",
+        },
+        { videoPath: older, failedAt: at("2026-08-29T10:00:00Z"), error: null },
+      ],
+      // 1200 bytes of failed walkthroughs plus this much free, less the
+      // reserve, is a budget of 800. The refused file's bytes stay in that sum
+      // deliberately: this pass is about to free them, so excluding them would
+      // shrink the budget and evict a retryable file for space that is coming.
+      freeBytes: async () => DISK_LOW_BYTES - 400,
+      log: { warn, info },
+    });
+
+    expect(outcome.removed).toBe(1);
+    expect(outcome.removedRefused).toBe(1);
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ videoPath: refused, refused: true }),
+      expect.stringContaining("removed a failed job's walkthrough"),
+    );
+    expect(fs.existsSync(refused)).toBe(false);
+    expect(fs.existsSync(newer)).toBe(true);
+    expect(fs.existsSync(older)).toBe(true);
+    // The summary line says which rule removed the file. The single line this
+    // replaces named the budget for every removal, so an operator reading it
+    // saw a disk-pressure eviction where a refusal had been cleared up.
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ removedRefused: 1 }),
+      expect.stringContaining("cannot be retried"),
+    );
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("past the retention budget"),
+    );
+  });
+
+  /**
+   * BOTH KINDS OF REMOVAL IN ONE PASS, which is the only shape that pins
+   * either counter.
+   *
+   * Every other case here removes files of a single kind, so `removed` and
+   * `removedRefused` are equal and a counter that ignores `refused` entirely
+   * survives. So does a budget line that reports the total instead of its own
+   * share, which is the false attribution the split exists to remove.
+   *
+   * THE TWO COUNTS ARE UNEQUAL, two against one, and that is not spare
+   * fixture. With one of each, a budget line reporting `removedRefused` is
+   * arithmetically identical to one reporting the budget's own share, so it
+   * would say zero budget removals for a pure eviction and nothing here would
+   * notice. Measured.
+   */
+  it("counts and reports the two kinds of removal separately", async () => {
+    const refused = video("mixed-refused.mov", 400);
+    const newest = video("mixed-newest.mov", 400);
+    const newer = video("mixed-newer.mov", 400);
+    const older = video("mixed-older.mov", 400);
+    const warn = vi.fn();
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+        {
+          videoPath: newest,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
+        { videoPath: newer, failedAt: at("2026-08-29T10:00:00Z"), error: null },
+        { videoPath: older, failedAt: at("2026-08-29T09:00:00Z"), error: null },
+      ],
+      // A budget of 400: one retryable file fits, the other two are evicted for
+      // space, and the refused one goes by the rule rather than the arithmetic.
+      freeBytes: async () => DISK_LOW_BYTES - 1200,
+      log: { warn, info: vi.fn() },
+    });
+
+    expect(outcome.removed).toBe(3);
+    expect(outcome.removedRefused).toBe(1);
+    expect(fs.existsSync(refused)).toBe(false);
+    expect(fs.existsSync(newest)).toBe(true);
+    expect(fs.existsSync(newer)).toBe(false);
+    expect(fs.existsSync(older)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ removedRefused: 1 }),
+      expect.stringContaining("cannot be retried"),
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ removedForBudget: 2 }),
+      expect.stringContaining("past the retention budget"),
+    );
+  });
+
+  /**
+   * PROTECTION OUTRANKS THE REFUSAL RULE, and it has to be asserted on the
+   * keep set rather than on the absence of an unlink.
+   *
+   * A row this pass could not measure is a row it did not judge, and omission
+   * from `retained` is a delete order the video sweep carries out seconds
+   * later. `removed` staying at zero describes the `gone` branch just as well,
+   * so it proves nothing on its own.
+   */
+  it("protects a refused walkthrough it could not measure", async () => {
+    const unreadable = video("refused-unreadable.mov", 10);
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: unreadable,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+      ],
+      statBytes: async () => ({
+        kind: "unreadable" as const,
+        err: new Error("EMFILE"),
+      }),
+      freeBytes: async () => 0,
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(outcome.retained.has(unreadable)).toBe(true);
+    expect(fs.existsSync(unreadable)).toBe(true);
+  });
+
+  /** The same where containment answers first: unjudged beats refused. */
+  it("protects a refused walkthrough whose path it will not judge", async () => {
+    const outside = path.join(tempRoot, "refused-foreign.mov");
+    fs.writeFileSync(outside, "x");
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: outside,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+      ],
+      freeBytes: async () => 0,
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(outcome.retained.has(outside)).toBe(true);
+    expect(fs.existsSync(outside)).toBe(true);
   });
 });
