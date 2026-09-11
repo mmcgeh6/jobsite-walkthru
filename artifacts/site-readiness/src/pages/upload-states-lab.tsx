@@ -125,7 +125,7 @@ export default function UploadStatesLab() {
 
         <section data-lab="stopped">
           <p className="text-base font-semibold">
-            Upload stopped. Your video is still attached.
+            Upload stopped. The video is still attached.
           </p>
         </section>
 

@@ -1,11 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, act, waitFor } from "@testing-library/react";
 import { UploadLifecycle, getWakeLockHeld } from "./upload-lifecycle";
-import {
-  beginUpload,
-  settleUpload,
-  clearUploadActivity,
-} from "@/lib/upload-activity";
+import { beginUpload, settleUpload } from "@/lib/upload-activity";
 
 const started = (uploadId = 1) => ({
   uploadId,
@@ -144,13 +140,6 @@ describe("the confirmation before leaving the page", () => {
     act(() => beginUpload(started()));
     render(<UploadLifecycle />);
     expect(unloadIsGuarded()).toBe(true);
-  });
-
-  it("stops asking when a sign out drops the upload record", () => {
-    render(<UploadLifecycle />);
-    act(() => beginUpload(started()));
-    act(() => clearUploadActivity());
-    expect(unloadIsGuarded()).toBe(false);
   });
 });
 

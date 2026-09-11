@@ -1,16 +1,17 @@
 import { describe, it, expect, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
 import {
   acknowledgeUploadOutcome,
   nextUploadId,
   beginUpload,
-  clearUploadActivity,
-  clearUploadActivityExcept,
   clearReceiptDoubt,
-  getReceiptDoubtOwner,
+  getReceiptDoubtOwners,
   getUploadActivity,
   isUploadInFlight,
   settleUpload,
   subscribeToUploadActivity,
+  useReceiptDoubt,
+  useUploadActivity,
 } from "./upload-activity";
 
 const started = (over: Partial<Parameters<typeof beginUpload>[0]> = {}) => ({
@@ -119,25 +120,6 @@ describe("acknowledging an outcome", () => {
   });
 });
 
-describe("signing out", () => {
-  it("drops a settled outcome, so the next person never reads it", () => {
-    // A walkthrough that settles after a sign out still runs its hook-level
-    // callbacks, and this store is invisible to both `queryClient.clear()` and
-    // the sessionStorage draft sweep. Without this the previous person's
-    // outcome, and the jobsite it names, greets whoever signs in next.
-    beginUpload(started());
-    settleUpload(1, { kind: "failed" });
-    clearUploadActivity();
-    expect(getUploadActivity().status).toBe("idle");
-  });
-
-  it("drops a record that is still uploading", () => {
-    beginUpload(started());
-    clearUploadActivity();
-    expect(isUploadInFlight()).toBe(false);
-  });
-});
-
 describe("subscribers", () => {
   it("hears every transition, and stops hearing after unsubscribing", () => {
     const listener = vi.fn();
@@ -176,13 +158,13 @@ describe("the doubt a receipt-unknown leaves", () => {
     acknowledgeUploadOutcome();
 
     expect(getUploadActivity().status).toBe("idle");
-    expect(getReceiptDoubtOwner()).toBe(7);
+    expect([...getReceiptDoubtOwners()]).toEqual([7]);
   });
 
   it("is recorded for an outcome no screen was mounted to see", () => {
     beginUpload(started({ ownerId: 7 }));
     settleUpload(1, { kind: "receipt-unknown" });
-    expect(getReceiptDoubtOwner()).toBe(7);
+    expect([...getReceiptDoubtOwners()]).toEqual([7]);
   });
 
   it("is not recorded for an outcome that answers the question", () => {
@@ -195,7 +177,7 @@ describe("the doubt a receipt-unknown leaves", () => {
       jobId: 9,
       status: "queued",
     });
-    expect(getReceiptDoubtOwner()).toBeNull();
+    expect([...getReceiptDoubtOwners()]).toEqual([]);
   });
 
   it("is cleared only for the person who was owed the answer", () => {
@@ -206,60 +188,94 @@ describe("the doubt a receipt-unknown leaves", () => {
     settleUpload(1, { kind: "receipt-unknown" });
 
     clearReceiptDoubt(9);
-    expect(getReceiptDoubtOwner()).toBe(7);
+    expect([...getReceiptDoubtOwners()]).toEqual([7]);
 
     clearReceiptDoubt(7);
-    expect(getReceiptDoubtOwner()).toBeNull();
+    expect([...getReceiptDoubtOwners()]).toEqual([]);
   });
 });
 
-describe("the owner-aware sweep for a tab that changed hands", () => {
-  it("drops a record belonging to somebody else", () => {
-    beginUpload(started({ ownerId: 7 }));
-    clearUploadActivityExcept(9);
-    expect(getUploadActivity().status).toBe("idle");
-  });
-
-  it("takes the previous holder's DOUBT even though the record is idle", () => {
-    // THE PATH THE GUARD BELOW CANNOT SEE, and the reason the doubt is swept on
-    // its own terms. The doubt outlives the record by design, so an idle store
-    // is exactly the state a previous holder's doubt is still sitting in. An
-    // early return on `idle` hands it to whoever signs in next, and their
-    // dashboard offers "Send It Again" for a walkthrough that was never theirs.
-    beginUpload(started({ ownerId: 7 }));
+describe("the doubt two people can be owed at once", () => {
+  it("keeps one person's, when the other's is answered", () => {
+    // ONE SLOT IS NOT ENOUGH, and a shared jobsite phone reaches the second
+    // one on an ordinary afternoon: one walkthrough's answer is lost, the next
+    // person signs in and theirs is lost too. Held in a single slot the second
+    // overwrites the first, so the first person comes back to a one-tap
+    // Generate over a walkthrough the server may already hold.
+    beginUpload(started({ uploadId: 1, ownerId: 7 }));
     settleUpload(1, { kind: "receipt-unknown" });
     acknowledgeUploadOutcome();
-    expect(getUploadActivity().status).toBe("idle");
+    beginUpload(started({ uploadId: 2, ownerId: 9 }));
+    settleUpload(2, { kind: "receipt-unknown" });
 
-    clearUploadActivityExcept(9);
-    expect(getReceiptDoubtOwner()).toBeNull();
+    expect(getReceiptDoubtOwners().has(7)).toBe(true);
+    expect(getReceiptDoubtOwners().has(9)).toBe(true);
+
+    clearReceiptDoubt(9);
+    expect(getReceiptDoubtOwners().has(7)).toBe(true);
+    expect(getReceiptDoubtOwners().has(9)).toBe(false);
   });
 
-  it("KEEPS the confirmed person's own doubt, which is the control", () => {
-    // Without this the fix could be "clear it unconditionally", and a session
-    // expiring while the same person signs back in would lose the warning about
-    // the walkthrough they are still waiting on.
+  it("hands out a new snapshot each time, which useSyncExternalStore needs", () => {
+    // The set is REPLACED rather than mutated. Mutated in place, the snapshot
+    // is the same reference before and after, and a subscriber re-reading it
+    // sees no change: the warning above Generate never appears.
+    const before = getReceiptDoubtOwners();
     beginUpload(started({ ownerId: 7 }));
     settleUpload(1, { kind: "receipt-unknown" });
-    acknowledgeUploadOutcome();
-
-    clearUploadActivityExcept(7);
-    expect(getReceiptDoubtOwner()).toBe(7);
+    expect(getReceiptDoubtOwners()).not.toBe(before);
   });
+});
 
-  it("KEEPS the confirmed person's own record", () => {
-    // A session expiring and the same person signing back in must not lose the
-    // upload they are watching. This is also why the sweep asks who the record
-    // belongs to rather than who held the tab: a 401 sets the remembered holder
-    // to null before the next sign in, so a "did somebody else hold this tab"
-    // guard is disarmed by exactly the sequence it was written for.
+describe("the owner filter, which is what the next person is protected by", () => {
+  it("answers idle for a record belonging to somebody else", () => {
     beginUpload(started({ ownerId: 7 }));
-    clearUploadActivityExcept(7);
-    expect(isUploadInFlight()).toBe(true);
+    const { result } = renderHook(() => useUploadActivity(9));
+    expect(result.current.status).toBe("idle");
   });
 
-  it("does nothing when there is no record", () => {
-    clearUploadActivityExcept(7);
-    expect(getUploadActivity().status).toBe("idle");
+  it("answers the record to the person it belongs to, which is the control", () => {
+    beginUpload(started({ ownerId: 7 }));
+    const { result } = renderHook(() => useUploadActivity(7));
+    expect(result.current.status).toBe("uploading");
+  });
+
+  it("keeps a record whose owner is not the person holding the phone", () => {
+    // THE RECORD IS NOT SWEPT ON A HANDOVER, and that is the whole of what
+    // makes the answer findable again. A sweep runs on every confirmed
+    // session, including the ordinary background probe, so a record retired
+    // there is retired one probe after it settles and its owner is left with
+    // nothing when they sign back in.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    expect(getUploadActivity().status).toBe("settled");
+    expect(renderHook(() => useUploadActivity(9)).result.current.status).toBe(
+      "idle",
+    );
+    expect(renderHook(() => useUploadActivity(7)).result.current.status).toBe(
+      "settled",
+    );
+  });
+
+  it("does not tell the next person somebody else is owed a receipt", () => {
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    expect(renderHook(() => useReceiptDoubt(9)).result.current).toBe(false);
+    expect(renderHook(() => useReceiptDoubt(7)).result.current).toBe(true);
+  });
+
+  it("goes away for a subscriber, not only for the getter", () => {
+    // The set is REPLACED on the way out as well as on the way in. Deleted in
+    // place, the snapshot is the same reference before and after and
+    // `useSyncExternalStore` reports no change, so the warning above Generate
+    // stays on screen after the server has answered.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    const { result } = renderHook(() => useReceiptDoubt(7));
+    expect(result.current).toBe(true);
+
+    act(() => clearReceiptDoubt(7));
+
+    expect(result.current).toBe(false);
   });
 });

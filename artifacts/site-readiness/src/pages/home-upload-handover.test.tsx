@@ -19,7 +19,12 @@ import {
   noteSessionConfirmed,
   resetSessionSignals,
 } from "@/lib/auth";
-import { beginUpload, settleUpload } from "@/lib/upload-activity";
+import {
+  beginUpload,
+  getReceiptDoubtOwners,
+  getUploadActivity,
+  settleUpload,
+} from "@/lib/upload-activity";
 import { useToast } from "@/hooks/use-toast";
 import { MAX_WALKTHROUGH_BYTES } from "@workspace/video-upload";
 
@@ -53,9 +58,19 @@ const OTHER_USER = {
  */
 let currentPerson: { id: number; email: string; name: string } = TEST_USER;
 
+/**
+ * What `/api/jobs` answers, per person, because the route is caller scoped.
+ *
+ * A constant would make the Uploads assertions below vacuous: the leak they
+ * are about is one person's rows being painted for the next, and a stub that
+ * answers the same rows to everybody paints them for the right reason.
+ */
+let jobsByPerson: Record<number, unknown[]> = {};
+
 function stubAll(): FetchStub {
   return stubFetch((url) => {
-    if (url.startsWith("/api/jobs")) return jsonResponse([]);
+    if (url.startsWith("/api/jobs"))
+      return jsonResponse(jobsByPerson[currentPerson.id] ?? []);
     if (url.startsWith("/api/auth/me"))
       return jsonResponse({ user: currentPerson });
     if (url.startsWith("/api/projects"))
@@ -146,6 +161,7 @@ async function handOverTo(
 
 beforeEach(() => {
   currentPerson = TEST_USER;
+  jobsByPerson = {};
   resetSessionSignals();
   // The toast store is MODULE state, so a toast raised by an earlier test in
   // this file is still queued when the next one mounts a Toaster. Without this
@@ -389,7 +405,11 @@ describe("the block over somebody else's submission", () => {
     await pick(user, "hillside.mp4", /Hillside Steel/i);
 
     await handOverTo(queryClient, TEST_USER);
-    expect(screen.getByText("hillside.mp4")).toBeTruthy();
+    // Still attached, still not named. Hiding the name is what the block is
+    // for; clearing the file would take the Remove File the block points at
+    // down with it.
+    expect(screen.getByTestId("foreign-video")).toBeTruthy();
+    expect(screen.queryByText("hillside.mp4")).toBeNull();
     expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
   });
 
@@ -466,7 +486,10 @@ describe("the block over somebody else's submission", () => {
     });
     await user.upload(fileInput(), huge);
     expect(await screen.findByTestId("oversized-refusal")).toBeTruthy();
-    expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
+    // The video is still ATTACHED, which is what the block is about, and it is
+    // still not named: the newcomer is told there is one and whose it is not.
+    expect(screen.getByTestId("foreign-video")).toBeTruthy();
+    expect(screen.queryByText("walkthrough.mp4")).toBeNull();
     expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
   });
 });
@@ -578,5 +601,310 @@ describe("a Stop the newcomer presses themselves", () => {
 
     await handOverTo(queryClient, TEST_USER);
     expect(await screen.findByTestId("upload-failure")).toBeTruthy();
+  });
+});
+
+/** The jobsite the picker is currently showing, or "". */
+const pickerLabel = () =>
+  document.querySelector("#project-picker")?.textContent ?? "";
+
+const oversizedFile = (name: string) => {
+  const huge = new File(["x"], name, { type: "video/mp4" });
+  Object.defineProperty(huge, "size", {
+    value: MAX_WALKTHROUGH_BYTES + 1,
+    configurable: true,
+  });
+  return huge;
+};
+
+const queuedJob = (id: number, projectName: string) => ({
+  id,
+  status: "queued",
+  stage: "analyzing",
+  project_name: projectName,
+  report_id: null,
+  error: null,
+  created_at: "2026-09-01T00:00:00",
+  updated_at: "2026-09-01T00:00:00",
+});
+
+describe("a transfer still on the wire when the phone changes hands", () => {
+  it("says a walkthrough is uploading and nothing about whose", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    act(() => request.uploadProgress(32, 64));
+    expect(await screen.findByText(/uploading… 50%/i)).toBeTruthy();
+
+    await handOverTo(queryClient, OTHER_USER);
+
+    expect(screen.getByTestId("detached-upload-in-flight")).toBeTruthy();
+    expect(screen.queryByText(/uploading… 50%/i)).toBeNull();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText("walkthrough.mp4")).toBeNull();
+    expect(pickerLabel()).not.toMatch(/Cypress Wood/i);
+    // STOP IS STILL OFFERED, and it says nothing about whose walkthrough it
+    // is. The tab is busy, this mount holds the controller, and the press
+    // really does abort; the block above it is what a fence would leave
+    // behind, a control that acts in silence.
+    expect(screen.getByRole("button", { name: /stop upload/i })).toBeTruthy();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+
+    // THE POSITIVE CONTROL. Every assertion above is an absence, and this
+    // screen renders without `RequireAuth`, so a tree that simply stopped
+    // painting would satisfy all of them.
+    await handOverTo(queryClient, TEST_USER);
+    expect(screen.getByText(/uploading… 50%/i)).toBeTruthy();
+    expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
+    expect(pickerLabel()).toMatch(/Cypress Wood/i);
+  });
+
+  it("still says it after the newcomer leaves the page and comes back", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient, rerenderWithClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    await firstRequest(xhr);
+    await handOverTo(queryClient, OTHER_USER);
+
+    // How To and back, mid-transfer. The hook is fresh and idle on the second
+    // mount while the body is still going out, so nothing the hook knows can
+    // answer this: the record in the store is the only thing that can.
+    rerenderWithClient(<div />);
+    rerenderWithClient(<Home />);
+
+    expect(await screen.findByTestId("detached-upload-in-flight")).toBeTruthy();
+    expect(
+      screen.getByText(/a walkthrough is still uploading. wait for it/i),
+    ).toBeTruthy();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("a size refusal raised by the previous person", () => {
+  it("is not painted for the newcomer, and is there again for its owner", async () => {
+    stubAll();
+    stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await signedInAnchor();
+    await user.upload(fileInput(), oversizedFile("four-minutes.mov"));
+    expect(await screen.findByTestId("oversized-refusal")).toBeTruthy();
+
+    await handOverTo(queryClient, OTHER_USER);
+    expect(screen.queryByTestId("oversized-refusal")).toBeNull();
+    expect(screen.queryByText("four-minutes.mov")).toBeNull();
+
+    await handOverTo(queryClient, TEST_USER);
+    expect(await screen.findByTestId("oversized-refusal")).toBeTruthy();
+    expect(screen.getByText("four-minutes.mov")).toBeTruthy();
+  });
+});
+
+describe("the Uploads list on a tab that changed hands", () => {
+  it("paints none of the previous person's rows for the newcomer", async () => {
+    jobsByPerson = {
+      [TEST_USER.id]: [queuedJob(11, "Perry's - Cypress Wood")],
+      [OTHER_USER.id]: [],
+    };
+    stubAll();
+    stubXhr();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    expect(await screen.findByText("Perry's - Cypress Wood")).toBeTruthy();
+
+    await handOverTo(queryClient, OTHER_USER);
+    expect(screen.queryByText("Perry's - Cypress Wood")).toBeNull();
+
+    await handOverTo(queryClient, TEST_USER);
+    expect(await screen.findByText("Perry's - Cypress Wood")).toBeTruthy();
+  });
+});
+
+describe("an outcome that settles while the tab belongs to somebody else", () => {
+  it("is still waiting for the person who sent it when they come back", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient, rerenderWithClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    await handOverTo(queryClient, OTHER_USER);
+
+    // UNMOUNTED BETWEEN THE SETTLE AND THE RETURN, which is what makes this
+    // about the store rather than about the hook. With the screen mounted the
+    // statement below resolves off `upload.state`, which would be green
+    // whether or not the store had kept anything.
+    rerenderWithClient(<div />);
+    request.uploadComplete();
+    request.failTransport();
+    await waitFor(() => expect(getUploadActivity().status).toBe("settled"));
+
+    await handOverTo(queryClient, TEST_USER);
+    rerenderWithClient(<Home />);
+    expect(
+      await screen.findByTestId("detached-upload-outcome"),
+    ).toHaveTextContent(/did not hear back/i);
+    expect(getReceiptDoubtOwners().has(TEST_USER.id)).toBe(true);
+  });
+});
+
+describe("the report-ready announcement on a tab that changed hands", () => {
+  it("is not made to the newcomer about the previous person's job", async () => {
+    // A job leaving the list is the only signal that it finished, and the list
+    // is now per person, so a handover answers with an empty one before the
+    // newcomer's own arrives. Read against the previous person's jobs that is
+    // every one of them finishing at once.
+    jobsByPerson = {
+      [TEST_USER.id]: [queuedJob(11, "Perry's - Cypress Wood")],
+      [OTHER_USER.id]: [],
+    };
+    stubAll();
+    stubXhr();
+    const { queryClient } = renderSignedIn(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+
+    expect(await screen.findByText("Perry's - Cypress Wood")).toBeTruthy();
+
+    await handOverTo(queryClient, OTHER_USER);
+
+    expect(screen.queryByText(/report ready/i)).toBeNull();
+    expect(screen.queryByText(/top of the reports list/i)).toBeNull();
+  });
+});
+
+describe("what the newcomer is told about a walkthrough they stopped", () => {
+  it("does not call somebody else's video theirs", async () => {
+    // Stop is deliberately offered to whoever is holding the phone, so the
+    // press earns its own answer and the settled statement renders unfenced.
+    // The sentence it rendered claimed the video: two elements above, the
+    // dropzone was telling the same person the video is somebody else's.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(3000, 10000);
+
+    await handOverTo(queryClient, OTHER_USER);
+    await user.click(screen.getByRole("button", { name: /stop upload/i }));
+
+    expect(screen.getByTestId("foreign-video")).toBeTruthy();
+    const stopped = await screen.findByTestId("upload-stopped");
+    expect(stopped.textContent).not.toMatch(/your video/i);
+    expect(
+      document.querySelector('[aria-live="polite"]'),
+    ).not.toHaveTextContent(/your video/i);
+  });
+});
+
+describe("Try again, on a screen whose jobsite the next person replaced", () => {
+  it("says why it cannot send rather than doing nothing", async () => {
+    // The jobsite is hidden from whoever did not pick it, so the person who
+    // comes back to their own failure panel has a Try again over no jobsite.
+    // A control that answers a press with silence is the defect this screen
+    // guards against everywhere else it offers one.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    (await firstRequest(xhr)).failTransport();
+    await screen.findByRole("button", { name: /try again/i });
+
+    await handOverTo(queryClient, OTHER_USER);
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: /Hillside/i }));
+
+    await handOverTo(queryClient, TEST_USER);
+    await user.click(await screen.findByRole("button", { name: /try again/i }));
+
+    expect(generateButton()).toHaveFocus();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText(/pick a project/i)).toBeTruthy();
+  });
+});
+
+describe("the report-ready announcement, for whoever the job belongs to", () => {
+  it("is still made to the newcomer about their own job", async () => {
+    // THE POSITIVE CONTROL for the reset above, and it has to be the NEWCOMER's
+    // own job: a reset that fires but never advances what it tracks takes the
+    // early return on every render from then on, so the person now holding the
+    // phone is never told their own report is ready and every absence assertion
+    // in this file still passes.
+    jobsByPerson = {
+      [TEST_USER.id]: [queuedJob(11, "Perry's - Cypress Wood")],
+      [OTHER_USER.id]: [queuedJob(12, "Hillside Steel")],
+    };
+    stubAll();
+    stubXhr();
+    const { queryClient } = renderSignedIn(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+
+    expect(await screen.findByText("Perry's - Cypress Wood")).toBeTruthy();
+    await handOverTo(queryClient, OTHER_USER);
+    expect(await screen.findByText("Hillside Steel")).toBeTruthy();
+
+    jobsByPerson[OTHER_USER.id] = [];
+    // Flushed rather than polled for. The announcement is dispatched inside the
+    // effect that reads the new list, so there is nothing to wait for once the
+    // refetch has committed, and a polling matcher turns a starved CPU into a
+    // failure about a toast that was never going to be late.
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["/api/jobs"] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(screen.getByText(/report ready/i)).toBeTruthy();
+  });
+});
+
+describe("a jobsite the previous person was still typing", () => {
+  it("is not left in the field for the next person", async () => {
+    // The picker holds its own draft while it is in create mode and paints
+    // that rather than the value it is given, so deriving the selection away
+    // from the newcomer left the name the previous person typed sitting in an
+    // input they can see, over a Generate refusing for no visible reason.
+    stubAll();
+    stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await signedInAnchor();
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(
+      await screen.findByRole("button", { name: /new project/i }),
+    );
+    await user.type(
+      await screen.findByLabelText(/new project name/i),
+      "Whitfield Steel Bldg 3",
+    );
+
+    await handOverTo(queryClient, OTHER_USER);
+
+    expect(screen.queryByDisplayValue("Whitfield Steel Bldg 3")).toBeNull();
   });
 });

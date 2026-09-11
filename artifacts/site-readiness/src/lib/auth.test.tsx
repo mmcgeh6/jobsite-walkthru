@@ -16,6 +16,7 @@ import {
   resetSessionSignals,
   sessionDidEnd,
   takeReturnTarget,
+  useViewerId,
 } from "@/lib/auth";
 import { draftKey, hasDraft } from "@/lib/draft-stash";
 import { queryClient as appQueryClient } from "@/App";
@@ -1161,5 +1162,46 @@ describe("what may be stored as a return target", () => {
     rememberReturnTarget("/reports/47");
     resetSessionSignals();
     expect(hasReturnTarget()).toBe(false);
+  });
+});
+
+describe("who this tab belongs to, as every per-person cache key asks it", () => {
+  beforeEach(resetSessionSignals);
+
+  /** The value itself, painted, because the question is what a render sees. */
+  function ViewerIdProbe() {
+    return <span data-testid="viewer-id">{String(useViewerId())}</span>;
+  }
+
+  it("answers the confirmed person before the render reports them", async () => {
+    // THE ONE WINDOW THIS EXISTS FOR. React Query updates its observer before
+    // it notifies React, and `noteSessionConfirmed` runs synchronously from the
+    // cache's own success handler, so the rendered session still names the
+    // previous person while the request goes out on the newcomer's cookie.
+    // Asked from the render alone, the uploads list is cached, and the upload
+    // owner fenced, under somebody who is no longer here.
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: USER });
+    noteSessionConfirmed(USER.id + 1);
+
+    renderWithClient(<ViewerIdProbe />, queryClient);
+
+    expect(await screen.findByTestId("viewer-id")).toHaveTextContent(
+      String(USER.id + 1),
+    );
+  });
+
+  it("falls back to the rendered session before any probe has confirmed", async () => {
+    // The control. Without it the assertion above is satisfied by reading the
+    // module and nothing else, which answers null on a first paint and would
+    // cache the list under a key no person owns.
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: USER });
+
+    renderWithClient(<ViewerIdProbe />, queryClient);
+
+    expect(await screen.findByTestId("viewer-id")).toHaveTextContent(
+      String(USER.id),
+    );
   });
 });

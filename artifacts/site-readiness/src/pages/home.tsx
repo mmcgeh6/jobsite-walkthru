@@ -21,10 +21,12 @@ import { UploadFailurePanel } from "@/components/upload-failure-panel";
 import { useWalkthroughUpload } from "@/lib/use-walkthrough-upload";
 import {
   acknowledgeUploadOutcome,
+  useForeignUploadInFlight,
   useUploadActivity,
   useReceiptDoubt,
   type SettledOutcome,
 } from "@/lib/upload-activity";
+import { refreshReportJobs, reportJobsQueryKey } from "@/lib/report-jobs";
 import {
   getWakeLockHeld,
   subscribeToWakeLockHeld,
@@ -77,7 +79,7 @@ import {
 import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
 import { ManageProjectsSection } from "@/components/manage-projects";
-import { confirmedTabUser, useCurrentUser } from "@/lib/auth";
+import { confirmedTabUser, useCurrentUser, useViewerId } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
 import {
@@ -118,7 +120,18 @@ export function Home() {
    * server sees a fresh key and the general contractor gets a second report.
    */
   const [submissionOwner, setSubmissionOwner] = useState<number | null>(null);
-  const [project, setProject] = useState<ProjectSelection | null>(null);
+  const [pickedProject, setPickedProject] = useState<ProjectSelection | null>(
+    null,
+  );
+  /**
+   * Who picked that jobsite.
+   *
+   * The same tag as `submissionOwner` above and for the same reason: the
+   * picker survives a handover, and a jobsite is half of what the send is
+   * about. Without it the newcomer's own video would go out against a jobsite
+   * chosen by somebody else, which nothing on the screen would have shown them.
+   */
+  const [projectOwner, setProjectOwner] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   // The one refusal on this screen that is NOT a toast, and the asymmetry is
@@ -166,6 +179,23 @@ export function Home() {
   } | null>(null);
 
   /**
+   * Who this tab belongs to, for every question on this screen whose answer has
+   * to match the request the server will see.
+   *
+   * `useViewerId` carries why it is read from the module rather than from the
+   * rendered session, and `handleGenerate` asks again at tap time, because a
+   * tap can land after a confirmation and before any render at all.
+   *
+   * THE UPLOAD STORE HOOKS BELOW READ IT TOO, where they used to read the
+   * rendered session. A sweep in `noteSessionConfirmed` emptied the store in
+   * the same synchronous step that changed the confirmed person, so there was
+   * nothing of the previous person's left for them to select. That sweep is
+   * gone and a record now outlives the handover, so the id they filter on has
+   * to be right in the first render after a confirmation.
+   */
+  const viewer = useViewerId();
+
+  /**
    * The jobs list, read here only to stop this screen claiming a report is
    * building after that report's job has failed.
    *
@@ -182,7 +212,7 @@ export function Home() {
    */
   const { data: jobs = NO_JOBS } = useListReportJobs({
     query: {
-      queryKey: getListReportJobsQueryKey(),
+      queryKey: reportJobsQueryKey(viewer),
       notifyOnChangeProps: ["data"],
     },
   });
@@ -205,10 +235,32 @@ export function Home() {
   // answers anything at all, success or refusal, because at that point the
   // question the key exists to answer has an answer.
   const [refusedForSize, setRefusedForSize] = useState<{
+    ownerId: number | null;
     name: string;
     bytes: number;
     nonce: number;
   } | null>(null);
+  /**
+   * Does this belong to somebody who is no longer the person holding the phone?
+   *
+   * HIDING, NOT CLEARING, which is the rule the statements above already
+   * follow and the difference between this and a sweep on identity change.
+   * Clearing would cost the owner their own recovery: `handleGenerate` returns
+   * early with no file, so the failure panel's Try again becomes a dead
+   * control for a walkthrough they are still owed an answer about. It would
+   * also arm an abort, since picking any video calls `resetUpload`, which
+   * cancels a transfer that is still running.
+   *
+   * What leaks is the NAME of the file and the jobsite, never the file itself,
+   * so hiding is the whole of what is needed.
+   */
+  const notTheViewers = (owner: number | null) =>
+    owner !== null && owner !== viewer;
+  const project = notTheViewers(projectOwner) ? null : pickedProject;
+  const foreignFile = file !== null && notTheViewers(submissionOwner);
+  const foreignRefusal =
+    refusedForSize !== null && notTheViewers(refusedForSize.ownerId);
+
   const refusalPanelRef = useRef<HTMLDivElement>(null);
   const generateButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -247,27 +299,6 @@ export function Home() {
   };
 
   const currentUser = useCurrentUser();
-  /**
-   * Who this tab belongs to, for every question on this screen whose answer has
-   * to match the request the server will see.
-   *
-   * FROM THE MODULE FIRST. `useCurrentUser` is a rendered value and React Query
-   * updates its observer before it notifies React, so between a probe
-   * confirming a new person and the re-render that reports them this screen
-   * would answer with the previous one. Asked in two places with two different
-   * sources, that window let the block read as satisfied while the request went
-   * out under somebody else. `report-editors.tsx` reads the session this way
-   * for the same reason, and `handleGenerate` asks again at tap time, because a
-   * tap can land after a confirmation and before any render at all.
-   *
-   * THE TWO STORE HOOKS BELOW ARE EXEMPT, and asked with the rendered value on
-   * purpose. `noteSessionConfirmed` sweeps the store through
-   * `clearUploadActivityExcept` in the same synchronous step that changes the
-   * confirmed person, so by the first render after it there is nothing of the
-   * previous person's left for either of them to select. Reading the module
-   * there would answer the same question against an already empty store.
-   */
-  const viewer = confirmedTabUser() ?? currentUser?.id ?? null;
   const { data: stats } = useGetReportStats();
   const reportParams = paramsFromFilters(filters, currentUser?.id);
 
@@ -366,7 +397,8 @@ export function Home() {
         duplicate: job.duplicate,
         status: job.status,
       });
-      setProject(null);
+      setPickedProject(null);
+      setProjectOwner(null);
       // Wake the panel immediately instead of waiting for its next poll: it
       // only polls while something is active, and this is what makes
       // something active.
@@ -376,6 +408,21 @@ export function Home() {
     },
   });
   const isUploading = upload.isBusy;
+  /**
+   * Whether the transfer this mount is making still belongs to the person
+   * looking at it.
+   *
+   * What it withholds is the IDENTIFIED half: the percentage, the bar and the
+   * phase sentences, all of which are progress on a walkthrough that is not
+   * this person's. The neutral sentence above the form replaces them.
+   *
+   * STOP AND THE WAKE LOCK LINE STAY, and that is the deliberate half. Both
+   * are about the device rather than about whose walkthrough it is: the tab is
+   * busy, the screen is being held on, and whoever is holding the phone can
+   * end it. `use-walkthrough-upload.ts` already lets a press earn its own
+   * answer for the same reason.
+   */
+  const uploadIsTheirs = !upload.disowned;
 
   /**
    * Did THIS mount start the upload whose outcome is in the store?
@@ -388,7 +435,18 @@ export function Home() {
    */
   const startedHereRef = useRef(false);
 
-  const activity = useUploadActivity(currentUser?.id ?? null);
+  const activity = useUploadActivity(viewer);
+
+  /**
+   * A walkthrough is going out of this tab for somebody who is no longer the
+   * person holding the phone.
+   *
+   * FROM THE STORE RATHER THAN FROM THE HOOK, because the case survives a
+   * remount: the newcomer taps How To and comes back, and the hook is then
+   * fresh and idle while the body is still on the wire. A boolean, so nothing
+   * here can paint the file name or the jobsite it carries.
+   */
+  const foreignInFlight = useForeignUploadInFlight(viewer);
 
   /**
    * An upload this page did not start is still going out.
@@ -435,12 +493,12 @@ export function Home() {
    * back again inside one tab is ordinary, and a PM who comes back to their own
    * screen still finds the statement that was already on it.
    *
-   * WHAT DOES NOT COME BACK is an answer that lands while the tab belongs to
-   * somebody else. The fence in the hook skips `onAccepted` for it, and the
-   * store cannot stand in: `clearUploadActivityExcept` retires the in-flight
-   * record the moment the newcomer is confirmed, so the `settleUpload` that
-   * follows publishes nothing. The report is still built and still listed in
-   * Recent Inspections; it is the sentence on this screen that is lost.
+   * AN ANSWER THAT LANDS WHILE THE TAB BELONGS TO SOMEBODY ELSE COMES BACK
+   * TOO. The fence in the hook skips `onAccepted` for it, so this mount says
+   * nothing at the time, and the store keeps the record for its owner: the
+   * statement is waiting on the screen they left when they sign back in, unless
+   * the next person sent a walkthrough of their own in between, which replaces
+   * the one record the store holds.
    *
    * The same object when it matches, never a fresh literal: the focus effect
    * below keys on this value, and a new identity per render would move focus on
@@ -462,7 +520,7 @@ export function Home() {
   // FROM THE STORE, NOT FROM THIS COMPONENT. The doubt has to survive the very
   // gesture this card exists to permit, and leaving the dashboard unmounts
   // everything held here. See `upload-activity.ts` for the whole argument.
-  const detachedReceiptUnknown = useReceiptDoubt(currentUser?.id ?? null);
+  const detachedReceiptUnknown = useReceiptDoubt(viewer);
   /** Second tap armed for the resend above. Same two-step as the live panel. */
   const [confirmingDetachedResend, setConfirmingDetachedResend] =
     useState(false);
@@ -768,6 +826,10 @@ export function Home() {
         dismiss();
         refusalCount.current += 1;
         setRefusedForSize({
+          // Read from the module for the reason `setSubmissionOwner` below
+          // gives: a pick can land after a probe has confirmed somebody new
+          // and before the render that reports them.
+          ownerId: confirmedTabUser() ?? currentUser?.id ?? null,
           name: candidate.name,
           bytes: candidate.size,
           nonce: refusalCount.current,
@@ -830,6 +892,21 @@ export function Home() {
     refusalPanelRef.current?.scrollIntoView({ block: "nearest" });
   }, [refusedForSize]);
 
+  /**
+   * The jobsite, tagged with whoever chose it.
+   *
+   * Read from the module rather than the render, the same way the video's own
+   * tag is: a pick can land after a probe has confirmed somebody new and
+   * before the render that reports them.
+   */
+  const chooseProject = useCallback(
+    (next: ProjectSelection | null) => {
+      setPickedProject(next);
+      setProjectOwner(confirmedTabUser() ?? currentUser?.id ?? null);
+    },
+    [currentUser?.id],
+  );
+
   const clearSelectedFile = () => {
     // Armed here because Remove File lives inside the chosen-file container
     // and unmounts itself by running this. Focus therefore has nowhere to go.
@@ -879,25 +956,26 @@ export function Home() {
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
   // button with no explanation is the most common way a PM gets stuck on a
   // jobsite with no idea what the app wants from them.
-  const blockedReason = detachedInFlight
-    ? "A walkthrough is still uploading. Wait for it to finish."
-    : // AHEAD OF "add a video", because there IS one and it is the problem.
-      // The dropzone still holds the walkthrough the previous person sent and
-      // the jobsite they picked, and the two things that were guarding it have
-      // just been taken down with their outcome: acceptance is what empties the
-      // dropzone, and the resend confirm is what made a doubtful failure cost
-      // two taps. Sending from here files a second report of their walkthrough
-      // under this account, whose key slot is empty, so the server sees a fresh
-      // key and the general contractor gets it twice.
-      file && submissionOwner !== null && submissionOwner !== viewer
-      ? "Somebody else added this video. Tap Remove File, then choose your own."
-      : !file
-        ? "Add a video to continue."
-        : !project
-          ? "Pick a project, or create one, to continue."
-          : receiptUncertain
-            ? "Check Uploads below first. That walkthrough may already be building."
-            : null;
+  const blockedReason =
+    detachedInFlight || foreignInFlight
+      ? "A walkthrough is still uploading. Wait for it to finish."
+      : // AHEAD OF "add a video", because there IS one and it is the problem.
+        // The dropzone still holds the walkthrough the previous person sent,
+        // and the two things that were guarding it have
+        // just been taken down with their outcome: acceptance is what empties the
+        // dropzone, and the resend confirm is what made a doubtful failure cost
+        // two taps. Sending from here files a second report of their walkthrough
+        // under this account, whose key slot is empty, so the server sees a fresh
+        // key and the general contractor gets it twice.
+        file && submissionOwner !== null && submissionOwner !== viewer
+        ? "Somebody else added this video. Tap Remove File, then choose your own."
+        : !file
+          ? "Add a video to continue."
+          : !project
+            ? "Pick a project, or create one, to continue."
+            : receiptUncertain
+              ? "Check Uploads below first. That walkthrough may already be building."
+              : null;
 
   // The dropzone renders as a real <button> when it is empty and a plain <div>
   // once a file is chosen, rather than as one <div> with an onClick in both
@@ -1000,18 +1078,12 @@ export function Home() {
    * up at the top of the document, mid page, having just used a control. Same
    * defect the Generate button and the dropzone both already guard against.
    */
-  // `invalidateQueries` with `refetchType: "all"`, not `refetchQueries`. The
-  // jobs query has no active observer while the panel below is rendering
-  // nothing, and a refetch of a query nobody is watching resolves immediately
-  // without asking the server. That would answer the one question this call
-  // exists to ask, from a stale cache, on the branch where being wrong costs
-  // the client a duplicate report.
   const refreshJobs = useCallback(() => {
-    queryClient.invalidateQueries({
-      queryKey: getListReportJobsQueryKey(),
-      refetchType: "all",
-    });
-  }, [queryClient]);
+    // The person at PRESS time, like every other identity read in this file: a
+    // tap can land after a probe has confirmed somebody new and before the
+    // render that reports them, and this names the cache entry to refresh.
+    void refreshReportJobs(queryClient, confirmedTabUser() ?? viewer);
+  }, [queryClient, viewer]);
 
   /**
    * The recovery for a file the browser could not read.
@@ -1037,7 +1109,25 @@ export function Home() {
     // page only once the probe has answered with a user. It is in the guard
     // because the upload now carries the owner's id, and a silent no-op is a
     // better failure than starting an upload nobody owns.
-    if (!file || !project || !currentUser) return;
+    if (!file || !project || !currentUser) {
+      // NOT A SILENT RETURN, because Retry on the failure panel reaches here
+      // without passing the Generate button, and the jobsite is hidden from
+      // whoever did not pick it: the person who comes back to their own failure
+      // panel after the next person chose a jobsite has a Try again over
+      // nothing. `blockedReason` already says what is missing, and it is
+      // described by the button, so moving focus there is what makes the press
+      // answer at all.
+      generateButtonRef.current?.focus();
+      return;
+    }
+
+    // A walkthrough belonging to somebody else is still going out of this tab.
+    // The store holds one record, so starting a second upload here would
+    // replace it and the first person's outcome would be dropped on the id
+    // fence when it settles. The button is already blocked; Retry on the
+    // failure panel and the detached resend reach this handler without
+    // passing it.
+    if (foreignInFlight) return;
 
     // Reads `file` and `project` at PRESS time rather than replaying whatever
     // the first attempt captured. The project picker is interactive again the
@@ -1105,6 +1195,14 @@ export function Home() {
     // panel and the detached resend reach this handler without passing the
     // button at all. Found by review.
     if (submissionOwner !== null && submissionOwner !== actingUser) return;
+    // THE JOBSITE'S TWIN, and it is kept even though no sequence reaches it:
+    // reaching it needs the confirmed person to have changed since the jobsite
+    // was picked but not since the video was, and picking a video renders,
+    // which is what takes the jobsite away. The same reasoning as the
+    // `currentUser` guard above, and the same answer, because being wrong here
+    // files the newcomer's walkthrough against somebody else's jobsite and the
+    // general contractor is the one who reads it.
+    if (projectOwner !== null && projectOwner !== actingUser) return;
     writeHeldKey(actingUser, minted);
 
     upload.start(
@@ -1239,7 +1337,7 @@ export function Home() {
                   </p>
                 </div>
               )}
-              {detachedInFlight && (
+              {(detachedInFlight || foreignInFlight) && (
                 <div
                   data-testid="detached-upload-in-flight"
                   role="status"
@@ -1308,15 +1406,35 @@ export function Home() {
                           <Video className="w-8 h-8" />
                         </div>
                         <div className="space-y-1 w-full px-4">
-                          <p
-                            className="font-bold truncate text-sm"
-                            title={file.name}
-                          >
-                            {file.name}
-                          </p>
-                          <p className="text-xs font-mono text-muted-foreground">
-                            {(file.size / (1024 * 1024)).toFixed(2)} MB
-                          </p>
+                          {/*
+                            The name and the size are the leak, not the file.
+                            It stays attached so its owner still has a working
+                            Retry and so nothing here aborts a transfer that is
+                            still running; what the next person gets is the one
+                            fact they need, which is that the dropzone is not
+                            empty and what is in it is not theirs. The block
+                            beside Generate says what to do about it.
+                          */}
+                          {foreignFile ? (
+                            <p
+                              data-testid="foreign-video"
+                              className="font-bold text-sm"
+                            >
+                              A video somebody else added.
+                            </p>
+                          ) : (
+                            <>
+                              <p
+                                className="font-bold truncate text-sm"
+                                title={file.name}
+                              >
+                                {file.name}
+                              </p>
+                              <p className="text-xs font-mono text-muted-foreground">
+                                {(file.size / (1024 * 1024)).toFixed(2)} MB
+                              </p>
+                            </>
+                          )}
                         </div>
                         {/*
                           NOT RENDERED during an upload, rather than rendered
@@ -1400,7 +1518,7 @@ export function Home() {
                     </button>
                   )}
 
-                  {refusedForSize && (
+                  {refusedForSize && !foreignRefusal && (
                     <div
                       // Keyed on the nonce so choosing the SAME oversized file
                       // twice remounts this and is announced again. Identical
@@ -1493,8 +1611,15 @@ export function Home() {
                 <div className="flex flex-col justify-between">
                   <div className="space-y-6">
                     <ProjectPicker
+                      // KEYED ON THE PERSON, which is what clears the half of
+                      // this control the value cannot reach. In create mode the
+                      // picker paints its own draft rather than the value it is
+                      // given, so deriving the selection away from a newcomer
+                      // left the jobsite name the previous person typed sitting
+                      // in a field in front of them.
+                      key={String(viewer)}
                       value={project}
-                      onChange={setProject}
+                      onChange={chooseProject}
                       disabled={isUploading}
                     />
 
@@ -1698,13 +1823,14 @@ export function Home() {
                       {settleAnnouncement ?? upload.announcement}
                     </p>
                     <div data-testid="upload-status" className="mt-4 space-y-2">
-                      {upload.state.status === "starting" && (
+                      {uploadIsTheirs && upload.state.status === "starting" && (
                         <p className="text-base font-semibold">
                           Starting the upload…
                         </p>
                       )}
 
-                      {upload.state.status === "sending" &&
+                      {uploadIsTheirs &&
+                        upload.state.status === "sending" &&
                         (upload.state.percent === null ? (
                           /*
                             No bar at all when the total is unknown, rather than
@@ -1737,8 +1863,9 @@ export function Home() {
                           </>
                         ))}
 
-                      {upload.state.status === "finishing" && (
-                        /*
+                      {uploadIsTheirs &&
+                        upload.state.status === "finishing" && (
+                          /*
                           100% is not done. The last byte leaving the phone is
                           not the server having stored it, created the job and
                           answered, which on a 300MB walkthrough is real
@@ -1749,9 +1876,9 @@ export function Home() {
                           receipt, and a control that cannot do what it says is
                           worse than no control.
                         */
-                        <p className="text-base font-semibold">
-                          {upload.state.stopRefused
-                            ? /*
+                          <p className="text-base font-semibold">
+                            {upload.state.stopRefused
+                              ? /*
                                 SAYS WHAT HAPPENS NEXT, not just that the tap
                                 did nothing. This is the only way a PM reaches
                                 this state on purpose, and from here the picker,
@@ -1764,10 +1891,10 @@ export function Home() {
                                 server has it: the answer has not arrived and
                                 can still be a refusal.
                               */
-                              "Too late to stop. The whole video was sent, so this finishes on its own."
-                            : "Upload sent. Confirming receipt…"}
-                        </p>
-                      )}
+                                "Too late to stop. The whole video was sent, so this finishes on its own."
+                              : "Upload sent. Confirming receipt…"}
+                          </p>
+                        )}
 
                       {/*
                         CLAIMED ONLY WHEN A SENTINEL IS ACTUALLY HELD, and the
@@ -1818,7 +1945,7 @@ export function Home() {
                           data-testid="upload-stopped"
                           className="text-base font-semibold"
                         >
-                          Upload stopped. Your video is still attached.
+                          Upload stopped. The video is still attached.
                         </p>
                       )}
 

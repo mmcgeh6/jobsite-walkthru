@@ -9,7 +9,7 @@ import {
 import { reportUploadOutcome } from "./observability";
 import { stubXhr, type XhrStub } from "@/test/utils";
 import {
-  getReceiptDoubtOwner,
+  getReceiptDoubtOwners,
   getUploadActivity,
   resetUploadActivityForTest,
 } from "./upload-activity";
@@ -228,7 +228,7 @@ describe("the doubt a previous attempt left", () => {
     // outcome that leaves "did they receive it" open.
     act(() => first.uploadComplete());
     act(() => first.failTransport());
-    await waitFor(() => expect(getReceiptDoubtOwner()).toBe(7));
+    await waitFor(() => expect([...getReceiptDoubtOwners()]).toEqual([7]));
 
     act(() => result.current.start({ video: video(), projectId: 4 }, owner()));
     await requestCount(xhr, 2);
@@ -238,7 +238,7 @@ describe("the doubt a previous attempt left", () => {
     // A 2xx that parses to null, which is the case `onAccepted` never sees.
     act(() => second.respond(202, null));
 
-    await waitFor(() => expect(getReceiptDoubtOwner()).toBeNull());
+    await waitFor(() => expect([...getReceiptDoubtOwners()]).toEqual([]));
     // AND WHAT THE RECORD SAYS ABOUT IT. There is no job id to carry, so the
     // screen has nothing to ask the server about, and the only status it may
     // claim is the one the server's own 202 means: still queued. Any other
@@ -260,7 +260,7 @@ describe("the doubt a previous attempt left", () => {
     // outcome that leaves "did they receive it" open.
     act(() => first.uploadComplete());
     act(() => first.failTransport());
-    await waitFor(() => expect(getReceiptDoubtOwner()).toBe(7));
+    await waitFor(() => expect([...getReceiptDoubtOwners()]).toEqual([7]));
 
     act(() =>
       result.current.start(
@@ -275,7 +275,7 @@ describe("the doubt a previous attempt left", () => {
     act(() => second.respond(202, { job_id: 7, status: "queued" }));
 
     await waitFor(() => expect(getUploadActivity().status).toBe("settled"));
-    expect(getReceiptDoubtOwner()).toBe(7);
+    expect([...getReceiptDoubtOwners()]).toEqual([7]);
   });
 });
 
@@ -384,7 +384,7 @@ describe("Stop, once the whole body has gone", () => {
 
     expect(result.current.state.status).toBe("stopped");
     expect(result.current.announcement).toBe(
-      "Upload stopped. Your video is still attached.",
+      "Upload stopped. The video is still attached.",
     );
     expect(req.aborted).toBe(true);
   });

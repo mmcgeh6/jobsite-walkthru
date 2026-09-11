@@ -169,17 +169,28 @@ describe("coming back while a walkthrough is still uploading", () => {
     expect(screen.getByText(/add a video to continue/i)).toBeTruthy();
   });
 
-  it("ignores an upload belonging to somebody else", async () => {
-    // A shared jobsite phone. The record outlives a sign out only until the
-    // sweep runs, and a consumer that trusted it would show one person's
-    // walkthrough to the next.
+  it("says a walkthrough is uploading, for a record that is not theirs", async () => {
+    // A shared jobsite phone: the record belongs to whoever was signed in
+    // before, and the transfer is genuinely still going out of this tab.
+    // Saying nothing would leave the person holding the phone looking at an
+    // idle screen with a blocked Generate, and closing the tab would lose four
+    // minutes of somebody's work. They get the fact and the block.
+    //
+    // NOT THAT THE FILE NAME IS WITHHELD, which nothing on this mount could
+    // show: no video was picked here, so the dropzone has nothing to paint
+    // either way. That half is asserted in `home-upload-handover.test.tsx`,
+    // where the previous person's video really is still attached.
     stubAll();
     stubXhr();
     act(() => beginUpload(record({ ownerId: TEST_USER.id + 1 })));
     renderSignedIn(<Home />);
     await signedInAnchor();
 
-    expect(screen.queryByTestId("detached-upload-in-flight")).toBeNull();
+    expect(screen.getByTestId("detached-upload-in-flight")).toBeTruthy();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByText(/a walkthrough is still uploading\. wait/i),
+    ).toBeTruthy();
   });
 });
 

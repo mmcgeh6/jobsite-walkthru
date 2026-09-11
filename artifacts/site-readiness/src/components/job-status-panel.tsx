@@ -16,7 +16,18 @@ import { Button } from "@/components/ui/button";
 import { RetryButton } from "@/components/retry-button";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { isConflict } from "@/lib/api-errors";
+import { useViewerId } from "@/lib/auth";
+import { reportJobsQueryKey } from "@/lib/report-jobs";
 import { useToast } from "@/hooks/use-toast";
+
+/**
+ * One identity for an empty list, never a fresh literal.
+ *
+ * The effect below depends on `jobs`, and a viewer change swaps to a key with
+ * nothing cached, so `data` returns to undefined and a literal here would make
+ * that effect run on every render for as long as the refetch takes.
+ */
+const NO_JOBS: readonly ReportJob[] = [];
 
 /** Also the cadence the upload screen probes one accepted job on. */
 export const ACTIVE_POLL_MS = 3000;
@@ -88,16 +99,19 @@ export function JobStatusPanel() {
   // the first response turns polling on.
   const [polling, setPolling] = useState(false);
 
+  // The route answers for whoever the cookie says is asking, so the answer is
+  // cached under that person. This panel reads no session otherwise, and it
+  // needs one: on a shared phone the next person to sign in was painted the
+  // previous one's uploads out of a cache entry they shared.
+  const viewerId = useViewerId();
+
   const jobsQuery = useListReportJobs({
     query: {
-      // The generated options type requires the key even though the hook would
-      // derive the same one; passing the helper keeps it in step with the
-      // invalidations elsewhere rather than hardcoding a literal here.
-      queryKey: getListReportJobsQueryKey(),
+      queryKey: reportJobsQueryKey(viewerId),
       refetchInterval: polling ? ACTIVE_POLL_MS : false,
     },
   });
-  const { data: jobs = [], isError, isFetching, refetch } = jobsQuery;
+  const { data: jobs = NO_JOBS, isError, isFetching, refetch } = jobsQuery;
   // See `isRetryingAfterFailure`: `isError` alone unmounts this panel, and its
   // Retry with it, the instant that Retry is pressed.
   // Named showFailure rather than failed: a `failed` already exists further
@@ -132,10 +146,21 @@ export function JobStatusPanel() {
   // the list entirely (the report is the result, so there is nothing left to
   // show here).
   const previouslyActive = useRef<Set<number>>(new Set());
+  // Which person the set above is about. A job leaving the list is read as
+  // that job finishing, and the list is per person, so a handover answers with
+  // an empty one: every job of the previous person reads as finished at once
+  // and the newcomer is told a report they never asked for is ready.
+  const trackedViewer = useRef(viewerId);
 
   useEffect(() => {
     const active = new Set(jobs.filter(isActive).map((j) => j.id));
     setPolling(active.size > 0);
+
+    if (trackedViewer.current !== viewerId) {
+      trackedViewer.current = viewerId;
+      previouslyActive.current = active;
+      return;
+    }
 
     const finished = [...previouslyActive.current].filter(
       (id) => !active.has(id),
@@ -172,9 +197,10 @@ export function JobStatusPanel() {
         });
       }
     }
-    // jobs is the only real input; the rest are stable references.
+    // jobs and the person it was fetched for are the real inputs; the rest are
+    // stable references.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobs]);
+  }, [jobs, viewerId]);
 
   /**
    * Run a failed upload again over the walkthrough already on the server.

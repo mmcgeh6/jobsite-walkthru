@@ -15,6 +15,14 @@ import {
 import { QueryClient } from "@tanstack/react-query";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
 import { draftKey, hasDraft } from "@/lib/draft-stash";
+import {
+  beginUpload,
+  getReceiptDoubtOwners,
+  getUploadActivity,
+  nextUploadId,
+  resetUploadActivityForTest,
+  settleUpload,
+} from "@/lib/upload-activity";
 
 const ME = "/api/auth/me";
 const LOGOUT = "/api/auth/logout";
@@ -42,6 +50,7 @@ describe("Sign Out", () => {
     // in screen is quiet passes or fails on TEST ORDERING, and goes red for
     // whoever adds an unrelated test above it.
     resetSessionSignals();
+    resetUploadActivityForTest();
     // jsdom keeps session storage for the whole FILE. Without this, the draft
     // tests below leak into each other and into the tests above them, and the
     // storage-throws test in particular passed only because the test before it
@@ -525,6 +534,43 @@ describe("Sign Out", () => {
 
       expect(hasDraft(theirs)).toBe(true);
       expect(queryClient.getQueryData(["/api/reports"])).toBeDefined();
+    });
+  });
+
+  /**
+   * A walkthrough already on the wire is deliberately NOT cancelled by a sign
+   * out, so its answer arrives after the session is gone. The person who sent
+   * it is the one owed that answer, and a sign out is not the server speaking.
+   */
+  describe("a walkthrough still going out", () => {
+    it("keeps its outcome and its receipt doubt for the person who sent it", async () => {
+      arrange(() => new Response(null, { status: 204 }));
+      renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      const uploadId = nextUploadId();
+      act(() =>
+        beginUpload({
+          uploadId,
+          ownerId: USER.id,
+          fileName: "walkthrough.mp4",
+          projectLabel: "Willow Creek",
+          startedAt: 1000,
+        }),
+      );
+
+      await pressSignOut();
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+
+      // `requireAuth` runs at header time, so a body that was already
+      // authorised is answered whatever happened to the session afterwards.
+      act(() => settleUpload(uploadId, { kind: "receipt-unknown" }));
+
+      expect(getUploadActivity().status).toBe("settled");
+      expect(getReceiptDoubtOwners().has(USER.id)).toBe(true);
     });
   });
 });

@@ -8,7 +8,14 @@ import { DropboxDelivery } from "@/components/dropbox-delivery";
 import type { Report } from "@workspace/api-client-react";
 import { ReportList } from "@/components/report-list";
 import { Home } from "@/pages/home";
-import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
+import {
+  jsonResponse,
+  renderSignedIn,
+  renderWithClient,
+  stubFetch,
+  TEST_USER,
+} from "@/test/utils";
+import { reportJobsQueryKey } from "@/lib/report-jobs";
 
 /**
  * The five Retry surfaces driven by their own query, asserted where they live.
@@ -156,8 +163,8 @@ describe("the Retry on every surface that offers one", () => {
     },
     {
       name: "the uploads panel",
-      key: ["/api/jobs"],
-      render: async () => renderWithClient(<JobStatusPanel />),
+      key: reportJobsQueryKey(TEST_USER.id),
+      render: async () => renderSignedIn(<JobStatusPanel />),
     },
   ];
 
@@ -197,7 +204,7 @@ describe("the Retry on every surface that offers one", () => {
 
   it("says so on the uploads panel", async () => {
     failThenHang();
-    renderWithClient(<JobStatusPanel />);
+    renderSignedIn(<JobStatusPanel />);
 
     await expectSaysItIsRetrying("Retry", "Retrying…");
   });

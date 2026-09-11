@@ -156,12 +156,21 @@ function publish(next: UploadActivity): void {
  * unmounts that state, so the doubt died on exactly the gesture it was written
  * to survive and the PM came back to a one-tap Generate with nothing on screen.
  *
- * Cleared only by an answer from the server, or by a handover. The held
- * idempotency key fences an IDENTICAL resend and nothing more, so a different
- * jobsite or a re-encoded file still queues a second report at the general
- * contractor.
+ * Cleared only by an answer from the server. The held idempotency key fences an
+ * IDENTICAL resend and nothing more, so a different jobsite or a re-encoded
+ * file still queues a second report at the general contractor.
+ *
+ * A SET, NOT A SLOT, because a shared jobsite phone reaches two of these on an
+ * ordinary afternoon: one walkthrough's answer is lost, the next person signs
+ * in and theirs is lost too. Held in a single slot the second overwrites the
+ * first, and the first person comes back to a one-tap Generate over a
+ * walkthrough the server may already hold.
+ *
+ * REPLACED, NEVER MUTATED. `useSyncExternalStore` compares snapshots by
+ * identity, so adding to the set in place is a change no subscriber can see.
  */
-let receiptDoubtOwner: number | null = null;
+const NO_DOUBT: ReadonlySet<number> = new Set();
+let receiptDoubtOwners: ReadonlySet<number> = NO_DOUBT;
 
 export function subscribeToUploadActivity(listener: () => void): () => void {
   listeners.add(listener);
@@ -237,7 +246,9 @@ export function settleUpload(uploadId: number, outcome: SettledOutcome): void {
   const { ownerId, fileName, projectLabel, startedAt } = activity;
   // Recorded whether or not the screen that started it is still mounted: the
   // doubt belongs to the person, not to a render.
-  if (outcome.kind === "receipt-unknown") receiptDoubtOwner = ownerId;
+  if (outcome.kind === "receipt-unknown") {
+    receiptDoubtOwners = new Set(receiptDoubtOwners).add(ownerId);
+  }
   publish({
     status: "settled",
     uploadId,
@@ -262,80 +273,62 @@ export function acknowledgeUploadOutcome(): void {
 }
 
 /**
- * Signing out drops it whatever state it is in.
- *
- * THE UPLOAD ITSELF IS NOT CANCELLED HERE, and the reason is not the one an
- * earlier version of this comment gave. It claimed the request would fail on
- * its own because its session cookie was gone; that is false. `requireAuth`
- * runs at header time, before multer consumes the body, so a request that was
- * already authorised finishes and queues its report whatever happens to the
- * session afterwards.
- *
- * It is left running deliberately: aborting a walkthrough somebody spent four
- * minutes sending, because they signed out on a shared phone, destroys their
- * work and books an interrupted body against a count that exists to decide
- * something else. What this function stops is the NEXT person being shown it.
- * See the memo for the open question of whether sign out should abort.
- */
-export function clearUploadActivity(): void {
-  receiptDoubtOwner = null;
-  publish(IDLE);
-}
-
-/**
  * The server answered, so the question the doubt asks is settled.
  *
  * A refusal does NOT settle it: that is this attempt's answer, not the previous
  * attempt's, and the two are different questions.
  */
 export function clearReceiptDoubt(ownerId: number): void {
-  if (receiptDoubtOwner === null) return;
   // Scoped, because a success can land after the tab changed hands: the answer
   // belongs to whoever was asking the question, and clearing on somebody else's
   // behalf hands the next person a one-tap resend.
-  if (receiptDoubtOwner !== ownerId) return;
-  receiptDoubtOwner = null;
+  if (!receiptDoubtOwners.has(ownerId)) return;
+  const next = new Set(receiptDoubtOwners);
+  next.delete(ownerId);
+  receiptDoubtOwners = next.size === 0 ? NO_DOUBT : next;
   notify();
 }
 
-/** Who is owed that answer, or null. Symmetric with `getUploadActivity`. */
-export function getReceiptDoubtOwner(): number | null {
-  return receiptDoubtOwner;
+/** Everyone owed that answer. Symmetric with `getUploadActivity`. */
+export function getReceiptDoubtOwners(): ReadonlySet<number> {
+  return receiptDoubtOwners;
 }
 
 /**
- * Drop the record unless it belongs to `userId`.
+ * NOTHING SWEEPS THIS STORE ON A HANDOVER, and that is the decision rather
+ * than an omission.
  *
- * THE SWEEP FOR A TAB THAT CHANGED HANDS, and it is owner-aware rather than
- * conditional on the previous holder for a reason a red team found: a session
- * expiring sets the tab's remembered person to null before the next person
- * signs in, so a guard of the form "only sweep if somebody else held this tab"
- * never fires on exactly the path it was written for. Asking who the RECORD
- * belongs to cannot be disarmed that way, and it is the same shape
- * `clearDraftsExcept` already uses one line above the call site.
+ * A sweep lived here, dropping every record that did not belong to the person
+ * a session probe had just confirmed. It ran from `noteSessionConfirmed`,
+ * which is the single place a tab learns who it belongs to and therefore runs
+ * on EVERY confirmation, the ordinary background focus probe included. So a
+ * record was retired one probe after it settled, and the project manager who
+ * sent the walkthrough came back to a screen with nothing on it: no outcome,
+ * and no warning that a report might already exist.
  *
- * Keeping the confirmed person's own record is what lets a session expire and
- * the same person sign back in without losing the upload they are watching.
+ * What protects the next person instead is the owner filter on the two hooks
+ * below. A record belonging to somebody else reads as nothing at all, which is
+ * the same guarantee without destroying the answer its owner is owed.
+ *
+ * A SIGN OUT DOES NOT SWEEP IT EITHER, for the same reason and one more: the
+ * transfer is deliberately left running, so its answer arrives after the
+ * session is gone, and a record dropped on the way out means `settleUpload`
+ * finds nothing to settle and the person who sent the walkthrough is never told
+ * what happened to it.
+ *
+ * ONE SLOT STILL, so an unread outcome survives the handover and no longer than
+ * the next walkthrough sent from this tab, which replaces it. The doubt is the
+ * half that had to outlive that, and it does: it is a set keyed by owner and
+ * nothing but the server's own answer takes an entry out of it.
+ * `UploadLifecycle` reads unfiltered on purpose: the unload prompt and the wake
+ * lock follow the transfer, whoever it belongs to.
  */
-export function clearUploadActivityExcept(userId: number): void {
-  // The doubt is swept on its own terms rather than inside the guard below.
-  // It outlives the activity by design, so an idle store is exactly the state
-  // in which a previous holder's doubt is still sitting here, and an early
-  // return on `idle` would hand it to whoever signs in next.
-  if (receiptDoubtOwner !== null && receiptDoubtOwner !== userId) {
-    receiptDoubtOwner = null;
-    notify();
-  }
-  if (activity.status === "idle") return;
-  if (activity.ownerId === userId) return;
-  publish(IDLE);
-}
 
 /** The whole store, for a test that needs a clean slate. */
 export function resetUploadActivityForTest(): void {
   activity = IDLE;
   lastUploadId = 0;
-  receiptDoubtOwner = null;
+  receiptDoubtOwners = NO_DOUBT;
   // The VALUE only. Clearing the listener set would silently unsubscribe any
   // component that outlives the reset, which turns a real subscription bug into
   // a green test rather than a red one.
@@ -369,8 +362,34 @@ export function useUploadActivity(ownerId: number | null): UploadActivity {
 export function useReceiptDoubt(ownerId: number | null): boolean {
   const doubted = useSyncExternalStore(
     subscribeToUploadActivity,
-    getReceiptDoubtOwner,
-    getReceiptDoubtOwner,
+    getReceiptDoubtOwners,
+    getReceiptDoubtOwners,
   );
-  return ownerId !== null && doubted === ownerId;
+  return ownerId !== null && doubted.has(ownerId);
+}
+
+/**
+ * Is a walkthrough going out of this tab for somebody who is not `viewerId`?
+ *
+ * A BOOLEAN RATHER THAN THE RECORD, so nothing downstream can paint the file
+ * name or the jobsite it carries. The person holding the phone needs one fact,
+ * that the tab is busy and closing it would lose somebody's work, and nothing
+ * else about a walkthrough that is not theirs.
+ *
+ * It is answered from the STORE rather than from `useWalkthroughUpload`,
+ * because the case that needs it survives a remount: the newcomer taps How To
+ * and comes back, so the hook is fresh and idle while the body is still on the
+ * wire.
+ */
+export function useForeignUploadInFlight(viewerId: number | null): boolean {
+  const current = useSyncExternalStore(
+    subscribeToUploadActivity,
+    getUploadActivity,
+    getUploadActivity,
+  );
+  return (
+    current.status === "uploading" &&
+    viewerId !== null &&
+    current.ownerId !== viewerId
+  );
 }

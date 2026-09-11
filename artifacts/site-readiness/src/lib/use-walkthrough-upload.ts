@@ -311,8 +311,8 @@ function measured(metrics: UploadMetrics) {
  * `confirmed !== null` is load-bearing and a bare inequality is wrong. A 401
  * sets the tab's person to null before the next one signs in, which is the
  * sign out window, and firing there would silence the outcome of an upload the
- * person who started it is still watching. `clearUploadActivityExcept` records
- * the same trap from the other direction.
+ * person who started it is still watching. `noteProbeAnswer` in `auth.tsx` is
+ * where that null is written.
  */
 function handedOver(owner: UploadOwner): boolean {
   const confirmed = confirmedTabUser();
@@ -490,9 +490,6 @@ export function useWalkthroughUpload(options: {
       // time under a fresh key, from the newcomer's screen or from the original
       // person's when they came back to it.
       //
-      // The store's settle above is the one thing that does not always land:
-      // `clearUploadActivityExcept` retires the in-flight record when the
-      // newcomer is confirmed, so after a handover that call publishes nothing.
       // The ONLY thing a project manager using VoiceOver gets out of this. The
       // panel that appears is visual; without a sentence here the screen goes
       // from "Upload sent. Confirming receipt." straight to silence, and the
@@ -544,7 +541,7 @@ export function useWalkthroughUpload(options: {
         // somebody changed their mind. It is why the count is a floor.
         if (attempt !== attemptRef.current) return;
         setState({ status: "stopped" });
-        setAnnouncement("Upload stopped. Your video is still attached.");
+        setAnnouncement("Upload stopped. The video is still attached.");
         return;
       }
       const failure = classify(error, metrics.bodyFullySent);
@@ -650,7 +647,10 @@ export function useWalkthroughUpload(options: {
     // ordering is the contract: say what happened, then stop listening, then
     // abort.
     setState({ status: "stopped" });
-    setAnnouncement("Upload stopped. Your video is still attached.");
+    // NOT "your video". Stop is offered to whoever is holding the phone, so a
+    // handover reaches this sentence with the video belonging to the person
+    // before them, and the dropzone is telling them so at the same moment.
+    setAnnouncement("Upload stopped. The video is still attached.");
     attemptRef.current += 1;
     controllerRef.current?.abort();
   }, []);
@@ -719,6 +719,18 @@ export function useWalkthroughUpload(options: {
     state.status === "failed" || state.status === "stopped";
 
   return {
+    /**
+     * THIS ATTEMPT IS NO LONGER THIS PERSON'S, which the screen needs while it
+     * is still running as well as once it has settled.
+     *
+     * `state` below is fenced only for the settled statements, because those
+     * are the ones with controls on them. A transfer still on the wire is a
+     * different problem: the percentage, the bar and the Stop button are all
+     * true and all about somebody else's walkthrough. Returning the fence lets
+     * the screen answer that without a new `UploadState` status every consumer
+     * would have to learn.
+     */
+    disowned,
     state: disowned && settledOutcome ? IDLE : state,
     // Not narrowed to the settled sentence, because the residue is whatever
     // was said last and none of it was addressed to this person. Emptying a
