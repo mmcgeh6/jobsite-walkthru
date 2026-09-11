@@ -156,7 +156,8 @@ describe("the building sentence, after the job it names fails", () => {
     );
 
     // Dismissed, which empties the list: the panel renders nothing at all now,
-    // so a sentence pointing at it would be pointing at blank space.
+    // so the handover has nobody to hand to and this screen has to say the
+    // failure itself. What must never come back is the building claim.
     await user.click(
       screen.getByRole("button", { name: /dismiss the failed upload/i }),
     );
@@ -165,7 +166,14 @@ describe("the building sentence, after the job it names fails", () => {
         screen.queryByRole("button", { name: /dismiss the failed/i }),
       ).toBeNull(),
     );
-    expect(screen.queryByTestId("upload-accepted")).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
+        "The report failed, so no report was made.",
+      ),
+    );
+    expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
+      /building/i,
+    );
   });
 
   it("stays while the job is still queued, which is the control", async () => {
@@ -437,7 +445,9 @@ describe("the building sentence, after the job it names finishes", () => {
     await queryClient.invalidateQueries();
 
     await waitFor(() =>
-      expect(screen.queryByTestId("upload-accepted")).toBeNull(),
+      expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
+        /building/i,
+      ),
     );
     // NAMES NO PLACE. A VoiceOver user sent to Uploads is sent to a panel that
     // renders nothing whenever the row is gone, which is this screen's own
@@ -472,6 +482,46 @@ describe("the building sentence, after the job it names finishes", () => {
     );
     expect(liveRegion()).toHaveTextContent("The report failed.");
     expect(liveRegion()).not.toHaveTextContent(/uploads/i);
+  });
+
+  it("says the failure on screen when there is no row to say it", async () => {
+    // The sentence is REMOVED rather than reworded once the job fails, because
+    // the row under Uploads carries the server's own words and the control to
+    // press. When there is no row, removing it leaves a sighted project
+    // manager with nothing at all: the screen simply goes back to the upload
+    // prompt, which reads as the upload never having happened.
+    const { queryClient } = await acceptQueuedJob();
+    await screen.findByTestId("upload-accepted");
+
+    jobDetail = job(5, "failed");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
+        "The report failed, so no report was made.",
+      ),
+    );
+    expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
+      /building/i,
+    );
+  });
+
+  it("asks about no job the 202 has already settled", async () => {
+    // A replay of a finished walkthrough answers `succeeded` in the same
+    // breath, so there is nothing left to learn and no path back: a failed job
+    // cannot become succeeded, since retry mints a new id. Asking anyway is a
+    // request train on a phone for an answer the screen already has, and one
+    // the probe cannot even stop itself on while the route is answering 5xx.
+    const { fetchStub } = await acceptQueuedJob(true, "succeeded");
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-duplicate")).toHaveTextContent(
+        /already done/i,
+      ),
+    );
+    expect(
+      fetchStub.calls.filter((call) => /^\/api\/jobs\/\d+/.test(call.url))
+        .length,
+    ).toBe(0);
   });
 
   it("leaves a replay's own answer alone, rather than talking over it", async () => {

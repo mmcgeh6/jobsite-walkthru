@@ -445,6 +445,12 @@ export function Home() {
         }
       : null;
   const acceptedJobId = acceptedJob ? acceptedJob.jobId : null;
+  // Whether a settle would be TELLING the project manager something. A 202 that
+  // already carried a terminal status told them at acceptance; only a job that
+  // was still working when this screen was told about it can settle later.
+  const settleWouldBeNews =
+    acceptedJob !== null &&
+    (acceptedJob.seed === "queued" || acceptedJob.seed === "running");
   /**
    * What that job is ACTUALLY doing, asked of the one route that can answer.
    *
@@ -479,7 +485,10 @@ export function Home() {
   const { data: probedJobStatus } = useGetReportJob(acceptedJobId ?? 0, {
     query: {
       queryKey: getGetReportJobQueryKey(acceptedJobId ?? 0),
-      enabled: acceptedJobId !== null,
+      // NOTHING LEFT TO LEARN once the 202 itself was terminal: a replay of a
+      // finished walkthrough is answered `succeeded` in the same breath, and a
+      // failed job cannot become succeeded, because retry mints a new id.
+      enabled: acceptedJobId !== null && settleWouldBeNews,
       notifyOnChangeProps: ["data"],
       select: (job) => job.status,
       // `JobStatusPanel`'s own cadence. Two intervals of the same period are
@@ -506,12 +515,6 @@ export function Home() {
     acceptedJobId,
     jobs,
   );
-  // Whether a settle would be TELLING the project manager something. A 202 that
-  // already carried a terminal status told them at acceptance; only a job that
-  // was still working when this screen was told about it can settle later.
-  const settleWouldBeNews =
-    acceptedJob !== null &&
-    (acceptedJob.seed === "queued" || acceptedJob.seed === "running");
   const acceptedState = acceptedReportState(
     acceptedJobId,
     acceptedJob ? acceptedJob.seed : null,
@@ -1752,26 +1755,36 @@ export function Home() {
                           </div>
                         ) : (
                           /*
-                            GONE, rather than reworded, once the job it names
-                            has failed. The row under Uploads carries the
-                            server's own sentence and the control to press, and
-                            after a dismissal there is no row at all, so a
-                            second statement here would either repeat it or send
-                            the PM to look at a blank space.
+                            HANDED OVER, rather than reworded, once the job it
+                            names has failed AND a row is there to take it: the
+                            row carries the server's own sentence and the
+                            control to press, so a second statement here would
+                            only repeat it. With no row the handover has nobody
+                            to hand to, and silence there is the upload screen
+                            saying nothing at all about a walkthrough it took.
                           */
-                          acceptedState !== "failed" && (
+                          (acceptedState !== "failed" ||
+                            !acceptedFailedRowListed) && (
                             <p
                               data-testid="upload-accepted"
                               className="text-base font-semibold"
                             >
-                              {acceptedState === "succeeded"
-                                ? // Uploads has already dropped this job, so
-                                  // pointing there would be pointing at blank
-                                  // space. Recent Inspections is where the
-                                  // report actually is, and it has just been
-                                  // refetched.
-                                  "Your report is ready. It is in Recent Inspections below."
-                                : "Upload received. The report is building, see Uploads below."}
+                              {acceptedState === "failed"
+                                ? // Only reached when no row will say it: the
+                                  // failure aged out of the list, or the PM
+                                  // dismissed it, or it came back by id alone.
+                                  // Removing the sentence there leaves them
+                                  // looking at the upload prompt, which reads
+                                  // as the walkthrough never having been sent.
+                                  "The report failed, so no report was made."
+                                : acceptedState === "succeeded"
+                                  ? // Uploads has already dropped this job, so
+                                    // pointing there would be pointing at blank
+                                    // space. Recent Inspections is where the
+                                    // report actually is, and it has just been
+                                    // refetched.
+                                    "Your report is ready. It is in Recent Inspections below."
+                                  : "Upload received. The report is building, see Uploads below."}
                             </p>
                           )
                         ))}
