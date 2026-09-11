@@ -368,38 +368,6 @@ describe("a failure this screen was ALREADY showing when the phone changed hands
   });
 });
 
-describe("a Generate pressed in the window the render has not caught up with", () => {
-  /**
-   * `noteSessionConfirmed` runs from the query cache's own success handler,
-   * synchronously, while the re-render that reports the new person is a
-   * macrotask away. A tap lands in between, and the owner captured there
-   * decides who every statement about that upload is addressed to.
-   * `report-editors.tsx` froze the wrong owner in this same window and reads
-   * the module value for exactly this reason.
-   */
-  it("belongs to the person the tab belongs to, not the one the last render named", async () => {
-    stubAll();
-    const xhr = stubXhr();
-    const user = userEvent.setup();
-    const { queryClient } = renderSignedIn(<Home />);
-
-    await pick(user, "walkthrough.mp4", /Cypress Wood/i);
-    act(() => {
-      noteSessionConfirmed(OTHER_USER.id);
-      currentPerson = OTHER_USER;
-    });
-    // The request goes out on the newcomer's cookie, so the walkthrough is
-    // filed under them and the statement about it is theirs.
-    await user.click(generateButton());
-    (await firstRequest(xhr)).respond(202, { job_id: 11, status: "queued" });
-
-    await handOverTo(queryClient, OTHER_USER);
-    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
-      /report is building/i,
-    );
-  });
-});
-
 describe("the block over somebody else's submission", () => {
   it("stands over a video the previous person only picked", async () => {
     stubAll();
@@ -416,6 +384,30 @@ describe("the block over somebody else's submission", () => {
     await handOverTo(queryClient, TEST_USER);
     expect(screen.getByText("hillside.mp4")).toBeTruthy();
     expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
+  });
+
+  it("refuses the send itself, not only the button", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+
+    // Attached by the person who is signed in now.
+    await pick(user, "walkthrough.mp4", /Cypress Wood/i);
+
+    // THE WINDOW, and this is the ordering the button cannot cover. The probe
+    // confirms somebody new synchronously and the re-render is a macrotask
+    // away, so the block is still computed from the previous person and reads
+    // as satisfied, while the request would go out on the newcomer's cookie.
+    // Retry and the detached resend call the same handler without passing the
+    // button at all, so the refusal has to live in the handler.
+    act(() => {
+      noteSessionConfirmed(OTHER_USER.id);
+      currentPerson = OTHER_USER;
+    });
+    await user.click(generateButton());
+
+    expect(xhr.instances.length).toBe(0);
   });
 
   it("is not disarmed by a video the app refuses", async () => {

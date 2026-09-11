@@ -247,6 +247,20 @@ export function Home() {
   };
 
   const currentUser = useCurrentUser();
+  /**
+   * Who this tab belongs to, for every question on this screen whose answer has
+   * to match the request the server will see.
+   *
+   * FROM THE MODULE FIRST. `useCurrentUser` is a rendered value and React Query
+   * updates its observer before it notifies React, so between a probe
+   * confirming a new person and the re-render that reports them this screen
+   * would answer with the previous one. Asked in two places with two different
+   * sources, that window let the block read as satisfied while the request went
+   * out under somebody else. `report-editors.tsx` reads the session this way
+   * for the same reason, and `handleGenerate` asks again at tap time, because a
+   * tap can land after a confirmation and before any render at all.
+   */
+  const viewer = confirmedTabUser() ?? currentUser?.id ?? null;
   const { data: stats } = useGetReportStats();
   const reportParams = paramsFromFilters(filters, currentUser?.id);
 
@@ -426,13 +440,9 @@ export function Home() {
    * every render for as long as the statement is up.
    */
   const lastAccepted =
-    acceptedRecord && acceptedRecord.ownerId === currentUser?.id
-      ? acceptedRecord
-      : null;
+    acceptedRecord && acceptedRecord.ownerId === viewer ? acceptedRecord : null;
   const detachedOutcome =
-    detachedRecord && detachedRecord.ownerId === currentUser?.id
-      ? detachedRecord
-      : null;
+    detachedRecord && detachedRecord.ownerId === viewer ? detachedRecord : null;
   /**
    * LATCHED SEPARATELY FROM THE STATEMENT, and it outlives picking a new video.
    *
@@ -872,8 +882,8 @@ export function Home() {
       // two taps. Sending from here files a second report of their walkthrough
       // under this account, whose key slot is empty, so the server sees a fresh
       // key and the general contractor gets it twice.
-      file && submissionOwner !== null && submissionOwner !== currentUser?.id
-      ? "Somebody else added this video. Choose your own to continue."
+      file && submissionOwner !== null && submissionOwner !== viewer
+      ? "Somebody else added this video. Tap Remove File, then choose your own."
       : !file
         ? "Add a video to continue."
         : !project
@@ -1064,6 +1074,13 @@ export function Home() {
      * about the upload was then addressed to somebody who had already left.
      */
     const actingUser = confirmedTabUser() ?? currentUser.id;
+    // THE SAME QUESTION THE BLOCK ASKS, asked against the identity the request
+    // will actually carry, and this is the one that has to hold. The block is
+    // computed during a render, and a render lags the confirmed session by a
+    // macrotask, so a tap inside that window passes it. Retry on the failure
+    // panel and the detached resend reach this handler without passing the
+    // button at all. Found by review.
+    if (submissionOwner !== null && submissionOwner !== actingUser) return;
     writeHeldKey(actingUser, minted);
 
     upload.start(
