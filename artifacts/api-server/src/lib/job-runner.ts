@@ -964,8 +964,9 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // no opinion about how long it survives. It was written as "at the cap"
       // when the cap was the only way to reach a terminal state; the refusal
       // above is terminal on attempt one and reaches this branch the same way.
-      // What happens next is retention's call, not this one, and for a refusal
-      // retention's answer is to delete it on its next pass.
+      // What happens next is retention's call, not this one. For a refusal
+      // that call is made a few lines below, in the same step, and its answer
+      // is to delete the file.
       //
       // Two paragraphs used to sit here arguing the split. The first claimed an
       // unconditional keep and described code this branch never ran; the second
@@ -1055,8 +1056,8 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // file only for a failure `isRetryableRunFailure` could name, and it is gone
   // rather than inverted: retention owns a failed walkthrough's lifetime now,
   // so a second rule here could only disagree with it. Retention bounds the
-  // rest in bytes and drops a refusal on its next pass, which is the one case
-  // where the error DOES decide, and it decides there rather than here. What
+  // rest in bytes and drops a refusal, which is the one case where the error
+  // DOES decide, and it decides there rather than here. What
   // that buys the project manager is a retry instead of a second drive to the
   // jobsite.
   if (recorded === "succeeded") {

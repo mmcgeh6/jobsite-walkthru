@@ -276,9 +276,10 @@ class RetryRaceLost extends Error {}
 // sentence: a successful retry replaces the row and the new one carries no
 // error, which is what a retry has always meant here.
 //
-// Retention now deletes a refused walkthrough on its next pass, so this window
-// also closes on its own: once the file is gone the read below finds nothing
-// to run over and answers with the same 409 it always did.
+// The window is also narrow rather than open, which is worth knowing before
+// anyone widens it: the terminal write runs retention inline, so the file is
+// normally gone by the time the row is readable, and this route's own read
+// then finds nothing to run over and answers the 409 it always did.
 router.post("/:jobId/retry", async (req: Request, res: Response) => {
   const jobId = Number(req.params.jobId);
   if (!Number.isInteger(jobId) || jobId <= 0) {
