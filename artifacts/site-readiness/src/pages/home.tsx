@@ -1600,6 +1600,13 @@ export function Home() {
                 <div className="flex flex-col justify-between">
                   <div className="space-y-6">
                     <ProjectPicker
+                      // KEYED ON THE PERSON, which is what clears the half of
+                      // this control the value cannot reach. In create mode the
+                      // picker paints its own draft rather than the value it is
+                      // given, so deriving the selection away from a newcomer
+                      // left the jobsite name the previous person typed sitting
+                      // in a field in front of them.
+                      key={String(viewer)}
                       value={project}
                       onChange={chooseProject}
                       disabled={isUploading}

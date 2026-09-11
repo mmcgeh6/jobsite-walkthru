@@ -875,3 +875,32 @@ describe("the report-ready announcement, for whoever the job belongs to", () => 
     expect(await screen.findByText(/report ready/i)).toBeTruthy();
   });
 });
+
+describe("a jobsite the previous person was still typing", () => {
+  it("is not left in the field for the next person", async () => {
+    // The picker holds its own draft while it is in create mode and paints
+    // that rather than the value it is given, so deriving the selection away
+    // from the newcomer left the name the previous person typed sitting in an
+    // input they can see, over a Generate refusing for no visible reason.
+    stubAll();
+    stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await signedInAnchor();
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(
+      await screen.findByRole("button", { name: /new project/i }),
+    );
+    await user.type(
+      await screen.findByLabelText(/new project name/i),
+      "Whitfield Steel Bldg 3",
+    );
+
+    await handOverTo(queryClient, OTHER_USER);
+
+    expect(screen.queryByDisplayValue("Whitfield Steel Bldg 3")).toBeNull();
+  });
+});
