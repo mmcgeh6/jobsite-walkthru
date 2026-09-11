@@ -393,7 +393,14 @@ export function Home() {
    * HIDDEN RATHER THAN CLEARED, and that is the difference between this and a
    * sweep on identity change. The session probe answering as somebody else and
    * back again inside one tab is ordinary, and a PM who comes back to their own
-   * screen should still find the outcome of the walkthrough they sent.
+   * screen still finds the statement that was already on it.
+   *
+   * WHAT DOES NOT COME BACK is an answer that lands while the tab belongs to
+   * somebody else. The fence in the hook skips `onAccepted` for it, and the
+   * store cannot stand in: `clearUploadActivityExcept` retires the in-flight
+   * record the moment the newcomer is confirmed, so the `settleUpload` that
+   * follows publishes nothing. The report is still built and still listed in
+   * Recent Inspections; it is the sentence on this screen that is lost.
    *
    * The same object when it matches, never a fresh literal: the focus effect
    * below keys on this value, and a new identity per render would move focus on

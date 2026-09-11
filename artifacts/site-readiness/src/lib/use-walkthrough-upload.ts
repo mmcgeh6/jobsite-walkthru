@@ -461,9 +461,12 @@ export function useWalkthroughUpload(options: {
       // SETTLED FIRST, THEN SILENT. An early return above would leave the
       // previous person's progress bar and Stop button on the newcomer's screen
       // for the life of the tab, because nothing else takes this hook out of
-      // "sending". Everything above this line runs either way: the store, the
-      // key spend and the outcome report all belong to the upload rather than
-      // to whoever is looking at it.
+      // "sending". Everything above this line runs either way: the key spend
+      // and the outcome report belong to the upload rather than to whoever is
+      // looking at it. The store's settle is one of them and it is the one that
+      // does not always land: `clearUploadActivityExcept` retires the in-flight
+      // record when the newcomer is confirmed, so after a handover that call
+      // publishes nothing.
       if (handedOver(owner)) return;
       // The ONLY thing a project manager using VoiceOver gets out of this. The
       // panel that appears is visual; without a sentence here the screen goes
