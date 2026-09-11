@@ -960,12 +960,12 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // destroyed, and the promise that a budget set too low costs an attempt
       // rather than the PM's upload is true at the cap as well as before it.
       //
-      // THE FILE NOW STAYS ON EVERY TERMINAL PATH, and this outcome carries no
-      // opinion about that any more. It was written as "at the cap" when the
-      // cap was the only way to reach a terminal state; the refusal above is
-      // terminal on attempt one and keeps its walkthrough for the same reason,
-      // which is that a classification can be wrong and a deleted 500MB
-      // jobsite recording cannot be undone.
+      // THIS BRANCH NOW KEEPS THE FILE ON EVERY TERMINAL PATH, and it carries
+      // no opinion about how long it survives. It was written as "at the cap"
+      // when the cap was the only way to reach a terminal state; the refusal
+      // above is terminal on attempt one and reaches this branch the same way.
+      // What happens next is retention's call, not this one, and for a refusal
+      // retention's answer is to delete it on its next pass.
       //
       // Two paragraphs used to sit here arguing the split. The first claimed an
       // unconditional keep and described code this branch never ran; the second

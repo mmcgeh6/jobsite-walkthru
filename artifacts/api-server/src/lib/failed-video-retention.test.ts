@@ -181,23 +181,26 @@ describe("selectRetainedVideos", () => {
 
   /**
    * AND IT SPENDS NOTHING, which the case above cannot tell apart from a
-   * refusal filtered out at the push.
+   * refusal dropped at the push.
    *
-   * A selector that still adds the refused file's size to what it has spent
-   * returns exactly the same paths whenever the budget is generous. Here the
-   * budget fits one file and the refused one is first in the rank, so the
-   * arithmetic is the only thing deciding whether the retryable one survives.
+   * TWO RETRYABLE FILES BEHIND THE REFUSED ONE, and the count is the point.
+   * With one, a selector that spends the refused file's bytes and then drops
+   * it leaves nothing retained, the zero-budget floor puts the retryable file
+   * back, and this test passes against the very thing it claims to kill.
+   * Measured. With two, the over-spend evicts the second, the floor never
+   * fires, and the arithmetic is what the assertion reads.
    */
   it("does not let a refused walkthrough evict a retryable one", () => {
     const kept = selectRetainedVideos(
       [
-        candidate("/refused", "2026-08-29T11:00:00Z", 400 * MB, true),
-        candidate("/retryable", "2026-08-29T09:00:00Z", 400 * MB),
+        candidate("/refused", "2026-08-29T12:00:00Z", 400 * MB, true),
+        candidate("/newer", "2026-08-29T11:00:00Z", 400 * MB),
+        candidate("/older", "2026-08-29T10:00:00Z", 400 * MB),
       ],
-      500 * MB,
+      800 * MB,
     );
 
-    expect(kept).toEqual(["/retryable"]);
+    expect(kept).toEqual(["/newer", "/older"]);
   });
 
   /**
@@ -623,6 +626,7 @@ describe("enforceFailedVideoRetention", () => {
     const newer = video("newer.mov", 400);
     const older = video("older.mov", 400);
     const warn = vi.fn();
+    const info = vi.fn();
 
     const outcome = await enforceFailedVideoRetention({
       readFailedVideos: async () => [
@@ -643,11 +647,15 @@ describe("enforceFailedVideoRetention", () => {
       // deliberately: this pass is about to free them, so excluding them would
       // shrink the budget and evict a retryable file for space that is coming.
       freeBytes: async () => DISK_LOW_BYTES - 400,
-      log: { warn, info: vi.fn() },
+      log: { warn, info },
     });
 
     expect(outcome.removed).toBe(1);
     expect(outcome.removedRefused).toBe(1);
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ videoPath: refused, refused: true }),
+      expect.stringContaining("removed a failed job's walkthrough"),
+    );
     expect(fs.existsSync(refused)).toBe(false);
     expect(fs.existsSync(newer)).toBe(true);
     expect(fs.existsSync(older)).toBe(true);
@@ -660,6 +668,52 @@ describe("enforceFailedVideoRetention", () => {
     );
     expect(warn).not.toHaveBeenCalledWith(
       expect.anything(),
+      expect.stringContaining("past the retention budget"),
+    );
+  });
+
+  /**
+   * BOTH KINDS OF REMOVAL IN ONE PASS, which is the only shape that pins
+   * either counter.
+   *
+   * Every other case here removes files of a single kind, so `removed` and
+   * `removedRefused` are equal and a counter that ignores `refused` entirely
+   * survives. So does a budget line that reports the total instead of its own
+   * share, which is the false attribution the split exists to remove.
+   */
+  it("counts and reports the two kinds of removal separately", async () => {
+    const refused = video("mixed-refused.mov", 400);
+    const newer = video("mixed-newer.mov", 400);
+    const older = video("mixed-older.mov", 400);
+    const warn = vi.fn();
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+        { videoPath: newer, failedAt: at("2026-08-29T11:00:00Z"), error: null },
+        { videoPath: older, failedAt: at("2026-08-29T10:00:00Z"), error: null },
+      ],
+      // A budget of 400: one retryable file fits, the second is evicted for
+      // space, and the refused one goes by the rule rather than the arithmetic.
+      freeBytes: async () => DISK_LOW_BYTES - 800,
+      log: { warn, info: vi.fn() },
+    });
+
+    expect(outcome.removed).toBe(2);
+    expect(outcome.removedRefused).toBe(1);
+    expect(fs.existsSync(refused)).toBe(false);
+    expect(fs.existsSync(newer)).toBe(true);
+    expect(fs.existsSync(older)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ removedRefused: 1 }),
+      expect.stringContaining("cannot be retried"),
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ removedForBudget: 1 }),
       expect.stringContaining("past the retention budget"),
     );
   });

@@ -40,11 +40,12 @@ export type FailedVideoCandidate = {
   /**
    * Did the analysis provider refuse these exact bytes?
    *
-   * REQUIRED, not optional, and that is what makes it safe. Optional would let
-   * any fixture or caller that forgets it classify a refused walkthrough as
-   * retryable, which is the failure this field exists to prevent, and the
-   * rendered-SQL pin cannot see a fake's projection. A missing field is a
-   * compile error instead.
+   * REQUIRED, not optional. Optional would let a caller that forgets it
+   * classify a refused walkthrough as retryable by omission, and the
+   * rendered-SQL pin cannot see a fake's projection, so nothing else would
+   * notice. A caller has to decide; a missing field is a compile error. The
+   * test helper in this module's spec decides `false` by default, so selector
+   * fixtures opt out deliberately rather than by accident.
    */
   refused: boolean;
 };
@@ -101,29 +102,31 @@ export function retentionBudget(
  * happened to return, which is a test that passes until it does not.
  *
  * A REFUSED WALKTHROUGH IS NOT A CANDIDATE AT ALL, ahead of the rank and ahead
- * of the arithmetic. The provider read those exact bytes and said no, so the
- * retry control is already withheld and nothing in the product will open the
- * file again. Ranking it last instead would hold it until something else
- * needed the space, which leaves a walkthrough nobody can act on outliving one
- * somebody can whenever the disk is roomy.
+ * of the arithmetic. The provider read those exact bytes and said no, and the
+ * current bundle renders no Retry for that, so holding the file preserves only
+ * a window a bundle cached before the deploy can still press. Ranking it last
+ * instead would hold it until something else needed the space, which leaves a
+ * walkthrough nobody can act on outliving one somebody can whenever the disk
+ * is roomy.
  */
 export function selectRetainedVideos(
   candidates: readonly FailedVideoCandidate[],
   budgetBytes: number,
 ): string[] {
-  const ordered = [...candidates].sort((a, b) => {
-    const byTime = b.failedAt.getTime() - a.failedAt.getTime();
-    return byTime !== 0 ? byTime : a.videoPath.localeCompare(b.videoPath);
-  });
+  // ONE PLACE, ahead of both the rank and the arithmetic. A refusal dropped
+  // at the push still spends bytes and evicts a retryable file to pay for one
+  // it is not keeping; a refusal dropped only from the loop comes back through
+  // the floor below. Removing it from the population answers both at once.
+  const ordered = candidates
+    .filter((c) => !c.refused)
+    .sort((a, b) => {
+      const byTime = b.failedAt.getTime() - a.failedAt.getTime();
+      return byTime !== 0 ? byTime : a.videoPath.localeCompare(b.videoPath);
+    });
 
   const retained: string[] = [];
   let spent = 0;
   for (const candidate of ordered) {
-    // BEFORE THE ARITHMETIC, not merely before the push. A refused walkthrough
-    // that still adds its size to `spent` evicts a retryable one to pay for a
-    // file it is not keeping, and returns the same paths as this does whenever
-    // the budget is generous, so the obvious test cannot tell the two apart.
-    if (candidate.refused) continue;
     if (spent + candidate.sizeBytes > budgetBytes) continue;
     spent += candidate.sizeBytes;
     retained.push(candidate.videoPath);
@@ -140,15 +143,11 @@ export function selectRetainedVideos(
   // live uploads, not from these files, so the delete buys the disk a moment
   // and costs several people a drive back to a jobsite.
   //
-  // One file, the newest failure somebody can still retry. What actually
-  // answers a full disk is the orphan sweep and the upload ceiling, not this.
-  // The newest RETRYABLE one, never the head of the ordering: at a budget of
-  // zero the floor is the only thing keeping anything, so reaching for
-  // `ordered[0]` would hand back a file nobody can open and delete the one
-  // somebody is pressing Retry on. Nothing retryable means nothing to floor to.
-  if (retained.length === 0) {
-    const newestRetryable = ordered.find((c) => !c.refused);
-    if (newestRetryable) retained.push(newestRetryable.videoPath);
+  // One file, the newest failure somebody can still retry, since refusals are
+  // no longer in `ordered`. What actually answers a full disk is the orphan
+  // sweep and the upload ceiling, not this.
+  if (retained.length === 0 && ordered.length > 0) {
+    retained.push(ordered[0].videoPath);
   }
   return retained;
 }
@@ -355,10 +354,17 @@ export async function enforceFailedVideoRetention(
       await unlink(candidate.videoPath);
       removed++;
       if (candidate.refused) removedRefused++;
+      // NAMED, not just counted. This is the only record of which piece of
+      // irreplaceable client footage went, and the counts below cannot answer
+      // that question after a classification turns out to have been wrong.
+      log.info(
+        { videoPath: candidate.videoPath, refused: candidate.refused },
+        "removed a failed job's walkthrough",
+      );
     } catch (err) {
       log.warn(
-        { err, videoPath: candidate.videoPath },
-        "could not remove a failed job's walkthrough past the retention budget",
+        { err, videoPath: candidate.videoPath, refused: candidate.refused },
+        "could not remove a failed job's walkthrough",
       );
     }
   }
@@ -374,7 +380,7 @@ export async function enforceFailedVideoRetention(
   }
   if (removed > removedRefused) {
     log.warn(
-      { removed: removed - removedRefused, budget, totalFailedBytes },
+      { removedForBudget: removed - removedRefused, budget, totalFailedBytes },
       "removed failed walkthroughs past the retention budget",
     );
   }

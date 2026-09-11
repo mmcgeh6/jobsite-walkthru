@@ -185,7 +185,15 @@ vi.mock("./logger", () => ({ logger }));
  * sweep block.
  */
 const enforceFailedVideoRetention = vi.hoisted(() =>
-  vi.fn(async () => ({ retained: new Set<string>(), removed: 0 })),
+  vi.fn<
+    () => Promise<
+      import("./failed-video-retention").FailedVideoRetentionOutcome
+    >
+  >(async () => ({
+    retained: new Set<string>(),
+    removed: 0,
+    removedRefused: 0,
+  })),
 );
 vi.mock("./failed-video-retention", () => ({ enforceFailedVideoRetention }));
 
@@ -358,6 +366,7 @@ beforeEach(() => {
   enforceFailedVideoRetention.mockResolvedValue({
     retained: new Set<string>(),
     removed: 0,
+    removedRefused: 0,
   });
   logger.warn.mockReset();
   logger.info.mockReset();
@@ -1876,6 +1885,7 @@ describe("the orphaned video sweep", () => {
     enforceFailedVideoRetention.mockResolvedValue({
       retained: new Set([retained]),
       removed: 0,
+      removedRefused: 0,
     });
     selectResults = [[]];
 
