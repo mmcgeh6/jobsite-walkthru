@@ -280,12 +280,15 @@ class RetryRaceLost extends Error {}
 // written when it was not. It used to close on its own: the terminal write ran
 // retention inline, the file went in that step, and this route's own read then
 // found nothing to run over and answered the 409 it always did. Retention
-// holds a refusal for `REFUSED_WALKTHROUGH_HOLD_MS` instead, so for that week
-// the press finds a file, runs the same bytes past the provider, and lands on
-// the same refusal rather than on the 409. Nothing is lost by it and the
-// current bundle still renders no control, so it costs one run; refusing it
-// here needs a sentence of its own, since the 409's fixed pair says the video
-// is no longer stored, which is exactly what it no longer is.
+// holds a refusal for `REFUSED_WALKTHROUGH_HOLD_MS` instead, inside a byte
+// budget of its own, so while that budget is keeping the file the press finds
+// it, runs the same bytes past the provider, and lands on the same refusal
+// rather than on the 409. A disk tight enough to leave the hold nothing to
+// spend purges the refusal in its terminal pass as before, and this route
+// answers the 409 straight away. Nothing is lost either way and the current
+// bundle still renders no control, so it costs one run; refusing it here needs
+// a sentence of its own, since the 409's fixed pair says the video is no
+// longer stored, which is exactly what it no longer is.
 router.post("/:jobId/retry", async (req: Request, res: Response) => {
   const jobId = Number(req.params.jobId);
   if (!Number.isInteger(jobId) || jobId <= 0) {
