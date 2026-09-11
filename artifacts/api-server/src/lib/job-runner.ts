@@ -16,7 +16,11 @@ import {
   isRetryableRunFailure,
   isTerminalRunFailure,
 } from "./retryable-run-failure";
-import { REFUSED_WALKTHROUGH } from "./refused-walkthrough";
+import {
+  REFUSED_WALKTHROUGH,
+  isRefusedWalkthroughMessage,
+} from "./refused-walkthrough";
+import { resolveVideoMimeType } from "./video-mime";
 import { enforceFailedVideoRetention } from "./failed-video-retention";
 import {
   archiveWalkthrough,
@@ -966,7 +970,8 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // above is terminal on attempt one and reaches this branch the same way.
       // What happens next is retention's call, not this one. For a refusal
       // that call is made a few lines below, in the same step, and its answer
-      // is to delete the file.
+      // is to hold the file for `REFUSED_WALKTHROUGH_HOLD_MS` inside a byte
+      // budget of its own, then purge it when either bound runs out.
       //
       // Two paragraphs used to sit here arguing the split. The first claimed an
       // unconditional keep and described code this branch never ran; the second
@@ -1107,6 +1112,43 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // `DRAIN_RETRY_MS`. The hourly sweep runs the same pass, so the cost of
   // losing this one is that the budget is enforced late rather than not at all.
   if (recorded === "failed") {
+    // BEFORE THE PASS THAT CAN UNLINK IT, and off the terminal write's critical
+    // path, which is why it is here rather than beside the classification: a
+    // stat must never cost the project manager their failure row.
+    //
+    // WHY THESE FOUR. A refusal can be wrong, and once the hold expires the
+    // file is gone, so this line is the only thing left to tell a wrong
+    // refusal from a real one. The size says whether the upload arrived whole,
+    // the name says what the phone called it, and the two labels together say
+    // whether our own fallback relabelled a recording into something the
+    // provider then rejected.
+    //
+    // THE NAME IS HERE ON PURPOSE, and it does not contradict `gemini.ts`
+    // keeping it from the provider: that boundary is about what a third party
+    // is told, and this is our own log, which already carries the jobsite
+    // folder from the archive. The stat is deliberately unguarded, unlike the
+    // two other readers of this column, because its answer is a number for
+    // this line and never a path to act on.
+    if ("error" in outcome && isRefusedWalkthroughMessage(outcome.error)) {
+      const sizeBytes = await fs.promises
+        .stat(job.videoPath)
+        .then((stat) => stat.size)
+        .catch(() => null);
+      logger.warn(
+        {
+          jobId: job.id,
+          sizeBytes,
+          originalFilename: job.originalFilename,
+          suppliedMimeType: job.mimeType,
+          resolvedMimeType: resolveVideoMimeType(
+            job.mimeType,
+            job.originalFilename,
+          ),
+        },
+        "the provider refused this walkthrough; recording what was sent before retention purges it",
+      );
+    }
+
     try {
       await enforceFailedVideoRetention();
     } catch (err) {
@@ -1810,9 +1852,10 @@ export async function reconcileInterruptedJobs(): Promise<{
  *
  * THE KEEP SET HAS THREE CLASSES NOW, not two. `queued` and `running` are the
  * live work; the third is the failed walkthroughs `failed-video-retention.ts`
- * chose to keep, so a project manager can retry them. That module is also what
- * evicts the ones past its budget, and this pass takes its answer rather than
- * forming its own.
+ * chose to keep: the retryable ones, so a project manager can retry them, and
+ * the refused ones it is holding for a week in case the refusal was wrong.
+ * That module is also what evicts the ones past either budget, and this pass
+ * takes its answer rather than forming its own.
  *
  * Must run AFTER reconcileInterruptedJobs, so that requeued jobs are back in
  * `queued` and their videos are protected. Raised by cross-model review.

@@ -486,7 +486,7 @@ the long entries were 65% of it when the split was made.
 - **An interrupted walkthrough is counted at the server, not on the upload screen, and the pair around multer has a fixed placement.** [Full entry](docs/GOTCHAS.md#an-interrupted-walkthrough-is-counted-at-the-server)
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
-  (`gemini.ts` `resolveVideoMimeType`).
+  (`video-mime.ts` `resolveVideoMimeType`).
 
 - **The analysis provider is never told the uploader's filename, and two file-naming producers keep that true.** [Full entry](docs/GOTCHAS.md#the-analysis-provider-is-never-told-the-uploaders-filename)
 

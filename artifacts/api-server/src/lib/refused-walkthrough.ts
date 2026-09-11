@@ -39,11 +39,12 @@ export const REFUSED_WALKTHROUGH =
  * sweep evicts by byte budget rather than by age, so a refused row can outlive
  * any window. Removing a member is the one edit this list must never take.
  *
- * THE COST OF A FALSE POSITIVE HERE IS NOW A DELETED WALKTHROUGH, not only a
- * suppressed control: the terminal write runs retention inline, so a refused
- * walkthrough is unlinked in the same drain step that classifies it.
- * A sentence added here that a non-refusal could also carry deletes footage a
- * project manager could still have retried.
+ * THE COST OF A FALSE POSITIVE HERE IS STILL A DELETED WALKTHROUGH, not only a
+ * suppressed control. Retention holds a refusal for a week rather than
+ * unlinking it in the drain step that classifies it, so the deletion is
+ * deferred rather than avoided, and a refusal the hold's byte budget cannot fit
+ * is unlinked on that same pass. A sentence added here that a non-refusal could
+ * also carry deletes footage a project manager could still have retried.
  */
 export const REFUSAL_MESSAGES: readonly string[] = Object.freeze([
   REFUSED_WALKTHROUGH,

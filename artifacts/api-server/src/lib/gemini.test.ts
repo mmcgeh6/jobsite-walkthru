@@ -134,8 +134,9 @@ vi.mock("node:fs", fsReads.factory);
 vi.mock("fs/promises", fsReads.promisesFactory);
 vi.mock("node:fs/promises", fsReads.promisesFactory);
 
-// resolveVideoMimeType and describeFileRejection are the pure seams in
-// gemini.ts.
+// describeFileRejection is the pure seam in gemini.ts. resolveVideoMimeType
+// now lives in video-mime.ts and is exercised here through gemini.ts's
+// re-export, which is what keeps that re-export honest.
 // analyzeVideo IS exercised, in the two blocks near the end of this file: the
 // SDK is stubbed at file scope, and the ten minute poll is reached with fake
 // timers rather than waited out. An earlier version of this comment said the

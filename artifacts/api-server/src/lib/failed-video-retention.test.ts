@@ -17,6 +17,12 @@ process.env.DATA_DIR = tempRoot;
 const { enforceFailedVideoRetention, retentionBudget, selectRetainedVideos } =
   await import("./failed-video-retention");
 const { FAILED_VIDEO_BUDGET_BYTES } = await import("./failed-video-retention");
+const {
+  refusedHoldBudget,
+  selectHeldRefusedVideos,
+  REFUSED_WALKTHROUGH_HOLD_BYTES,
+  REFUSED_WALKTHROUGH_HOLD_MS,
+} = await import("./failed-video-retention");
 const { DISK_LOW_BYTES } = await import("./orphan-artifact-sweep");
 const { VIDEOS_DIR } = await import("./storage-paths");
 const { REFUSED_WALKTHROUGH } = await import("./refused-walkthrough");
@@ -782,5 +788,391 @@ describe("enforceFailedVideoRetention", () => {
 
     expect(outcome.retained.has(outside)).toBe(true);
     expect(fs.existsSync(outside)).toBe(true);
+  });
+  /**
+   * THE HOLD, end to end, and the fixture is built so the budget binds exactly.
+   *
+   * 800 bytes of failed walkthroughs plus a free reading of exactly the
+   * reserve: retention may spend 800, keeps the 400 byte retryable file, and
+   * the hold is then credited with what retention actually kept rather than
+   * with the nominal retryable budget. That leaves the hold 400, which is the
+   * refused file to the byte. A hold that reserved `FAILED_VIDEO_BUDGET_BYTES`
+   * instead would compute zero here and delete the recording, which is the
+   * shape this whole card is about.
+   */
+  it("holds a refusal from inside the window instead of unlinking it", async () => {
+    const refused = video("held-refused.mov", 400);
+    const retryable = video("held-retryable.mov", 400);
+    const info = vi.fn();
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+        {
+          videoPath: retryable,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
+      ],
+      freeBytes: async () => DISK_LOW_BYTES,
+      now: () => at("2026-08-30T12:00:00Z"),
+      log: { warn: vi.fn(), info },
+    });
+
+    expect(outcome.removed).toBe(0);
+    expect(outcome.removedRefused).toBe(0);
+    expect(outcome.retained.has(refused)).toBe(true);
+    expect(fs.existsSync(refused)).toBe(true);
+    expect(fs.existsSync(retryable)).toBe(true);
+  });
+
+  /**
+   * THE PURGE, which is the other half and the reason the hold is a hold
+   * rather than an exemption. Same fixture, same disk, only the clock moves.
+   */
+  it("purges a refusal once the hold has run out, and names the file", async () => {
+    const refused = video("expired-refused.mov", 400);
+    const retryable = video("expired-retryable.mov", 400);
+    const info = vi.fn();
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+        {
+          videoPath: retryable,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
+      ],
+      freeBytes: async () => DISK_LOW_BYTES,
+      now: () => at("2026-09-06T12:00:01Z"),
+      log: { warn: vi.fn(), info },
+    });
+
+    expect(outcome.removed).toBe(1);
+    expect(outcome.removedRefused).toBe(1);
+    expect(fs.existsSync(refused)).toBe(false);
+    expect(fs.existsSync(retryable)).toBe(true);
+    // NAMED. The counts cannot answer which piece of irreplaceable footage
+    // went once a classification turns out to have been wrong.
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ videoPath: refused, refused: true }),
+      expect.stringContaining("removed a failed job's walkthrough"),
+    );
+  });
+
+  /**
+   * THE HOLD IS BOUNDED BY BYTES AS WELL AS BY TIME, and without this the fix
+   * introduces the failure the module was built to prevent: seven days of
+   * refusals beyond every reclaim path on a 10GB disk.
+   *
+   * Nothing free and nothing retryable, so the hold may spend the failed bytes
+   * less the reserve, which is zero. The refusal is inside its window and is
+   * deleted anyway.
+   */
+  it("purges a refusal inside its window when the disk has nothing to spare", async () => {
+    const refused = video("squeezed-refused.mov", 400);
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+        },
+      ],
+      freeBytes: async () => 0,
+      now: () => at("2026-08-30T12:00:00Z"),
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(outcome.removedRefused).toBe(1);
+    expect(fs.existsSync(refused)).toBe(false);
+  });
+});
+
+describe("refusedHoldBudget", () => {
+  /**
+   * THE SAME CONTRACT SHAPE AS `retentionBudget`, with one term added, and the
+   * added term is the whole point. The hold is decided LAST, from what the
+   * retryable population actually kept, not from the nominal retryable budget.
+   *
+   * Reserving the nominal 2GiB instead makes the expression non-zero only when
+   * held bytes plus free space exceed 3GiB, and steady-state free space on this
+   * volume is well under that. The hold would then be inert in exactly the
+   * state it exists for, and every assertion about the pure function would
+   * still pass.
+   */
+  it("spends the nominal hold when the disk has room", () => {
+    expect(refusedHoldBudget(0, 6 * 1024 * MB, 0)).toBe(
+      REFUSED_WALKTHROUGH_HOLD_BYTES,
+    );
+  });
+
+  it("shrinks to what is left above the reserve when the disk is tight", () => {
+    const totalFailed = 1536 * MB;
+    expect(refusedHoldBudget(totalFailed, 0, 0)).toBe(
+      totalFailed - DISK_LOW_BYTES,
+    );
+  });
+
+  it("credits what retention kept, byte for byte", () => {
+    const totalFailed = 1536 * MB;
+    const kept = 200 * MB;
+    expect(refusedHoldBudget(totalFailed, 0, kept)).toBe(
+      totalFailed - DISK_LOW_BYTES - kept,
+    );
+  });
+
+  /**
+   * THE BAND WHERE THE FAILED POPULATION ALONE DECIDES THE SIGN, two fixtures
+   * either side of it. A budget that dropped `totalCandidateBytes` from the sum
+   * answers zero for both and passes every other case in this block.
+   */
+  it("answers zero just below the reserve and the remainder just above it", () => {
+    expect(refusedHoldBudget(DISK_LOW_BYTES - 1, 0, 0)).toBe(0);
+    expect(refusedHoldBudget(DISK_LOW_BYTES + 100, 0, 0)).toBe(100);
+  });
+
+  it("floors at zero rather than asking for a negative amount", () => {
+    expect(refusedHoldBudget(0, 0, 4 * MB)).toBe(0);
+  });
+
+  /** The same asymmetry `retentionBudget` states: a null means we do not know. */
+  it("falls back to the nominal hold when free space cannot be read", () => {
+    expect(refusedHoldBudget(0, null, 6 * 1024 * MB)).toBe(
+      REFUSED_WALKTHROUGH_HOLD_BYTES,
+    );
+  });
+});
+
+describe("selectHeldRefusedVideos", () => {
+  const NOW = at("2026-09-05T12:00:00Z");
+
+  it("holds a refusal from inside the window", () => {
+    expect(
+      selectHeldRefusedVideos(
+        [candidate("/r", "2026-09-04T12:00:00Z", 10, true)],
+        NOW,
+        1000,
+      ),
+    ).toEqual(["/r"]);
+  });
+
+  it("drops one whose window has run out", () => {
+    expect(
+      selectHeldRefusedVideos(
+        [candidate("/r", "2026-08-28T11:59:59Z", 10, true)],
+        NOW,
+        1000,
+      ),
+    ).toEqual([]);
+  });
+
+  /**
+   * THE BOUNDARY, exactly at the window, and it purges. Derived from the
+   * constant rather than written as a literal date, so the pair still means
+   * "one tick inside" and "exactly at" if the window is ever changed.
+   */
+  it("purges at exactly the window and holds one tick inside it", () => {
+    const edge = new Date(NOW.getTime() - REFUSED_WALKTHROUGH_HOLD_MS);
+    const inside = new Date(edge.getTime() + 1);
+
+    expect(
+      selectHeldRefusedVideos(
+        [{ videoPath: "/edge", failedAt: edge, sizeBytes: 10, refused: true }],
+        NOW,
+        1000,
+      ),
+    ).toEqual([]);
+    expect(
+      selectHeldRefusedVideos(
+        [
+          {
+            videoPath: "/inside",
+            failedAt: inside,
+            sizeBytes: 10,
+            refused: true,
+          },
+        ],
+        NOW,
+        1000,
+      ),
+    ).toEqual(["/inside"]);
+  });
+
+  /**
+   * THE NEGATIVE CONTROL. A retryable walkthrough is `selectRetainedVideos`'s
+   * to judge, and holding one here would pay for it twice out of two budgets
+   * and put free space below the reserve.
+   */
+  it("never holds a walkthrough that was not refused", () => {
+    expect(
+      selectHeldRefusedVideos(
+        [candidate("/retryable", "2026-09-04T12:00:00Z", 10, false)],
+        NOW,
+        1000,
+      ),
+    ).toEqual([]);
+  });
+
+  /** The same accumulate rule as retention: a file that fits, fits. */
+  it("skips one that does not fit and holds a smaller, older one that does", () => {
+    expect(
+      selectHeldRefusedVideos(
+        [
+          candidate("/big", "2026-09-04T12:00:00Z", 900, true),
+          candidate("/small", "2026-09-03T12:00:00Z", 50, true),
+        ],
+        NOW,
+        500,
+      ),
+    ).toEqual(["/small"]);
+  });
+
+  /**
+   * NO FLOOR HERE, and that is the difference from `selectRetainedVideos`.
+   * The retryable floor exists because a Retry control the PM can press is
+   * worth a byte over the reserve; a refusal has no control beside it, so
+   * holding one past the bound would be hoarding footage nobody can act on
+   * while the disk fills.
+   */
+  it("holds nothing at all when the budget is zero", () => {
+    expect(
+      selectHeldRefusedVideos(
+        [candidate("/r", "2026-09-04T12:00:00Z", 10, true)],
+        NOW,
+        0,
+      ),
+    ).toEqual([]);
+  });
+
+  it("breaks a tie on the path, so the answer does not depend on row order", () => {
+    const rows = [
+      candidate("/b", "2026-09-04T12:00:00Z", 10, true),
+      candidate("/a", "2026-09-04T12:00:00Z", 10, true),
+    ];
+    expect(selectHeldRefusedVideos(rows, NOW, 10)).toEqual(["/a"]);
+    expect(selectHeldRefusedVideos([...rows].reverse(), NOW, 10)).toEqual([
+      "/a",
+    ]);
+  });
+
+  it("holds the newer refusal first when the budget only fits one", () => {
+    expect(
+      selectHeldRefusedVideos(
+        [
+          candidate("/older", "2026-09-03T12:00:00Z", 10, true),
+          candidate("/newer", "2026-09-04T12:00:00Z", 10, true),
+        ],
+        NOW,
+        10,
+      ),
+    ).toEqual(["/newer"]);
+  });
+});
+
+/**
+ * THE INVARIANT THE TWO BUDGETS EXIST TO KEEP, composed the way the pass
+ * composes them, over three disk states.
+ *
+ * Stated as an implication rather than flatly, because the retryable floor can
+ * breach the reserve on its own by design: it keeps one walkthrough somebody
+ * can still press Retry on. What this asserts is that the HOLD never makes that
+ * worse.
+ *
+ * THE THIRD ROW IS THE ONE THAT BINDS, and it is worth naming because the
+ * other two do not. A hold budget that forgot to credit `retryableKeptBytes`
+ * double-spends the same free space, and on a disk under the reserve that is
+ * 876MB of budget against the correct 376MB: it holds all 700MB of refusals
+ * instead of 300MB and lands 324MB below the reserve. On the roomy disk and at
+ * the reserve the refused population is smaller than either budget, so both
+ * answer the same set and a reader trimming this to "the binding row" would
+ * delete the only row that goes red.
+ */
+describe("the hold never takes free space below the reserve", () => {
+  const population = [
+    candidate("/refused-new", "2026-09-04T12:00:00Z", 400 * MB, true),
+    candidate("/refused-old", "2026-09-02T12:00:00Z", 300 * MB, true),
+    candidate("/retryable-new", "2026-09-04T11:00:00Z", 500 * MB),
+    candidate("/retryable-old", "2026-09-01T11:00:00Z", 600 * MB),
+  ];
+  const total = population.reduce((sum, c) => sum + c.sizeBytes, 0);
+  const NOW = at("2026-09-05T12:00:00Z");
+
+  it.each([
+    ["a roomy disk", 8 * 1024 * MB],
+    ["a disk at the reserve", DISK_LOW_BYTES],
+    ["a disk under the reserve", 100 * MB],
+  ])("holds within the reserve on %s", (_label, free) => {
+    const sizeOf = (paths: string[]) =>
+      paths.reduce(
+        (sum, p) => sum + population.find((c) => c.videoPath === p)!.sizeBytes,
+        0,
+      );
+
+    const retained = selectRetainedVideos(
+      population,
+      retentionBudget(total, free),
+    );
+    const held = selectHeldRefusedVideos(
+      population,
+      NOW,
+      refusedHoldBudget(total, free, sizeOf(retained)),
+    );
+
+    const freeAfterRetention = free + total - sizeOf(retained);
+    const freeAfterHold = freeAfterRetention - sizeOf(held);
+
+    if (freeAfterRetention >= DISK_LOW_BYTES) {
+      expect(freeAfterHold).toBeGreaterThanOrEqual(DISK_LOW_BYTES);
+    } else {
+      // Already breached by the retryable floor, so the hold's only duty is to
+      // add nothing to it.
+      expect(freeAfterHold).toBe(freeAfterRetention);
+    }
+  });
+
+  /**
+   * THE ELSE BRANCH ABOVE, REACHED. None of the three disk states gets there:
+   * they leave 8892MB, 1724MB and 1400MB free against a 1024MB reserve, so the
+   * implication's second half had never once run and could have been written
+   * wrong. It needs the retryable FLOOR to fire, which the three rows never
+   * make it do, so it needs a population of its own.
+   */
+  it("adds nothing when the retryable floor has already breached the reserve", () => {
+    const floored = [
+      candidate("/refused", "2026-09-04T12:00:00Z", 100 * MB, true),
+      candidate("/retryable", "2026-09-04T11:00:00Z", 900 * MB),
+    ];
+    const total = 1000 * MB;
+    const free = 0;
+
+    const retained = selectRetainedVideos(
+      floored,
+      retentionBudget(total, free),
+    );
+    // The budget clamps to zero and the floor keeps it regardless.
+    expect(retentionBudget(total, free)).toBe(0);
+    expect(retained).toEqual(["/retryable"]);
+
+    const freeAfterRetention = free + total - 900 * MB;
+    expect(freeAfterRetention).toBeLessThan(DISK_LOW_BYTES);
+
+    const held = selectHeldRefusedVideos(
+      floored,
+      at("2026-09-05T12:00:00Z"),
+      refusedHoldBudget(total, free, 900 * MB),
+    );
+    expect(refusedHoldBudget(total, free, 900 * MB)).toBe(0);
+    expect(held).toEqual([]);
   });
 });
