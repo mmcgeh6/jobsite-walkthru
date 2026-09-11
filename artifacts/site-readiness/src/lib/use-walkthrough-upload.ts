@@ -77,6 +77,9 @@ export type UploadState =
   | { status: "stopped" }
   | { status: "failed"; failure: UploadFailure };
 
+/** One object, so a fenced render does not hand out a new one every time. */
+const IDLE: UploadState = { status: "idle" };
+
 const GENERIC_REFUSAL = "The upload could not be queued.";
 
 /**
@@ -328,6 +331,10 @@ export function useWalkthroughUpload(options: {
   // person has started a second attempt. A handler whose token is stale returns
   // without touching anything.
   const attemptRef = useRef(0);
+  // Who the state below is ABOUT, which is not the same question as who is
+  // looking at it. Carried as a ref rather than in the state itself so a
+  // settled outcome can be fenced without rewriting every place that sets it.
+  const ownerRef = useRef<UploadOwner | null>(null);
 
   const mutation = useMutation({
     ...walkthroughUploadMutationOptions,
@@ -562,6 +569,7 @@ export function useWalkthroughUpload(options: {
   const start = useCallback(
     (input: WalkthroughUploadInput, owner: UploadOwner) => {
       attemptRef.current += 1;
+      ownerRef.current = owner;
       bandRef.current = null;
       bodyFullySentRef.current = false;
       setState({ status: "starting" });
@@ -637,5 +645,37 @@ export function useWalkthroughUpload(options: {
     state.status === "sending" ||
     state.status === "finishing";
 
-  return { state, announcement, start, stop, reset, isBusy };
+  /**
+   * THE SAME FENCE, ASKED AT RENDER RATHER THAN AT THE ANSWER.
+   *
+   * A fence in the callbacks governs only an outcome that ARRIVES after the
+   * tab changed hands. An outcome that was already on screen when it changed
+   * is state nothing revisits: the tree does not unmount, no effect clears it,
+   * and the only things that call `reset` are gestures. So the previous
+   * person's failure panel stands there for the newcomer with `onRetry` wired
+   * to THEIR Generate, and one tap re-sends a walkthrough under an account
+   * whose key slot is empty, which mints a fresh key and files a second report
+   * with the general contractor.
+   *
+   * ONLY THE SETTLED STATES. `isBusy` above reads the raw state on purpose: a
+   * transfer that is still running has to keep Generate blocked whoever is
+   * holding the phone, and hiding it here would let a second upload start
+   * beside the first.
+   */
+  const outcomeOwner = ownerRef.current;
+  const disowned = outcomeOwner !== null && handedOver(outcomeOwner);
+  const settledOutcome =
+    state.status === "failed" || state.status === "stopped";
+
+  return {
+    state: disowned && settledOutcome ? IDLE : state,
+    // Not narrowed to the settled sentence, because the residue is whatever
+    // was said last and none of it was addressed to this person. Emptying a
+    // live region is silent; only new text speaks.
+    announcement: disowned ? "" : announcement,
+    start,
+    stop,
+    reset,
+    isBusy,
+  };
 }

@@ -267,6 +267,52 @@ describe("an answer that lands after the phone changed hands", () => {
   });
 });
 
+describe("a failure this screen was ALREADY showing when the phone changed hands", () => {
+  /**
+   * The other half of the same defect, and the half a fence at the callback
+   * cannot reach. The hook's own state is not component state this page owns,
+   * so a failure that painted while the previous person was still looking is
+   * standing there when the tab changes hands, with `onRetry` wired to the
+   * CURRENT person's Generate: one tap re-sends the previous person's
+   * walkthrough under the newcomer, whose key slot is empty, so the server
+   * sees a fresh key and files a second report with the general contractor.
+   */
+  it("stops speaking to the next person, and speaks again to the one it belongs to", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    // The whole body went and THEN the link died, which is the one failure
+    // that leaves "did the server receive it" open. It is the case that arms
+    // the resend and blocks Generate behind an acknowledgement, so it is the
+    // one worth driving here.
+    request.uploadComplete();
+    request.failTransport();
+
+    expect(await screen.findByTestId("upload-failure")).toBeTruthy();
+    expect(
+      screen.getByText(/that walkthrough may already be building/i),
+    ).toBeTruthy();
+
+    await handOverTo(queryClient, OTHER_USER);
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+    // The page's one live region. A panel taken down while the sentence still
+    // stands is the same leak, read aloud.
+    expect(screen.queryByText(/the upload did not finish/i)).toBeNull();
+    // Generate is the newcomer's own again, never blocked over a receipt only
+    // the previous person has any doubt about.
+    expect(
+      screen.queryByText(/that walkthrough may already be building/i),
+    ).toBeNull();
+
+    await handOverTo(queryClient, TEST_USER);
+    expect(await screen.findByTestId("upload-failure")).toBeTruthy();
+  });
+});
+
 describe("the newcomer's own walkthrough", () => {
   it("is still reported to them in full, which is the control for the fence", async () => {
     stubAll();
