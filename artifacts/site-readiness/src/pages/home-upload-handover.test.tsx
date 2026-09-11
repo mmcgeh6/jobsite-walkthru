@@ -867,12 +867,16 @@ describe("the report-ready announcement, for whoever the job belongs to", () => 
     expect(await screen.findByText("Hillside Steel")).toBeTruthy();
 
     jobsByPerson[OTHER_USER.id] = [];
+    // Flushed rather than polled for. The announcement is dispatched inside the
+    // effect that reads the new list, so there is nothing to wait for once the
+    // refetch has committed, and a polling matcher turns a starved CPU into a
+    // failure about a toast that was never going to be late.
     await act(async () => {
       await queryClient.refetchQueries({ queryKey: ["/api/jobs"] });
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(await screen.findByText(/report ready/i)).toBeTruthy();
+    expect(screen.getByText(/report ready/i)).toBeTruthy();
   });
 });
 
