@@ -240,6 +240,14 @@ describe("an answer that lands after the phone changed hands", () => {
     expect(
       xhr.instances.filter((i) => i.url.includes("/api/jobs/")).length,
     ).toBe(0);
+    // AND THE GENERATE IT LEAVES BEHIND IS NOT LOADED. Acceptance is what
+    // normally empties the dropzone, and the fence skips that with the rest of
+    // `onAccepted`, so the previous person's video and jobsite are still
+    // attached. One tap here would file a second report of their walkthrough
+    // under the newcomer, whose key slot is empty, so the block has to say so.
+    expect(
+      screen.getByText(/that video was added by somebody else/i),
+    ).toBeTruthy();
   });
 
   it("paints no failure panel, and speaks none of it, to the newcomer", async () => {
@@ -307,9 +315,22 @@ describe("a failure this screen was ALREADY showing when the phone changed hands
     expect(
       screen.queryByText(/that walkthrough may already be building/i),
     ).toBeNull();
+    // IT IS STILL BLOCKED, for the newcomer's own reason. Taking the panel down
+    // takes its two-tap resend down with it, and the video and the jobsite that
+    // produced it are still attached, so an unqualified Generate here is a
+    // one-tap second report of somebody else's walkthrough.
+    expect(
+      screen.getByText(/that video was added by somebody else/i),
+    ).toBeTruthy();
 
     await handOverTo(queryClient, TEST_USER);
     expect(await screen.findByTestId("upload-failure")).toBeTruthy();
+    // Their own submission is untouched, which is what makes the panel's Retry
+    // a control that can still work.
+    expect(
+      screen.queryByText(/that video was added by somebody else/i),
+    ).toBeNull();
+    expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
   });
 });
 

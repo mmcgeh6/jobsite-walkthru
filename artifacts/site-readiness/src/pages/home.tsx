@@ -834,13 +834,23 @@ export function Home() {
   // jobsite with no idea what the app wants from them.
   const blockedReason = detachedInFlight
     ? "A walkthrough is still uploading. Wait for it to finish."
-    : !file
-      ? "Add a video to continue."
-      : !project
-        ? "Pick a project, or create one, to continue."
-        : receiptUncertain
-          ? "Check Uploads below first. That walkthrough may already be building."
-          : null;
+    : // AHEAD OF "add a video", because there IS one and it is the problem.
+      // The dropzone still holds the walkthrough the previous person sent and
+      // the jobsite they picked, and the two things that were guarding it have
+      // just been taken down with their outcome: acceptance is what empties the
+      // dropzone, and the resend confirm is what made a doubtful failure cost
+      // two taps. Sending from here files a second report of their walkthrough
+      // under this account, whose key slot is empty, so the server sees a fresh
+      // key and the general contractor gets it twice.
+      upload.disowned && file
+      ? "That video was added by somebody else. Choose your own to continue."
+      : !file
+        ? "Add a video to continue."
+        : !project
+          ? "Pick a project, or create one, to continue."
+          : receiptUncertain
+            ? "Check Uploads below first. That walkthrough may already be building."
+            : null;
 
   // The dropzone renders as a real <button> when it is empty and a plain <div>
   // once a file is chosen, rather than as one <div> with an onClick in both
