@@ -103,11 +103,17 @@ export function retentionBudget(
  *
  * A REFUSED WALKTHROUGH IS NOT A CANDIDATE AT ALL, ahead of the rank and ahead
  * of the arithmetic. The provider read those exact bytes and said no, and the
- * current bundle renders no Retry for that, so holding the file preserves only
- * a window a bundle cached before the deploy can still press. Ranking it last
+ * current bundle renders no Retry for that, so it must never compete for the
+ * budget a project manager's retryable upload depends on. Ranking it last
  * instead would hold it until something else needed the space, which leaves a
  * walkthrough nobody can act on outliving one somebody can whenever the disk
  * is roomy.
+ *
+ * It is not deleted on the spot either: `selectHeldRefusedVideos` holds it out
+ * of a SEPARATE budget for a week, so a refusal that turns out to be wrong can
+ * still be looked at. Two budgets rather than one rank, because the two
+ * populations answer different questions and only one of them has a control
+ * beside it.
  */
 export function selectRetainedVideos(
   candidates: readonly FailedVideoCandidate[],
@@ -153,6 +159,106 @@ export function selectRetainedVideos(
 }
 
 /**
+ * How long a refused walkthrough is held before it is purged.
+ *
+ * A REFUSAL CAN BE WRONG, which is the only reason this window exists. The
+ * provider can answer with the invalid-argument code on a file that is fine,
+ * and this product's own mime fallback can label a recording in a way the
+ * provider then rejects. Before this hold the classification and the deletion
+ * happened in the same drain step, so the first person to notice a wrong
+ * refusal found nothing left to look at. Seven days is the span in which a
+ * project manager comes back to a jobsite report at all; past it the recording
+ * is stale enough that re-filming is the answer anyway.
+ */
+export const REFUSED_WALKTHROUGH_HOLD_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The most the hold may ever occupy.
+ *
+ * A WINDOW ALONE WOULD BE A DISK-FILL, and that is not a hypothetical: seven
+ * days of 500MB refusals is half this volume held beyond every reclaim path,
+ * which is the exact failure `FAILED_VIDEO_BUDGET_BYTES` exists to prevent and
+ * takes the whole service down rather than one report. So the hold is bounded
+ * the same way the retryable budget is, by bytes, and the window only decides
+ * which bytes are eligible.
+ *
+ * Half the retryable budget, because a walkthrough somebody can still press
+ * Retry on is worth more disk than one nobody can act on.
+ */
+export const REFUSED_WALKTHROUGH_HOLD_BYTES = 1024 * 1024 * 1024;
+
+/**
+ * The bytes the hold may spend, decided LAST, from what retention actually
+ * kept.
+ *
+ * THE ORDER IS THE DECISION HERE. Subtracting the nominal
+ * `FAILED_VIDEO_BUDGET_BYTES` instead would leave a positive hold only when the
+ * failed population plus free space exceeds 3GiB, and steady-state free space
+ * on this volume is well under that: the hold would be inert in precisely the
+ * state it exists for, while every assertion about it still passed. Crediting
+ * `retryableKeptBytes` asks the real question, which is what is left after the
+ * retryable population has taken its share.
+ *
+ * Otherwise it is `retentionBudget`'s expression, with the same null rule and
+ * the same reasoning: `diskUsage` answers null when it does not know, and
+ * guessing low deletes a recording on no evidence while guessing high holds at
+ * most the nominal cap, which is a bound that is safe on its own.
+ */
+export function refusedHoldBudget(
+  totalFailedBytes: number,
+  freeBytes: number | null,
+  retryableKeptBytes: number,
+): number {
+  if (freeBytes === null) return REFUSED_WALKTHROUGH_HOLD_BYTES;
+  const spendable =
+    totalFailedBytes + freeBytes - DISK_LOW_BYTES - retryableKeptBytes;
+  return Math.min(REFUSED_WALKTHROUGH_HOLD_BYTES, Math.max(0, spendable));
+}
+
+/**
+ * Which refused walkthroughs to hold, newest refusal first, until the budget is
+ * spent.
+ *
+ * NO FLOOR, and that is the one place this deliberately differs from
+ * `selectRetainedVideos`. That floor keeps the newest retryable failure at a
+ * budget of zero because the panel offers a Retry beside it that would
+ * otherwise vanish seconds after it appeared. Nothing sits beside a refusal, so
+ * a floor here would be hoarding footage nobody can act on while the disk
+ * fills, which is the trade this module exists to refuse.
+ *
+ * Everything else matches: the eviction rank is the refusal time, the loop
+ * keeps going past a file that does not fit because the budget is about bytes,
+ * and the tie-break on path stops the answer depending on the order the
+ * database happened to return.
+ *
+ * EXACTLY AT THE WINDOW PURGES. The comparison is strict, so the boundary
+ * belongs to the purge rather than to the hold, and a test can tell the two
+ * apart.
+ */
+export function selectHeldRefusedVideos(
+  candidates: readonly FailedVideoCandidate[],
+  now: Date,
+  budgetBytes: number,
+): string[] {
+  const cutoff = now.getTime() - REFUSED_WALKTHROUGH_HOLD_MS;
+  const ordered = candidates
+    .filter((c) => c.refused && c.failedAt.getTime() > cutoff)
+    .sort((a, b) => {
+      const byTime = b.failedAt.getTime() - a.failedAt.getTime();
+      return byTime !== 0 ? byTime : a.videoPath.localeCompare(b.videoPath);
+    });
+
+  const held: string[] = [];
+  let spent = 0;
+  for (const candidate of ordered) {
+    if (spent + candidate.sizeBytes > budgetBytes) continue;
+    spent += candidate.sizeBytes;
+    held.push(candidate.videoPath);
+  }
+  return held;
+}
+
+/**
  * What a stat answered, with GONE and COULD NOT ASK told apart.
  *
  * A single `number | null` cannot make that distinction, and the two need
@@ -191,6 +297,7 @@ export type FailedVideoRetentionDeps = {
   statBytes?: (videoPath: string) => Promise<StatAnswer>;
   unlink?: (videoPath: string) => Promise<void>;
   freeBytes?: () => Promise<number | null>;
+  now?: () => Date;
   log?: Pick<typeof logger, "warn" | "info">;
 };
 
@@ -282,6 +389,7 @@ export async function enforceFailedVideoRetention(
   const unlink = deps.unlink ?? ((videoPath: string) => fs.unlink(videoPath));
   const freeBytes =
     deps.freeBytes ?? (async () => (await diskUsage())?.freeBytes ?? null);
+  const now = deps.now ?? (() => new Date());
 
   const rows = await readFailedVideos();
 
@@ -340,11 +448,20 @@ export async function enforceFailedVideoRetention(
   }
 
   const totalFailedBytes = candidates.reduce((sum, c) => sum + c.sizeBytes, 0);
-  const budget = retentionBudget(totalFailedBytes, await freeBytes());
-  const retained = new Set([
-    ...selectRetainedVideos(candidates, budget),
-    ...protectedPaths,
-  ]);
+  // READ ONCE. Two readings of a live disk can straddle a write, and the hold's
+  // budget is derived from the same number the retryable budget spent.
+  const free = await freeBytes();
+  const budget = retentionBudget(totalFailedBytes, free);
+  const retainedPaths = selectRetainedVideos(candidates, budget);
+  const retainedBytes = candidates
+    .filter((c) => retainedPaths.includes(c.videoPath))
+    .reduce((sum, c) => sum + c.sizeBytes, 0);
+  const held = selectHeldRefusedVideos(
+    candidates,
+    now(),
+    refusedHoldBudget(totalFailedBytes, free, retainedBytes),
+  );
+  const retained = new Set([...retainedPaths, ...held, ...protectedPaths]);
 
   let removed = 0;
   let removedRefused = 0;

@@ -3628,4 +3628,67 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
     expect(terminal!.values.error).toMatch(/could not be read as a video/);
     expect(captureJobError).not.toHaveBeenCalled();
   });
+  /**
+   * WHAT THE REFUSAL IS ABOUT, recorded once, at the moment the bytes are
+   * still on disk and still classified.
+   *
+   * A refusal can be wrong. The provider can have a bad minute, and this
+   * product's own mime fallback can label a recording in a way the provider
+   * then rejects. Once the hold expires the file is gone, and without these
+   * four values there is nothing left to tell a wrong refusal from a real one:
+   * not the size, not the name the phone gave it, and not the label we sent
+   * against the label the phone supplied.
+   *
+   * ALL FOUR IN ONE OBJECT, not four assertions against four calls. The point
+   * is a single line an operator can read; four lines scattered through a
+   * drain answer nothing about the same walkthrough.
+   */
+  it("records the size, the name and both mime labels of what was refused", async () => {
+    const queued = job();
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(refusal());
+
+    kickJobRunner();
+    await settle();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        jobId: 1,
+        sizeBytes: fs.statSync(claimed.videoPath).size,
+        originalFilename: "walk.mov",
+        suppliedMimeType: "video/quicktime",
+        // NOT the supplied label. `video/quicktime` is the one Gemini refuses
+        // outright, so the resolver rewrites it, and the pair is the only
+        // record of what was actually sent.
+        resolvedMimeType: "video/mov",
+      }),
+      expect.stringContaining("refused"),
+    );
+  });
+
+  /**
+   * THE MEASUREMENT IS BEST EFFORT AND THE TERMINAL WRITE IS NOT. A stat that
+   * throws here must not cost the project manager their failure row, which is
+   * the thing that tells them the walkthrough will never produce a report.
+   */
+  it("still records the terminal state when the walkthrough cannot be measured", async () => {
+    const queued = job({ videoPath: path.join(tempDir, "not-written.mov") });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(refusal());
+
+    kickJobRunner();
+    await settle();
+
+    const terminal = updates.find((u) => u.values.status === "failed");
+    expect(terminal).toBeDefined();
+    expect(terminal!.values.error).toMatch(/could not be read as a video/);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: 1, sizeBytes: null }),
+      expect.stringContaining("refused"),
+    );
+  });
 });

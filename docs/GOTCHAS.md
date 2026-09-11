@@ -487,6 +487,31 @@ one that removes screenshot directories, stored PDFs and staged photos. A
 screenshot cannot be regenerated once its walkthrough video is gone, so
 everything below is load-bearing rather than defensive.
 
+**A FOURTH DELETE RIDES ON THE FIRST, and it is the one that takes a
+walkthrough a project manager filmed.** `enforceFailedVideoRetention`
+(`failed-video-retention.ts`) is not a sweep of its own: it runs hourly inside
+the video sweep and again inline after any job records `failed`, and what it
+returns IS the keep set `sweepOrphanedVideos` protects. Omission from that set
+is a delete order rather than neutrality, so everything this pass declines to
+name is unlinked seconds later. It answers two populations out of two separate
+byte budgets. A retryable failure is kept newest-first inside
+`FAILED_VIDEO_BUDGET_BYTES`, with a floor of one file so the Retry control
+always has something to run. A walkthrough the provider REFUSED is held
+instead, for `REFUSED_WALKTHROUGH_HOLD_MS`, inside
+`REFUSED_WALKTHROUGH_HOLD_BYTES` and with no floor, and is purged when either
+bound runs out; the purge logs one line naming the file, because that line is
+the only record of which piece of irreplaceable footage went. The hold exists
+because a refusal can be wrong, and the runner writes what was sent (size,
+filename, supplied and resolved mime) before the pass that can delete it.
+
+Two things about the hold's budget are load-bearing. It is decided LAST, from
+what the retryable population actually kept rather than from the nominal
+budget, because reserving the nominal figure leaves the hold inert at any free
+space under 3GiB, which is the steady state here. And it is bounded by bytes
+as well as by days: seven days of 500MB refusals with no byte bound is half
+this volume held beyond every reclaim path, which is the disk-fill the byte
+budget exists to prevent.
+
 **The keep set spans THREE tables and dropping any one of them deletes live
 pictures.** `findings.screenshot_path`; `finding_frame_candidates` (both
 `path` and `thumb_path`), because a live report's alternate frames sit in
