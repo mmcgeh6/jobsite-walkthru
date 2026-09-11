@@ -36,11 +36,23 @@ const OTHER_USER = {
   name: "Second PM",
 };
 
+/**
+ * Who the SERVER would say this tab belongs to.
+ *
+ * A constant here would contradict the handover: the probe refetches on window
+ * focus and on reconnect, and an answer of `TEST_USER` arriving after
+ * `noteSessionConfirmed(OTHER_USER.id)` leaves the cache and the tab's own
+ * signal disagreeing, which is the state `handOverTo` exists to rule out. Every
+ * assertion about the newcomer below is an absence, so that contradiction would
+ * go green rather than red. Found by review.
+ */
+let currentPerson: { id: number; email: string; name: string } = TEST_USER;
+
 function stubAll(): FetchStub {
   return stubFetch((url) => {
     if (url.startsWith("/api/jobs")) return jsonResponse([]);
     if (url.startsWith("/api/auth/me"))
-      return jsonResponse({ user: TEST_USER });
+      return jsonResponse({ user: currentPerson });
     if (url.startsWith("/api/projects"))
       return jsonResponse([
         { id: 4, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
@@ -122,11 +134,13 @@ async function handOverTo(
   await act(async () => {
     queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: person });
     noteSessionConfirmed(person.id);
+    currentPerson = person;
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
 
 beforeEach(() => {
+  currentPerson = TEST_USER;
   resetSessionSignals();
   // The toast store is MODULE state, so a toast raised by an earlier test in
   // this file is still queued when the next one mounts a Toaster. Without this
