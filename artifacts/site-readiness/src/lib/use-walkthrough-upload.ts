@@ -704,8 +704,17 @@ export function useWalkthroughUpload(options: {
   const pressedStop =
     stoppedByRef.current !== null &&
     stoppedByRef.current === confirmedTabUser();
+  // THE PRESS EARNS ITS OWN ANSWER AND NOTHING AFTER IT. Refusing a stop once
+  // the body has gone costs no abort and no token bump, so the attempt is
+  // still running and the outcome it settles on is still the owner's. Exempting
+  // every state instead handed the newcomer the previous person's failure
+  // panel, with Retry wired to their Generate. Found by review.
+  const answersPress =
+    pressedStop &&
+    (state.status === "stopped" ||
+      (state.status === "finishing" && state.stopRefused));
   const disowned =
-    outcomeOwner !== null && handedOver(outcomeOwner) && !pressedStop;
+    outcomeOwner !== null && handedOver(outcomeOwner) && !answersPress;
   const settledOutcome =
     state.status === "failed" || state.status === "stopped";
 

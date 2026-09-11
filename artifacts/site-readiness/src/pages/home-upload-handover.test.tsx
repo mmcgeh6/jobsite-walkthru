@@ -513,6 +513,12 @@ describe("a Stop the newcomer presses themselves", () => {
    * Raised by review, on this change's own diff.
    */
   const liveRegion = () => document.querySelector('[aria-live="polite"]');
+  // The same anchor the other blocks use: the button dropping its in-flight
+  // label, which is true whether the answer paints or is fenced out.
+  const settledHere = () =>
+    waitFor(() =>
+      expect(generateButton()).toHaveAccessibleName(/generate report/i),
+    );
 
   it("answers the press, and the owner still learns their upload stopped", async () => {
     stubAll();
@@ -537,5 +543,40 @@ describe("a Stop the newcomer presses themselves", () => {
     // stop, which is the one thing they need to find when they come back.
     await handOverTo(queryClient, TEST_USER);
     expect(screen.getByTestId("upload-stopped")).toBeTruthy();
+  });
+
+  it("does not unfence the answer that lands after a refused Stop", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(9000, 10000);
+
+    await handOverTo(queryClient, OTHER_USER);
+
+    // THE RACE the refusal exists for, and the reason the exemption has to be
+    // narrow: refusing costs no abort and no token bump, so the attempt is
+    // still running and its real answer is still the owner's. Both halves go in
+    // one batch or the control has already unmounted.
+    const stopButton = screen.getByRole("button", { name: /stop upload/i });
+    act(() => {
+      request.uploadComplete();
+      stopButton.click();
+    });
+    expect(await screen.findAllByText(/too late to stop/i)).toBeTruthy();
+
+    request.failTransport();
+
+    await settledHere();
+    expect(screen.queryByTestId("upload-failure")).toBeNull();
+    expect(
+      screen.queryByText(/that walkthrough may already be building/i),
+    ).toBeNull();
+
+    await handOverTo(queryClient, TEST_USER);
+    expect(await screen.findByTestId("upload-failure")).toBeTruthy();
   });
 });
