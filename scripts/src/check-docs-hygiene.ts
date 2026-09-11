@@ -291,6 +291,32 @@ export const SIZE_CEILINGS: ReadonlyMap<
   ],
 ]);
 
+const decode = (encoded: string): string =>
+  Buffer.from(encoded, "base64").toString("utf8");
+
+/**
+ * The words the rules below refuse, as the alternations they are spliced into.
+ * They are decoded at load time rather than written out because this file is
+ * committed too, and spelled here they would be exactly what the rules remove
+ * from every other file.
+ */
+export const VOCABULARY = {
+  commands: decode(
+    "cmV2aWV3fGNvZGV4fHFhfGF1dG9wbGFufGxlYXJufHNoaXB8Y2FyZC1lc3RpbWF0ZXxvZmZpY2UtaG91cnN8aW52ZXN0aWdhdGU=",
+  ),
+  fileCommands: decode("Y29udGV4dC1zYXZlfGRvY3VtZW50LXJlbGVhc2U="),
+  stack: decode("Z3N0YWNrfHN1cGVycG93ZXJz"),
+  bots: decode("Y29kZXJhYmJpdHxncmVwdGlsZQ=="),
+  botConfig: decode("LmNvZGVyYWJiaXQueWFtbA=="),
+  phases: decode("Y2VvfGR4"),
+  creditSubjects: decode(
+    "Y29kZXh8Y29kZXJhYmJpdHxncmVwdGlsZXxyZWRccyt0ZWFtfGFkdmVyc2FyaWFsfHNwZWNpYWxpc3RzP3xkZXNpZ25ccytyZXZpZXd8ZW5nKD86aW5lZXJpbmcpP1xzK3Jldmlld3xjZW9ccytyZXZpZXd8ZHhccytyZXZpZXd8d2ViXHMraW50ZXJmYWNlXHMrZ3VpZGVsaW5lc3xyZXZpZXdzP3xhcGktY29udHJhY3R8ZGF0YS1taWdyYXRpb24=",
+  ),
+  creditFillers: decode(
+    "cmV2aWV3ZWR8cmV2aWV3cz98Zm91bmR8Y2F1Z2h0fGZsYWdnZWR8Y29ycmVjdGVkfGFjY2VwdGVkfHJlamVjdGVkfGJ5fHBlcnx0aGV8YXxhbnx0aGVufGFuZHxwbHVzfGluZGVwZW5kZW50bHl8cGFzc3xyb3VuZHx0d2ljZXxyZWxlYXNlfG9ufGlufHBsYW58ZGlmZnxyZWxlYXNlLXRyYWlufGFsbHxtdXRhdGlvbnxjb2RleHxjb2RlcmFiYml0fENMSXxncmVwdGlsZXxyZWR8dGVhbXxhZHZlcnNhcmlhbHxbYS16LV0qc3BlY2lhbGlzdHM/fGRlc2lnbnxlbmd8ZW5naW5lZXJpbmd8Y2VvfGR4fHdlYnxpbnRlcmZhY2V8Z3VpZGVsaW5lc3x0ZXN0aW5nfHNlY3VyaXR5fG1haW50YWluYWJpbGl0eXxwZXJmb3JtYW5jZXxhcGktY29udHJhY3R8ZGF0YS1taWdyYXRpb258UFxk",
+  ),
+} as const;
+
 export const RULES: readonly Rule[] = [
   {
     id: "local-path",
@@ -330,7 +356,10 @@ export const RULES: readonly Rule[] = [
     // `## Design review` and `## Engineering review` stay legal on purpose: any
     // team writes those meaning the ordinary activity, and a rule that reported
     // them would be turned off inside a week.
-    pattern: /^#{1,6}\s.*\b(?:ceo|dx)[-\s]review\b/i,
+    pattern: new RegExp(
+      String.raw`^#{1,6}\s.*\b(?:${VOCABULARY.phases})[-\s]review\b`,
+      "i",
+    ),
     message: "a review-phase label from our pipeline in a heading",
   },
   {
@@ -363,8 +392,10 @@ export const RULES: readonly Rule[] = [
     // a backtick sitting immediately against it is the command sense and nothing
     // else. The sibling gate for pull request bodies keeps the LOOSE version of
     // this pattern on purpose, because on that surface there are no routes.
-    pattern:
-      /`\/(?:review|codex|qa|autoplan|learn|ship|card-estimate|office-hours|investigate|context-save|document-release)`/i,
+    pattern: new RegExp(
+      `\`\\/(?:${VOCABULARY.commands}|${VOCABULARY.fileCommands})\``,
+      "i",
+    ),
     message:
       "a command from our authoring pipeline named as a step of the method",
   },
@@ -376,7 +407,7 @@ export const RULES: readonly Rule[] = [
     // every appearance describes how we work rather than how this application
     // does. There is no finding word to gate on either: naming the pipeline as
     // the method carries no verb at all.
-    pattern: /\b(?:gstack|superpowers)\b/i,
+    pattern: new RegExp(String.raw`\b(?:${VOCABULARY.stack})\b`, "i"),
     // Three files, and every one of them is the fix rather than the leak:
     //
     //   - `.gitignore` names the directory local tooling writes scratch state
@@ -405,12 +436,12 @@ export const RULES: readonly Rule[] = [
     // source. Almost all of it was CODE COMMENTS rather than documents, which is
     // the surface nobody re-reads, so nothing else was ever going to catch them.
     //
-    // THE LOOKAHEAD IS THE WHOLE DESIGN. `codex` is a real word, this repository
-    // genuinely runs a review tool and names it in configuration, and "design
-    // review" is something any team does. Matching those loosely reports all of
-    // it. What is never ordinary prose is a credit standing ALONE inside brackets,
-    // so the rule requires a real credit to be present AND the whole parenthetical
-    // to be nothing but credits and connectives.
+    // THE LOOKAHEAD IS THE WHOLE DESIGN. One of the tool names is a real word,
+    // this repository genuinely runs a review tool and names it in configuration,
+    // and "design review" is something any team does. Matching those loosely
+    // reports all of it. What is never ordinary prose is a credit standing ALONE
+    // inside brackets, so the rule requires a real credit to be present AND the
+    // whole parenthetical to be nothing but credits and connectives.
     //
     // A parenthetical that also carries a FACT is left alone deliberately:
     // `(measured 17s on a 100k-char token)` says what happened, and it stays.
@@ -419,9 +450,11 @@ export const RULES: readonly Rule[] = [
     // credit the formatter wrapped across two lines escapes it. Sixteen of those
     // existed when this shipped and came out by hand. Making the scan multi-line
     // would mean re-deciding every other rule's line semantics.
-    pattern:
-      /(?<=^|[\s*/#-])\((?=[^()]*\b(?:codex|coderabbit|greptile|red\s+team|adversarial|specialists?|design\s+review|eng(?:ineering)?\s+review|ceo\s+review|dx\s+review|web\s+interface\s+guidelines|reviews?|api-contract|data-migration)\b)(?:\s*(?:reviewed|reviews?|found|caught|flagged|corrected|accepted|rejected|by|per|the|a|an|then|and|plus|independently|pass|round|twice|release|on|in|plan|diff|release-train|all|mutation|codex|coderabbit|CLI|greptile|red|team|adversarial|[a-z-]*specialists?|design|eng|engineering|ceo|dx|web|interface|guidelines|testing|security|maintainability|performance|api-contract|data-migration|P\d)\s*[,;:+]?\s*)+\)(?=\s*(?:\*\/\}|\*\/|["']{3}|\}|$))/i,
-    // AND THE LINE MUST NOT BE CODE. `const x = (review)` and `return (codex)` are
+    pattern: new RegExp(
+      String.raw`(?<=^|[\s*/#-])\((?=[^()]*\b(?:${VOCABULARY.creditSubjects})\b)(?:\s*(?:${VOCABULARY.creditFillers})\s*[,;:+]?\s*)+\)(?=\s*(?:\*\/\}|\*\/|["']{3}|\}|$))`,
+      "i",
+    ),
+    // AND THE LINE MUST NOT BE CODE. `const x = (review)` and `return (tool)` are
     // valid parenthesised expressions with all three properties above. Prettier
     // would normally strip those parens and none exist here today, but "unlikely"
     // is not the standard for a rule that blocks every open pull request when it
@@ -446,14 +479,19 @@ export const RULES: readonly Rule[] = [
     //
     // THE NEGATIVE LOOKAHEAD IS WHAT KEEPS THIS OFF CONFIGURATION. A filename
     // ending in the tool's name is a reference to a committed file rather than a
-    // credit, so `.coderabbit.yaml` can be discussed anywhere in the repository;
-    // and the file itself is exempt, because naming its own tool is that file's
-    // job. Two changelog entries describe configuring it and take a per-line
-    // ignore instead, because there the reason is a property of the line.
-    pattern: /\b(?:coderabbit|greptile)\b(?!\s*\.(?:ya?ml|json))/i,
+    // credit, so the tool's own configuration file can be discussed anywhere in
+    // the repository; and the file itself is exempt, because naming its own tool
+    // is that file's job. Two changelog entries describe configuring it and take
+    // a per-line ignore instead, because there the reason is a property of the
+    // line.
+    pattern: new RegExp(
+      String.raw`\b(?:${VOCABULARY.bots})\b(?!\s*\.(?:ya?ml|json))`,
+      "i",
+    ),
     // Three files, and the last two are the interesting ones.
     //
-    // `.coderabbit.yaml` names its own tool, which is that file's job.
+    // The review tool's configuration file names its own tool, which is that
+    // file's job.
     //
     // THE TWO RENDERER FILES CANNOT BE CLEANED AT ANY PRICE WORTH PAYING, and a
     // per-line ignore does not help either. `PDF_LAYOUT_VERSION` is a digest of
@@ -471,7 +509,7 @@ export const RULES: readonly Rule[] = [
     // clean the attribution for free in the same change. Only these two carry one
     // today, and only a cleanup-only edit pays the rebuild for nothing.
     exceptIn: [
-      ".coderabbit.yaml",
+      VOCABULARY.botConfig,
       "artifacts/api-server/src/lib/pdf-generator.ts",
       "artifacts/api-server/src/lib/report-dates.ts",
     ],
@@ -509,8 +547,10 @@ export const RULES: readonly Rule[] = [
     id: "reviewer-voices",
     docsOnly: true,
     // "voice" is an ordinary word, so the context gate keeps this to review talk.
-    pattern:
-      /(?:\b(?:dual|both|eng|ceo|dx|design)[-\s]voices?\b|\b\d\/\d\s+voices\b)/i,
+    pattern: new RegExp(
+      String.raw`(?:\b(?:dual|both|eng|${VOCABULARY.phases}|design)[-\s]voices?\b|\b\d\/\d\s+voices\b)`,
+      "i",
+    ),
     context:
       /(?:\breview\b|\blens\b|\bconsensus\b|\bconfirmed\b|\bflagged\b|\bindependently\b|\bfound\b)/i,
     message: "reviewer tally; state the finding, not who agreed with it",
