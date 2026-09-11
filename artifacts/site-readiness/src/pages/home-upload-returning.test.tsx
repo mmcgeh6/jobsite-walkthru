@@ -786,6 +786,9 @@ describe("coming back to a report that has already settled", () => {
     const { queryClient } = renderSignedIn(<Home />);
 
     const panel = await screen.findByTestId("detached-upload-outcome");
+    // The premise of this test, pinned: with the role gone, the settle below is
+    // announced by nothing and every assertion here still passes.
+    expect(panel).toHaveAttribute("role", "status");
     await waitFor(() => expect(panel).toHaveTextContent(/report is building/i));
 
     jobDetail = job(9, "succeeded");

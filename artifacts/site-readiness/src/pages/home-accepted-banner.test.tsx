@@ -506,11 +506,19 @@ describe("the building sentence, after the job it names finishes", () => {
       expect(liveRegion()).toHaveTextContent("The report failed."),
     );
 
+    // The control: the row really is on screen first, so its absence below is
+    // the refetch landing rather than a query that never matched anything.
+    expect(
+      screen.getByRole("button", { name: /dismiss the failed upload/i }),
+    ).toBeInTheDocument();
+
     // The row goes, the way a retry or a dismissal takes it.
     jobs = [];
     await queryClient.invalidateQueries();
     await waitFor(() =>
-      expect(screen.queryByTestId("job-status-row")).toBeNull(),
+      expect(
+        screen.queryByRole("button", { name: /dismiss the failed upload/i }),
+      ).toBeNull(),
     );
     expect(liveRegion()).toHaveTextContent("The report failed.");
     expect(liveRegion()).not.toHaveTextContent(/uploads/i);
