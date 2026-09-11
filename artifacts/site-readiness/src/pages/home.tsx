@@ -71,6 +71,7 @@ import {
 } from "@/lib/accepted-banner";
 import {
   ACTIVE_POLL_MS as JOB_POLL_MS,
+  invalidateAfterReportCompleted,
   JobStatusPanel,
 } from "@/components/job-status-panel";
 import { ReportFiltersBar } from "@/components/report-filters";
@@ -569,7 +570,7 @@ export function Home() {
   // whichever filter the PM is looking at refetches.
   useEffect(() => {
     if (acceptedState !== "succeeded") return;
-    queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+    invalidateAfterReportCompleted(queryClient);
   }, [acceptedState, queryClient]);
 
   const wakeLockHeld = useSyncExternalStore(

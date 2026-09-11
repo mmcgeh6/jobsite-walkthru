@@ -396,6 +396,33 @@ describe("the building sentence, after the job it names finishes", () => {
     );
   });
 
+  it("refetches the counter and the filters beside it, not only the list", async () => {
+    // The panel below normally does this when it watches a job go from active
+    // to finished. It cannot when it never saw the job active at all, which a
+    // report finishing between two of its polls produces, and then this effect
+    // is the only completion anywhere: the list gains a report while the
+    // counter above it still reads one fewer, and a first report for a new
+    // jobsite leaves that jobsite missing from the filter that would find it.
+    const { queryClient, fetchStub } = await acceptQueuedJob();
+    await screen.findByTestId("upload-accepted");
+    const countOf = (prefix: string) =>
+      fetchStub.calls.filter((call) => call.url.startsWith(prefix)).length;
+    const before = {
+      stats: countOf("/api/reports/stats"),
+      owners: countOf("/api/reports/owners"),
+      projects: countOf("/api/projects"),
+    };
+
+    jobDetail = job(5, "succeeded");
+    await queryClient.invalidateQueries({ queryKey: ["/api/jobs/5"] });
+
+    await waitFor(() => {
+      expect(countOf("/api/reports/stats")).toBeGreaterThan(before.stats);
+      expect(countOf("/api/reports/owners")).toBeGreaterThan(before.owners);
+      expect(countOf("/api/projects")).toBeGreaterThan(before.projects);
+    });
+  });
+
   it("refetches Recent Inspections, so the list it names holds the report", async () => {
     // Acceptance invalidates the JOBS key only, and the reports query declares
     // no interval, so at the moment this screen says "it is in Recent
