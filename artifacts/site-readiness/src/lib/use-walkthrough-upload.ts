@@ -233,6 +233,15 @@ type UploadAttempt = {
   uploadId: number;
 };
 
+/**
+ * Who the answer belongs to, and whether they are still the one looking.
+ *
+ * `disowned` travels with the answer rather than being asked again by the page,
+ * because the page would have to ask a DIFFERENT question to find out: it knows
+ * who is signed in now, and only this hook knows who started the upload.
+ */
+export type AcceptedBy = { userId: number; disowned: boolean };
+
 export type UploadOwner = {
   userId: number;
   fileName: string;
@@ -311,7 +320,7 @@ function handedOver(owner: UploadOwner): boolean {
 }
 
 export function useWalkthroughUpload(options: {
-  onAccepted: (job: ReportJobAccepted, ownerId: number) => void;
+  onAccepted: (job: ReportJobAccepted, acceptedBy: AcceptedBy) => void;
 }) {
   const { onAccepted } = options;
   const [state, setState] = useState<UploadState>({ status: "idle" });
@@ -465,30 +474,37 @@ export function useWalkthroughUpload(options: {
       });
       if (attempt !== attemptRef.current) return;
       setState({ status: "idle" });
-      // SETTLED FIRST, THEN SILENT. An early return above would leave the
-      // previous person's progress bar and Stop button on the newcomer's screen
-      // for the life of the tab, because nothing else takes this hook out of
-      // "sending". Everything above this line runs either way: the key spend
-      // and the outcome report belong to the upload rather than to whoever is
-      // looking at it. The store's settle is one of them and it is the one that
-      // does not always land: `clearUploadActivityExcept` retires the in-flight
-      // record when the newcomer is confirmed, so after a handover that call
-      // publishes nothing.
-      if (handedOver(owner)) return;
-      // The ONLY thing a project manager using VoiceOver gets out of this. The
-      // panel that appears is visual; without a sentence here the screen goes
-      // from "Upload sent. Confirming receipt." straight to silence, and the
-      // one fact worth hearing after a resend, that no second report was made,
-      // is never spoken.
-      setAnnouncement(
-        accepted?.duplicate
-          ? "Already received. The same walkthrough, so there is no second report."
-          : "Upload received. The report is building.",
-      );
+      const disownedNow = handedOver(owner);
+      // SETTLED FIRST, AND NOTHING ELSE RETURNS EARLY HERE. A handover withholds
+      // what is SAID about this answer, never the fact of it. The key spend, the
+      // outcome report and the page's own tidying up after a finished
+      // submission all belong to the upload rather than to whoever is looking at
+      // it, and an early return here spent the key while leaving the video and
+      // the jobsite attached: Generate then filed the same walkthrough a second
+      // time under a fresh key, from the newcomer's screen or from the original
+      // person's when they came back to it.
+      //
+      // The store's settle above is the one thing that does not always land:
+      // `clearUploadActivityExcept` retires the in-flight record when the
+      // newcomer is confirmed, so after a handover that call publishes nothing.
+      if (!disownedNow) {
+        // The ONLY thing a project manager using VoiceOver gets out of this. The
+        // panel that appears is visual; without a sentence here the screen goes
+        // from "Upload sent. Confirming receipt." straight to silence, and the
+        // one fact worth hearing after a resend, that no second report was made,
+        // is never spoken.
+        setAnnouncement(
+          accepted?.duplicate
+            ? "Already received. The same walkthrough, so there is no second report."
+            : "Upload received. The report is building.",
+        );
+      }
       // Nothing to hand on without a body: there is no job id to open. The
       // upload is booked and announced, and the report list picks it up on its
       // next fetch.
-      if (accepted) onAccepted(accepted, owner.userId);
+      if (accepted) {
+        onAccepted(accepted, { userId: owner.userId, disowned: disownedNow });
+      }
     },
     onError: (error, { attempt, metrics, owner, input, uploadId }) => {
       // An AbortError is an ORDINARY mutation failure here: React Query does not

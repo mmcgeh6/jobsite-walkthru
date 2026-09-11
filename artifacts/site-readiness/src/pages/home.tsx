@@ -272,7 +272,7 @@ export function Home() {
   const upload = useWalkthroughUpload({
     // The job id is deliberately unused: there is no report to navigate to yet,
     // and the uploads panel below already tracks what was queued.
-    onAccepted: (job, ownerId) => {
+    onAccepted: (job, acceptedBy) => {
       // RELEASED ON ANY ANSWER, including a duplicate. The key answers "did the
       // server receive the previous attempt", and it now has. Holding it past a
       // duplicate would make a genuine second walkthrough of the same jobsite
@@ -295,19 +295,25 @@ export function Home() {
       // received, building the report now" as a fresh upload tells them the
       // duplicate happened. They go hunting in Uploads, or they call the
       // general contractor to apologise, which is the exact cost this removes.
-      toast(
-        job.duplicate
-          ? {
-              title: "Already received",
-              description:
-                "This is the same walkthrough, so there is no second report.",
-            }
-          : {
-              title: "Upload received",
-              description:
-                "Building the report now. You can close this page and come back to it.",
-            },
-      );
+      // THE ONE THING WITHHELD when the phone changed hands mid-upload. Every
+      // other line in this callback is the page tidying up after a submission
+      // that is now finished, and it has to happen whoever is holding the
+      // phone; a toast is addressed to somebody, and this one is not addressed
+      // to them.
+      if (!acceptedBy.disowned)
+        toast(
+          job.duplicate
+            ? {
+                title: "Already received",
+                description:
+                  "This is the same walkthrough, so there is no second report.",
+              }
+            : {
+                title: "Upload received",
+                description:
+                  "Building the report now. You can close this page and come back to it.",
+              },
+        );
       // A statement that outlives the toast, for the same reason the failure
       // panel is not a toast: the PM may have pocketed the phone for the whole
       // upload, and Radix closes a toast after five seconds. Cleared by the
@@ -320,8 +326,9 @@ export function Home() {
         // FROM THE HOOK, never from `currentUser` here. This callback runs when
         // the server answers, which can be after the tab changed hands, and a
         // callback reading the live person is how one PM's key was spent under
-        // another's name.
-        ownerId,
+        // another's name. Written even then: the derive below hides it from the
+        // newcomer and hands it back to the person it is about.
+        ownerId: acceptedBy.userId,
         jobId: job.job_id,
         duplicate: job.duplicate,
         status: job.status,

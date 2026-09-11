@@ -241,13 +241,22 @@ describe("an answer that lands after the phone changed hands", () => {
       xhr.instances.filter((i) => i.url.includes("/api/jobs/")).length,
     ).toBe(0);
     // AND THE GENERATE IT LEAVES BEHIND IS NOT LOADED. Acceptance is what
-    // normally empties the dropzone, and the fence skips that with the rest of
-    // `onAccepted`, so the previous person's video and jobsite are still
-    // attached. One tap here would file a second report of their walkthrough
-    // under the newcomer, whose key slot is empty, so the block has to say so.
-    expect(
-      screen.getByText(/that video was added by somebody else/i),
-    ).toBeTruthy();
+    // empties the dropzone, and the server has now accepted: the walkthrough is
+    // finished business for everybody. Left attached, with the key already
+    // spent by the hook, one tap files the same walkthrough a second time under
+    // a fresh key, from this screen or from the original person's when they
+    // come back to it.
+    expect(screen.queryByText("walkthrough.mp4")).toBeNull();
+    expect(screen.getByText(/add a video to continue/i)).toBeTruthy();
+
+    // The statement itself is only postponed. It belongs to the person who sent
+    // it, so it is waiting on the screen they left, which is the whole
+    // difference between fencing what is SAID and dropping what happened.
+    await handOverTo(queryClient, TEST_USER);
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /report is building/i,
+    );
+    expect(screen.queryByText("walkthrough.mp4")).toBeNull();
   });
 
   it("paints no failure panel, and speaks none of it, to the newcomer", async () => {
