@@ -233,7 +233,7 @@ describe("an answer that lands after the phone changed hands", () => {
     );
 
   it("raises no toast and no banner for a walkthrough the newcomer never sent", async () => {
-    stubAll();
+    const fetchStub = stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
     // The Toaster is mounted because `App.tsx` mounts it OUTSIDE the router, so
@@ -255,9 +255,12 @@ describe("an answer that lands after the phone changed hands", () => {
     await settled();
     expect(screen.queryByText(/building the report now/i)).toBeNull();
     expect(screen.queryByTestId("upload-accepted")).toBeNull();
-    // Nothing was asked about a job the newcomer cannot see.
+    // Nothing was asked about a job the newcomer cannot see. The probe rides
+    // `customFetch`, never the upload transport, so `xhr.instances` is the wrong
+    // recorder here: it can only ever hold the upload and the assertion would be
+    // vacuous. Found by review.
     expect(
-      xhr.instances.filter((i) => i.url.includes("/api/jobs/")).length,
+      fetchStub.calls.filter((call) => call.url.includes("/api/jobs/")).length,
     ).toBe(0);
     // AND THE GENERATE IT LEAVES BEHIND IS NOT LOADED. Acceptance is what
     // empties the dropzone, and the server has now accepted: the walkthrough is
