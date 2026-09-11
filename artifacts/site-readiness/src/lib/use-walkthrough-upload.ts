@@ -683,10 +683,11 @@ export function useWalkthroughUpload(options: {
    * whose key slot is empty, which mints a fresh key and files a second report
    * with the general contractor.
    *
-   * ONLY THE SETTLED STATES. `isBusy` above reads the raw state on purpose: a
-   * transfer that is still running has to keep Generate blocked whoever is
-   * holding the phone, and hiding it here would let a second upload start
-   * beside the first.
+   * ONLY THE SETTLED STATES, which is a narrower rule than it reads as. This
+   * set and the one `isBusy` above is built from are disjoint, so nothing
+   * written here can change whether a transfer still in flight blocks Generate;
+   * an earlier version of this line claimed it could. What it decides is what
+   * is left standing once the transfer is over.
    */
   const outcomeOwner = ownerRef.current;
   const disowned = outcomeOwner !== null && handedOver(outcomeOwner);
