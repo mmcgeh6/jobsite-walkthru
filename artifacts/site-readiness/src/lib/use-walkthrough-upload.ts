@@ -487,18 +487,23 @@ export function useWalkthroughUpload(options: {
       // The store's settle above is the one thing that does not always land:
       // `clearUploadActivityExcept` retires the in-flight record when the
       // newcomer is confirmed, so after a handover that call publishes nothing.
-      if (!disownedNow) {
-        // The ONLY thing a project manager using VoiceOver gets out of this. The
-        // panel that appears is visual; without a sentence here the screen goes
-        // from "Upload sent. Confirming receipt." straight to silence, and the
-        // one fact worth hearing after a resend, that no second report was made,
-        // is never spoken.
-        setAnnouncement(
-          accepted?.duplicate
-            ? "Already received. The same walkthrough, so there is no second report."
-            : "Upload received. The report is building.",
-        );
-      }
+      // The ONLY thing a project manager using VoiceOver gets out of this. The
+      // panel that appears is visual; without a sentence here the screen goes
+      // from "Upload sent. Confirming receipt." straight to silence, and the
+      // one fact worth hearing after a resend, that no second report was made,
+      // is never spoken.
+      //
+      // SET EVEN WHEN THE TAB HAS CHANGED HANDS, because the fence that matters
+      // for this one is at the render below, where it also covers the sentence
+      // left over from the flight. Withholding it here as well would leave the
+      // person who sent the walkthrough hearing "Confirming receipt" when they
+      // come back to their own screen, which is the one thing that is no longer
+      // true.
+      setAnnouncement(
+        accepted?.duplicate
+          ? "Already received. The same walkthrough, so there is no second report."
+          : "Upload received. The report is building.",
+      );
       // Nothing to hand on without a body: there is no job id to open. The
       // upload is booked and announced, and the report list picks it up on its
       // next fetch.
