@@ -17,6 +17,7 @@ import {
 import { noteSessionConfirmed, resetSessionSignals } from "@/lib/auth";
 import { beginUpload, settleUpload } from "@/lib/upload-activity";
 import { useToast } from "@/hooks/use-toast";
+import { MAX_WALKTHROUGH_BYTES } from "@workspace/video-upload";
 
 /**
  * What one project manager's upload is allowed to say to the next one holding
@@ -364,6 +365,93 @@ describe("a failure this screen was ALREADY showing when the phone changed hands
     // a control that can still work.
     expect(screen.queryByText(/somebody else added this video/i)).toBeNull();
     expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
+  });
+});
+
+describe("a Generate pressed in the window the render has not caught up with", () => {
+  /**
+   * `noteSessionConfirmed` runs from the query cache's own success handler,
+   * synchronously, while the re-render that reports the new person is a
+   * macrotask away. A tap lands in between, and the owner captured there
+   * decides who every statement about that upload is addressed to.
+   * `report-editors.tsx` froze the wrong owner in this same window and reads
+   * the module value for exactly this reason.
+   */
+  it("belongs to the person the tab belongs to, not the one the last render named", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await pick(user, "walkthrough.mp4", /Cypress Wood/i);
+    act(() => {
+      noteSessionConfirmed(OTHER_USER.id);
+      currentPerson = OTHER_USER;
+    });
+    // The request goes out on the newcomer's cookie, so the walkthrough is
+    // filed under them and the statement about it is theirs.
+    await user.click(generateButton());
+    (await firstRequest(xhr)).respond(202, { job_id: 11, status: "queued" });
+
+    await handOverTo(queryClient, OTHER_USER);
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /report is building/i,
+    );
+  });
+});
+
+describe("the block over somebody else's submission", () => {
+  it("stands over a video the previous person only picked", async () => {
+    stubAll();
+    stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    // Nothing is ever sent here, so no upload owns anything: the dropzone is
+    // the whole of it, and it survives a handover like every other piece of
+    // this screen's state.
+    await handOverTo(queryClient, OTHER_USER);
+    await pick(user, "hillside.mp4", /Hillside Steel/i);
+
+    await handOverTo(queryClient, TEST_USER);
+    expect(screen.getByText("hillside.mp4")).toBeTruthy();
+    expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
+  });
+
+  it("is not disarmed by a video the app refuses", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    // The refusal this drives is a toast, so the Toaster has to be mounted or
+    // the anchor below cannot resolve and the test would be waiting on nothing.
+    const { queryClient } = renderSignedIn(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadComplete();
+    request.failTransport();
+    expect(await screen.findByTestId("upload-failure")).toBeTruthy();
+
+    await handOverTo(queryClient, OTHER_USER);
+    expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
+
+    // A REFUSED CANDIDATE IS NOT A NEW SUBMISSION. The refusal leaves the
+    // previous person's video attached on purpose, so anything that treats the
+    // pick as a replacement hands the newcomer a live Generate over it.
+    const huge = new File(["x"], "too-big.mp4", { type: "video/mp4" });
+    Object.defineProperty(huge, "size", {
+      value: MAX_WALKTHROUGH_BYTES + 1,
+      configurable: true,
+    });
+    await user.upload(fileInput(), huge);
+    expect(await screen.findByTestId("oversized-refusal")).toBeTruthy();
+    expect(screen.getByText("walkthrough.mp4")).toBeTruthy();
+    expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
   });
 });
 

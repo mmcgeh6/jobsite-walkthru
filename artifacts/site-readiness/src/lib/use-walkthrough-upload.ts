@@ -694,13 +694,6 @@ export function useWalkthroughUpload(options: {
     state.status === "failed" || state.status === "stopped";
 
   return {
-    // Read by the page to block Generate, and that is the other half of the
-    // fence rather than a detail. Taking the outcome down also takes down what
-    // was guarding the video underneath it: acceptance is what normally empties
-    // the dropzone, and the resend confirm is what made a doubtful failure cost
-    // two taps. Both are gone here, while the file and the jobsite that
-    // produced them are still attached.
-    disowned,
     state: disowned && settledOutcome ? IDLE : state,
     // Not narrowed to the settled sentence, because the residue is whatever
     // was said last and none of it was addressed to this person. Emptying a

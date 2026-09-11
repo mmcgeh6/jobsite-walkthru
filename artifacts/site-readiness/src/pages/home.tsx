@@ -77,7 +77,7 @@ import {
 import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
 import { ManageProjectsSection } from "@/components/manage-projects";
-import { useCurrentUser } from "@/lib/auth";
+import { confirmedTabUser, useCurrentUser } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
 import {
@@ -106,6 +106,18 @@ export function Home() {
   const queryClient = useQueryClient();
 
   const [file, setFile] = useState<File | null>(null);
+  /**
+   * Who put that video in the dropzone.
+   *
+   * The statements above this screen are owner-tagged so they can be hidden
+   * from the next person and handed back to the one they are about. The
+   * submission needs the same tag for a different reason: it is not a sentence,
+   * it can be sent. The dropzone survives a handover, and so does the jobsite
+   * beside it, so without this the next person to sign in has a loaded Generate
+   * over somebody else's walkthrough, and their own key slot is empty, so the
+   * server sees a fresh key and the general contractor gets a second report.
+   */
+  const [submissionOwner, setSubmissionOwner] = useState<number | null>(null);
   const [project, setProject] = useState<ProjectSelection | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -683,6 +695,10 @@ export function Home() {
       // Disarmed by a new pick, like the panel's own confirm: the second tap
       // must commit to the submission the PM is looking at now.
       setConfirmingDetachedResend(false);
+      // BEFORE the two refusals below, and a red team pass moved it after them
+      // before `home-upload-progress.test.tsx` said why it belongs here: a
+      // failure panel and a size refusal on screen together are two verdicts
+      // about two files, one offering to retry what the other is refusing.
       resetUpload();
 
       if (
@@ -743,6 +759,12 @@ export function Home() {
       }
 
       setFile(candidate);
+      // AFTER BOTH REFUSALS, because a candidate that is turned away is not a
+      // new submission: a refusal leaves the previous person's video attached
+      // on purpose. Read from the module rather than the render, for the reason
+      // `handleGenerate` gives at length: a pick can land in the window where
+      // the probe has confirmed somebody new and the render has not caught up.
+      setSubmissionOwner(confirmedTabUser());
       return true;
     },
     [toast, dismiss, resetUpload],
@@ -796,6 +818,7 @@ export function Home() {
     // and unmounts itself by running this. Focus therefore has nowhere to go.
     restoreFocusRef.current = true;
     setFile(null);
+    setSubmissionOwner(null);
     // Shared by Remove File and by the form clear on a successful upload.
     // Without this line a finished report leaves a stale refusal panel beside
     // an empty dropzone, describing a file the PM dealt with minutes ago.
@@ -849,7 +872,7 @@ export function Home() {
       // two taps. Sending from here files a second report of their walkthrough
       // under this account, whose key slot is empty, so the server sees a fresh
       // key and the general contractor gets it twice.
-      upload.disowned && file
+      file && submissionOwner !== null && submissionOwner !== currentUser?.id
       ? "Somebody else added this video. Choose your own to continue."
       : !file
         ? "Add a video to continue."
@@ -1027,7 +1050,21 @@ export function Home() {
       }),
       mintKey,
     );
-    if (currentUser) writeHeldKey(currentUser.id, minted);
+    /**
+     * FROM THE MODULE, NOT FROM THE RENDER, and `report-editors.tsx` froze the
+     * wrong owner in this same window before it read it this way.
+     *
+     * React Query updates its observer before it notifies React, and
+     * `noteSessionConfirmed` runs from the query cache's own success handler,
+     * synchronously. So between a probe confirming a new person and the
+     * re-render that reports them, `currentUser` is still the PREVIOUS one, and
+     * a tap in that window is served by the newcomer's cookie: the walkthrough
+     * is filed under them. Captured from the render instead, the key went to
+     * one slot while the report went to another account, and every statement
+     * about the upload was then addressed to somebody who had already left.
+     */
+    const actingUser = confirmedTabUser() ?? currentUser.id;
+    writeHeldKey(actingUser, minted);
 
     upload.start(
       {
@@ -1043,7 +1080,7 @@ export function Home() {
       // that read the signed-in person live could spend one person's key under
       // another's name; `use-walkthrough-upload.ts` states the trap in full.
       {
-        userId: currentUser.id,
+        userId: actingUser,
         fileName: file.name,
         projectLabel: project.name,
       },
