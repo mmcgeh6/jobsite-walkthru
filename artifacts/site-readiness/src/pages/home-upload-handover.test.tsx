@@ -473,7 +473,7 @@ describe("the block over somebody else's submission", () => {
 
 describe("the newcomer's own walkthrough", () => {
   it("is still reported to them in full, which is the control for the fence", async () => {
-    stubAll();
+    const fetchStub = stubAll();
     const xhr = stubXhr();
     const user = userEvent.setup();
     const { queryClient } = renderSignedIn(
@@ -494,5 +494,13 @@ describe("the newcomer's own walkthrough", () => {
     // The toast's own sentence, which the banner does not carry: matching on
     // "Upload received" alone finds both and proves neither.
     expect(await screen.findByText(/building the report now/i)).toBeTruthy();
+    // AND THE PROBE FIRES HERE, which is what makes the matching absence
+    // assertion above a measurement rather than a vacuous one.
+    await waitFor(() =>
+      expect(
+        fetchStub.calls.filter((call) => call.url.includes("/api/jobs/"))
+          .length,
+      ).toBeGreaterThan(0),
+    );
   });
 });
