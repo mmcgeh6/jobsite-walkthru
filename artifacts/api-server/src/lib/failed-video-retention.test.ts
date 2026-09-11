@@ -24,6 +24,7 @@ const {
   REFUSED_WALKTHROUGH_HOLD_MS,
 } = await import("./failed-video-retention");
 const { DISK_LOW_BYTES } = await import("./orphan-artifact-sweep");
+type FailedVideoRow = import("./failed-video-retention").FailedVideoRow;
 const { VIDEOS_DIR } = await import("./storage-paths");
 const { REFUSED_WALKTHROUGH } = await import("./refused-walkthrough");
 
@@ -347,19 +348,21 @@ describe("selectRetainedVideos, after a dismissal", () => {
 
 describe("selectHeldRefusedVideos, after a dismissal", () => {
   /**
-   * A LIVE REFUSAL OUTRANKS A DISMISSED ONE, ahead of the failure time.
+   * THE DISMISSAL MUST NOT MOVE THE REFUSAL IN THIS RANK.
    *
-   * The hold is a gibibyte against a 500MB upload ceiling, so this population
-   * is two files wide in the worst case. Ranking purely by failure time would
-   * let a refusal nobody has looked at since they cleared it off their home
-   * page evict one a project manager still has on screen, for no reason but
-   * having failed more recently. Before dismissals could reach this function
-   * the question could not arise.
+   * An earlier version of this file ranked a dismissed refusal last, which
+   * reads well: nothing renders a Retry beside it, so keeping the one still on
+   * screen looks like the better spend. The hold is a gibibyte against a 500MB
+   * ceiling, so this population is two files wide in the worst case, and in
+   * exactly that case the key decided: the dismissed one lost a slot it would
+   * otherwise have held and was unlinked hours into a seven day hold. That is
+   * a dismissal shortening a hold, which is the one thing this change exists
+   * to prevent.
    *
-   * The dismissed one is NEWER in this fixture, so a version without the key
-   * picks it and this fails.
+   * The dismissed one is NEWER here, so a version carrying that key picks the
+   * live one and this fails.
    */
-  it("keeps a refusal still on screen over a newer dismissed one", () => {
+  it("holds the newer refusal whether or not it was dismissed", () => {
     const dismissed = candidate(
       "/v/dismissed-refusal.mov",
       "2026-08-29T12:00:00Z",
@@ -381,7 +384,23 @@ describe("selectHeldRefusedVideos, after a dismissal", () => {
         at("2026-08-30T00:00:00Z"),
         100,
       ),
-    ).toEqual(["/v/live-refusal.mov"]);
+    ).toEqual(["/v/dismissed-refusal.mov"]);
+
+    // And the same population with nothing dismissed picks the same file, so
+    // the dismissal is provably not what decided it.
+    const undismissed = candidate(
+      "/v/dismissed-refusal.mov",
+      "2026-08-29T12:00:00Z",
+      100,
+      true,
+    );
+    expect(
+      selectHeldRefusedVideos(
+        [undismissed, live],
+        at("2026-08-30T00:00:00Z"),
+        100,
+      ),
+    ).toEqual(["/v/dismissed-refusal.mov"]);
   });
 
   /** And a dismissed refusal is still HELD when there is room for it. */
@@ -1009,6 +1028,66 @@ describe("enforceFailedVideoRetention", () => {
 
     expect(outcome.retained.has(refused)).toBe(true);
     expect(fs.existsSync(refused)).toBe(true);
+  });
+
+  /**
+   * A PURGED DISMISSED REFUSAL IS COUNTED AS THE REFUSAL IT IS.
+   *
+   * The two arms of the counter are ordered, and swapping them passes every
+   * other test in this file: the sum still balances, so the budget warning
+   * stays suppressed, and the only visible difference is an operator being
+   * told a project manager cleared a walkthrough the seven day window actually
+   * expired on.
+   */
+  it("counts a purged dismissed refusal as a refusal, not as a dismissal", async () => {
+    const refused = video("expired-dismissed-refusal.mov", 400);
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+          dismissedAt: at("2026-08-29T12:05:00Z"),
+        },
+      ],
+      freeBytes: async () => DISK_LOW_BYTES,
+      // One second past the seven day window, so the hold no longer covers it.
+      now: () => at("2026-09-05T12:00:01Z"),
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(fs.existsSync(refused)).toBe(false);
+    expect(outcome.removedRefused).toBe(1);
+    expect(outcome.removedDismissed).toBe(0);
+  });
+
+  /**
+   * A ROW THAT ARRIVES WITHOUT THE COLUMN IS NOT DISMISSED.
+   *
+   * The cast is the test: it stands in for a projection that stops selecting
+   * `dismissed_at`, which the compiler cannot catch once the value crosses the
+   * driver. Under a strict `!== null` the missing value reads as dismissed,
+   * every failed walkthrough leaves the retryable population, `ordered` is
+   * empty so the floor cannot save one either, and this pass unlinks the lot.
+   */
+  it("keeps a walkthrough whose row carries no dismissal at all", async () => {
+    const live = video("no-dismissed-column.mov", 400);
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: live,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: null,
+        } as unknown as FailedVideoRow,
+      ],
+      freeBytes: async () => DISK_LOW_BYTES,
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(outcome.retained.has(live)).toBe(true);
+    expect(fs.existsSync(live)).toBe(true);
   });
 
   /**

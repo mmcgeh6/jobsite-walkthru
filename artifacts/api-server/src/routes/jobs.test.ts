@@ -110,6 +110,7 @@ function describeCondition(node: unknown): string {
   return "";
 }
 
+let resetPendingStatements = () => {};
 vi.mock("@workspace/db", () => {
   const reportJobsTable = fakeTable("report_jobs", [
     "id",
@@ -173,6 +174,15 @@ vi.mock("@workspace/db", () => {
   // which is the case that proves the delete reads its own match count.
   let insertPending = false;
   let updatePending = false;
+  // RESET BETWEEN TESTS. Both flags are cleared only by `returning()`, so a
+  // statement that throws before it reaches one leaves its flag set and the
+  // NEXT test's `returning()` answers from the wrong queue. Nothing triggers it
+  // today because no test makes a statement throw, which is exactly the state
+  // in which the trap is invisible.
+  resetPendingStatements = () => {
+    insertPending = false;
+    updatePending = false;
+  };
   c.insert = () => {
     insertPending = true;
     operations.push("insert");
@@ -338,6 +348,7 @@ beforeEach(() => {
   insertReturns = [];
   insertThrows = null;
   commitThrows = null;
+  resetPendingStatements();
   lastTransactionCommitted = null;
   kickJobRunner.mockClear();
   fs.rmSync(VIDEOS_DIR, { recursive: true, force: true });
@@ -570,6 +581,27 @@ describe("DELETE /:jobId", () => {
     const res = await request(app).delete("/5");
 
     expect(res.status).toBe(404);
+  });
+
+  /**
+   * THE GUARD, BY ITS RENDERED PREDICATE RATHER THAN BY ITS COLUMN.
+   *
+   * `toContain("report_jobs.dismissedAt")` passes for `isNotNull` just as well,
+   * and that version 404s every FIRST press while restamping is the only thing
+   * it would allow. The whole string is what fixes the direction. The engine
+   * gate cannot cover this either: it runs its own hand written UPDATE, and its
+   * drift check reads the SET rather than the WHERE.
+   */
+  it("refuses a row that has already been dismissed", async () => {
+    updateReturns = [{ id: 5 }];
+    await request(app).delete("/5");
+    expect(conditions.join("|")).toContain("report_jobs.dismissedAt is null");
+
+    // Second press: the predicate matches nothing, so the row keeps the stamp
+    // it already has and the PM is told there is nothing there.
+    updateReturns = [];
+    const again = await request(app).delete("/5");
+    expect(again.status).toBe(404);
   });
 });
 

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.28.0
+ * OpenAPI spec version: 0.29.0
  */
 import type { DropboxFolderLinkUnavailableReason } from './dropboxFolderLinkUnavailableReason';
 

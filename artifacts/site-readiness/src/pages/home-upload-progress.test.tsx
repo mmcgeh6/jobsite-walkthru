@@ -342,7 +342,9 @@ describe("when the upload does not get through", () => {
     // SCOPED, NEVER ABSOLUTE, and the scope is load-bearing. A resend after the
     // JOBSITE is corrected mints a new key and does create a second job,
     // correctly. So does a resend after the earlier job has been retried or
-    // dismissed, because both delete the row the fence lives on. Copy that
+    // dismissed: a retry deletes the row, a dismissal nulls the key on a row
+    // that survives, and either way the pair the fence is built on is free
+    // again. Copy that
     // promised safety flatly was false on exactly the path where a project
     // manager is most likely to be pressing this button.
     expect(panel).toHaveTextContent(/same walkthrough/i);

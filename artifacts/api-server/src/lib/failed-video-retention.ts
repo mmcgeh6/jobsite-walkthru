@@ -154,6 +154,16 @@ export function selectRetainedVideos(
   // at the push still spends bytes and evicts a retryable file to pay for one
   // it is not keeping; a refusal dropped only from the loop comes back through
   // the floor below. Removing it from the population answers both at once.
+  //
+  // A DISMISSED RETRYABLE WALKTHROUGH THEREFORE GOES SOONER THAN IT USED TO.
+  // Dismissing used to delete the row, so the file became an orphan and
+  // `sweepOrphanedVideos` took it on its next hourly tick, but not before an
+  // hour of mtime grace. The row survives now, so this pass sees the file and
+  // unlinks it on its very next run. That is deliberate: the grace protects a
+  // file that may still be being written, and a dismissed row's upload
+  // finished long ago, since only a `failed` row can be dismissed. What is NOT
+  // affected is a refusal, which is held for its full window whether or not it
+  // was dismissed.
   const ordered = candidates
     .filter((c) => !c.refused && !c.dismissed)
     .sort((a, b) => {
@@ -202,23 +212,6 @@ export function selectRetainedVideos(
  * is stale enough that re-filming is the answer anyway.
  */
 export const REFUSED_WALKTHROUGH_HOLD_MS = 7 * 24 * 60 * 60 * 1000;
-
-/**
- * WHEN A DISMISSED RETRYABLE WALKTHROUGH GOES, and it is sooner than it used to.
- *
- * Dismissing used to delete the job row, so the file became an orphan and
- * `sweepOrphanedVideos` took it on its next hourly tick, but not before an hour
- * of mtime grace had passed. The row survives now, so this pass sees the file
- * and unlinks it on its very next run, which can be seconds later.
- *
- * That is deliberate rather than tolerated. The grace protects a file that may
- * still be being written; a dismissed row's upload finished long ago, by
- * definition, since only a `failed` row can be dismissed. Nothing renders a
- * Retry beside it and no path can bring it back, so the hour bought nobody
- * anything and cost a 10GB disk up to 500MB. What is NOT affected is the
- * refusal: it is held for the full window above whether or not it was
- * dismissed, which is the whole of this card.
- */
 
 /**
  * The most the hold may ever occupy.
@@ -297,10 +290,18 @@ export function selectHeldRefusedVideos(
   budgetBytes: number,
 ): string[] {
   const cutoff = now.getTime() - REFUSED_WALKTHROUGH_HOLD_MS;
+  // A DISMISSAL DOES NOT MOVE A REFUSAL IN THIS RANK, deliberately, and the
+  // version that did was written first. Ranking a dismissed refusal last reads
+  // well: nothing renders a Retry beside it, so keeping the one still on
+  // screen looks like the better spend. But the hold is one gibibyte against a
+  // 500MB ceiling, so the population is two files wide in the worst case, and
+  // in exactly that case the key decides: the dismissed one loses its slot to
+  // a live refusal it would otherwise have outranked, and is unlinked on the
+  // next pass, hours into a seven day hold. That is the dismissal shortening
+  // the hold, which is the whole thing this file is not allowed to do.
   const ordered = candidates
     .filter((c) => c.refused && c.failedAt.getTime() > cutoff)
     .sort((a, b) => {
-      if (a.dismissed !== b.dismissed) return a.dismissed ? 1 : -1;
       const byTime = b.failedAt.getTime() - a.failedAt.getTime();
       return byTime !== 0 ? byTime : a.videoPath.localeCompare(b.videoPath);
     });
@@ -518,7 +519,13 @@ export async function enforceFailedVideoRetention(
       failedAt: row.failedAt,
       sizeBytes: size.bytes,
       refused: isRefusedWalkthroughMessage(row.error),
-      dismissed: row.dismissedAt !== null,
+      // LOOSE, and the direction is the point. A row that arrives without the
+      // column at all is `undefined`, which `!== null` reports as dismissed:
+      // every failed walkthrough in the product would then be dropped from
+      // `ordered`, emptying it so the floor cannot save one either, and this
+      // pass would unlink the lot. `!= null` classifies a missing value as NOT
+      // dismissed, which keeps the file.
+      dismissed: row.dismissedAt != null,
     });
   }
 

@@ -57,6 +57,13 @@ const REFUSAL = path.join(
  * the declaration cannot be parsed, which section 0 turns into a drift
  * failure.
  */
+/** The dismiss handler's source, so a check cannot bind to another route's statement. */
+function dismissHandler(jobs) {
+  const start = jobs.indexOf('router.delete("/:jobId"');
+  const end = jobs.indexOf('router.post("/:jobId/retry"', start);
+  return start < 0 || end < 0 ? null : jobs.slice(start, end);
+}
+
 const REFUSED_SENTENCE = (() => {
   const src = fs.readFileSync(REFUSAL, "utf8");
   const decl = /export const REFUSED_WALKTHROUGH =([\s\S]*?);/.exec(src);
@@ -153,10 +160,9 @@ section("0. the gate still describes what the product does");
     [
       "the dismissal writes exactly dismissed_at and a null key",
       (() => {
-        const m =
-          /\.update\(reportJobsTable\)[\s\S]{0,1200}?\.set\(\{([^}]*)\}\)/.exec(
-            jobs,
-          );
+        const handler = dismissHandler(jobs);
+        if (!handler) return false;
+        const m = /\.set\(\{([^}]*)\}\)/.exec(handler);
         if (!m) return false;
         const keys = [...m[1].matchAll(/(\w+):/g)].map((k) => k[1]).sort();
         return keys.join(",") === "dismissedAt,idempotencyKey";
@@ -169,14 +175,41 @@ section("0. the gate still describes what the product does");
       // read it.
       "the dismiss handler does not delete the row it clears",
       (() => {
-        const start = jobs.indexOf('router.delete("/:jobId"');
-        const end = jobs.indexOf('router.post("/:jobId/retry"', start);
-        if (start < 0 || end < 0) return false;
-        const handler = jobs.slice(start, end);
+        const handler = dismissHandler(jobs);
         return (
+          !!handler &&
           handler.includes(".update(reportJobsTable)") &&
           !handler.includes(".delete(reportJobsTable)")
         );
+      })(),
+    ],
+    [
+      // The WHERE, not only the SET. Section 7 runs `dismissed_at is null` in
+      // its own statement, and without this the product could carry the
+      // opposite predicate, 404 every first press, and leave this gate green.
+      "the dismissal only ever matches a row not already dismissed",
+      (() => {
+        const handler = dismissHandler(jobs);
+        return (
+          !!handler &&
+          handler.includes("isNull(reportJobsTable.dismissedAt)") &&
+          !handler.includes("isNotNull(reportJobsTable.dismissedAt)")
+        );
+      })(),
+    ],
+    [
+      // THE APPEND-ONLY LIST, executed. Sections 7 and 8 store the sentence the
+      // runner writes and assert retention still sees a refusal. That only
+      // means anything while the sentence is one the classifier accepts:
+      // dropping it from `REFUSAL_MESSAGES` sends every stored row back to
+      // offering a Retry that cannot succeed, and no test in the package reads
+      // both halves.
+      "the sentence the runner stores is still one the classifier accepts",
+      (() => {
+        const src = fs.readFileSync(REFUSAL, "utf8").replace(/\s+/g, " ");
+        const list =
+          /REFUSAL_MESSAGES[^=]*= Object.freeze\(\[([^\]]*)\]\)/.exec(src);
+        return !!list && /\bREFUSED_WALKTHROUGH\b/.test(list[1]);
       })(),
     ],
     [
@@ -492,12 +525,15 @@ section("8. retention still sees the dismissed refusal");
     );
 
   if (mine.length === 1) {
+    // WHAT THIS MEASURES: the dismissal left `error` alone, so the row still
+    // carries the sentence the classifier keys on. Whether that sentence is
+    // still IN the classifier's list is section 0's question, not this one.
     if (mine[0].error === REFUSED_SENTENCE)
-      ok("it is still recognisable as a refusal, so the hold applies to it");
+      ok("the dismissal left the refusal sentence on the row");
     else
       bad(
-        "it is still recognisable as a refusal, so the hold applies to it",
-        `error is ${mine[0].error}`,
+        "the dismissal left the refusal sentence on the row",
+        `error is ${mine[0].error}, so retention no longer reads it as a refusal`,
       );
     if (mine[0].dismissed_at)
       ok("retention can tell it apart from a live failure");
