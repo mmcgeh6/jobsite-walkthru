@@ -99,7 +99,12 @@ describe("the attempt fence", () => {
 describe("acknowledging an outcome", () => {
   it("clears a settled record once a screen has shown it", () => {
     beginUpload(started());
-    settleUpload(1, { kind: "accepted", duplicate: false });
+    settleUpload(1, {
+      kind: "accepted",
+      duplicate: false,
+      jobId: 9,
+      status: "queued",
+    });
     acknowledgeUploadOutcome();
     expect(getUploadActivity().status).toBe("idle");
   });
@@ -184,7 +189,12 @@ describe("the doubt a receipt-unknown leaves", () => {
     // The control. Only receipt-unknown leaves it open: an accepted upload and
     // a refusal are both the server answering.
     beginUpload(started({ ownerId: 7 }));
-    settleUpload(1, { kind: "accepted", duplicate: false });
+    settleUpload(1, {
+      kind: "accepted",
+      duplicate: false,
+      jobId: 9,
+      status: "queued",
+    });
     expect(getReceiptDoubtOwner()).toBeNull();
   });
 

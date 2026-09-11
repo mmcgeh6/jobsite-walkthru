@@ -9,6 +9,7 @@ import {
   stubXhr,
   jsonResponse,
   type XhrStub,
+  type FetchStub,
 } from "@/test/utils";
 
 /**
@@ -25,6 +26,14 @@ import {
 const CURRENT_USER = { id: 3, email: "pm@texasmetal.test", name: "Dana Cruz" };
 
 let jobs: ReportJob[] = [];
+/**
+ * What `GET /api/jobs/<id>` answers, or null for a 404.
+ *
+ * SEPARATE FROM `jobs` above, because the product's own list omits succeeded
+ * jobs by construction: `listReportJobs` selects queued, running, and failed
+ * inside the ageing window. Success is only ever observable here.
+ */
+let jobDetail: ReportJob | null = null;
 
 function job(id: number, status: ReportJob["status"]): ReportJob {
   return {
@@ -41,7 +50,7 @@ function job(id: number, status: ReportJob["status"]): ReportJob {
   };
 }
 
-function stubAll() {
+function stubAll(): FetchStub {
   return stubFetch((url, init) => {
     if (url.startsWith("/api/auth/me"))
       return jsonResponse({ user: CURRENT_USER });
@@ -53,14 +62,22 @@ function stubAll() {
       return jsonResponse({ owners: [], has_unowned: false });
     if (url.startsWith("/api/reports/stats"))
       return jsonResponse({ total: 0, ready: 0, needs_attention: 0 });
-    if (url.startsWith("/api/jobs")) {
+    // FIRST, and the order is load-bearing. `/api/jobs/5` also starts with
+    // `/api/jobs`, so matching the list route first answers the detail probe
+    // with the ARRAY, every status read comes back undefined, and every
+    // assertion below passes whatever the screen does.
+    if (/^\/api\/jobs\/\d+/.test(url)) {
       if (init?.method === "DELETE") {
-        // What a dismissal really does: the row leaves the list for good.
+        // What a dismissal really does: the row leaves the list for good, and
+        // the row itself is deleted, so asking for it by id answers 404.
         jobs = [];
+        jobDetail = null;
         return new Response(null, { status: 204 });
       }
-      return jsonResponse(jobs);
+      if (!jobDetail) return new Response(null, { status: 404 });
+      return jsonResponse(jobDetail);
     }
+    if (url.startsWith("/api/jobs")) return jsonResponse(jobs);
     return jsonResponse([]);
   });
 }
@@ -102,7 +119,15 @@ async function firstRequest(xhr: XhrStub) {
 
 beforeEach(() => {
   jobs = [];
+  jobDetail = null;
 });
+
+/** The screen's single live region, the one thing a VoiceOver user gets. */
+const liveRegion = () => {
+  const el = document.querySelector('[aria-live="polite"].sr-only');
+  if (!el) throw new Error("no live region rendered");
+  return el;
+};
 
 describe("the building sentence, after the job it names fails", () => {
   it("goes, and stays gone once the failed row is dismissed", async () => {
@@ -248,5 +273,160 @@ describe("the building sentence, after the job it names fails", () => {
     expect(panel).toHaveTextContent(/so no report was made/i);
     expect(panel).not.toHaveTextContent(/the row under uploads below/i);
     expect(panel).not.toHaveTextContent(/it is building/i);
+  });
+});
+
+/**
+ * What the same screen says once that job FINISHES.
+ *
+ * The other half of the same defect, and the harder half: `listReportJobs`
+ * omits succeeded jobs, so the list this page already reads can never tell it a
+ * report is ready. The building sentence therefore survived success, and kept
+ * pointing at Uploads, which drops the job the moment it succeeds. The report
+ * was in Recent Inspections the whole time.
+ */
+describe("the building sentence, after the job it names finishes", () => {
+  async function acceptQueuedJob(duplicate = false) {
+    const fetchStub = stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const rendered = renderSignedIn(<Home />);
+    await startUpload(user);
+    jobDetail = job(5, "queued");
+    (await firstRequest(xhr)).respond(202, {
+      job_id: 5,
+      status: "queued",
+      duplicate,
+    });
+    return { ...rendered, fetchStub };
+  }
+
+  /** Requests for the Recent Inspections list, never its owners or its stats. */
+  const reportListCalls = (fetchStub: FetchStub) =>
+    fetchStub.calls.filter(
+      (call) =>
+        call.url.startsWith("/api/reports") &&
+        !call.url.startsWith("/api/reports/owners") &&
+        !call.url.startsWith("/api/reports/stats"),
+    ).length;
+
+  it("says the report is ready, and names where it is", async () => {
+    const { queryClient } = await acceptQueuedJob();
+    // BUILDING FIRST. Without this the assertion below would pass against a
+    // banner that never said anything, and against one suppressed for every
+    // polled job.
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /the report is building/i,
+    );
+
+    jobDetail = job(5, "succeeded");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
+        "Your report is ready. It is in Recent Inspections below.",
+      ),
+    );
+    // Scoped to the banner: "Recent Inspections" is also the heading below it,
+    // so an unscoped assertion would pass on a screen that changed nothing.
+    expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
+      /building/i,
+    );
+  });
+
+  it("tells a VoiceOver user, once the settle is verified", async () => {
+    const { queryClient } = await acceptQueuedJob();
+    await waitFor(() =>
+      expect(liveRegion()).toHaveTextContent(
+        "Upload received. The report is building.",
+      ),
+    );
+
+    jobDetail = job(5, "succeeded");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(liveRegion()).toHaveTextContent(
+        "The report is ready. It is in Recent Inspections.",
+      ),
+    );
+  });
+
+  it("keeps the last thing the server said when the probe cannot answer", async () => {
+    // A 404 is NOT proof of anything: it is deliberately indistinguishable
+    // from a job belonging to another project manager. The building sentence
+    // is the status the server itself put in its 202, so it stands, and the
+    // PM's one interruption is not spent announcing a state nothing verified.
+    const { queryClient } = await acceptQueuedJob();
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /the report is building/i,
+    );
+
+    jobDetail = null;
+    await queryClient.invalidateQueries();
+    await screen.findByText(/choose or drag a video here/i);
+
+    expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
+      /the report is building/i,
+    );
+    expect(liveRegion()).toHaveTextContent(
+      "Upload received. The report is building.",
+    );
+  });
+
+  it("refetches Recent Inspections, so the list it names holds the report", async () => {
+    // Acceptance invalidates the JOBS key only, and the reports query declares
+    // no interval, so at the moment this screen says "it is in Recent
+    // Inspections below" that list has not asked the server since before the
+    // report existed.
+    const { queryClient, fetchStub } = await acceptQueuedJob();
+    await screen.findByTestId("upload-accepted");
+    const before = reportListCalls(fetchStub);
+
+    jobDetail = job(5, "succeeded");
+    await queryClient.invalidateQueries({ queryKey: ["/api/jobs/5"] });
+
+    await waitFor(() =>
+      expect(reportListCalls(fetchStub)).toBeGreaterThan(before),
+    );
+  });
+
+  it("stops telling a resend its walkthrough is still building", async () => {
+    // The duplicate branch's fallback carries the same sentence one branch
+    // over. A replay minutes after the original is the likeliest case, which
+    // makes the finished job the likeliest thing to describe wrongly.
+    const { queryClient } = await acceptQueuedJob(true);
+    const panel = await screen.findByTestId("upload-duplicate");
+    expect(panel).toHaveTextContent(/it is building/i);
+
+    jobDetail = job(5, "succeeded");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "That walkthrough is already done. The report is in Recent Inspections below.",
+      ),
+    );
+    expect(panel).not.toHaveTextContent(/it is building/i);
+  });
+
+  it("says the report failed when the probe says so, with no row to point at", async () => {
+    // The list half of this is already covered. This is the half only the
+    // detail endpoint can answer: a failed row that aged out of the list still
+    // answers by id, and the screen has never seen it fail.
+    const { queryClient } = await acceptQueuedJob();
+    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
+      /the report is building/i,
+    );
+
+    jobDetail = job(5, "failed");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("upload-accepted")).toBeNull(),
+    );
+    expect(liveRegion()).toHaveTextContent(
+      "The report failed. The row under Uploads says what to do next.",
+    );
   });
 });

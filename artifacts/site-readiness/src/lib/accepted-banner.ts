@@ -15,9 +15,13 @@ import type { ReportJob } from "@workspace/api-client-react";
  * The ids this screen has seen fail, minus any that are back in the list under
  * another status.
  *
- * THE PRUNE IS NOT TIDINESS. Retry re-queues the SAME job id, so a set that
- * only ever grew would suppress the building sentence for ever on a job that is
- * building again, which is this screen's own defect pointing the other way.
+ * THE PRUNE IS NOT TIDINESS. A job the server put back into `queued` or
+ * `running` is building again, and a set that only ever grew would suppress the
+ * building sentence for ever, which is this screen's own defect pointing the
+ * other way. Retry is NOT that case and this comment used to claim it was: the
+ * retry route inserts a NEW row and deletes the old one, to keep the runner's
+ * (id, attempts) fencing token intact, so the old id never comes back under
+ * another status. The rule still earns its place; the reason was wrong.
  *
  * Returns `previous` unchanged when no job's failed-ness moved, so a poll that
  * only changed a stage or a timestamp costs no render of its own. It does not
@@ -79,4 +83,48 @@ export function acceptedJobFailedRowListed(
 ): boolean {
   if (jobId === null) return false;
   return jobs.some((job) => job.id === jobId && job.status === "failed");
+}
+
+/** What this screen may truthfully say about the walkthrough it accepted. */
+export type AcceptedReportState = "building" | "succeeded" | "failed";
+
+/**
+ * Which of the three, from every source that knows anything.
+ *
+ * ONE QUESTION PER STATE rather than a precedence list, and that is the shape
+ * two ordering bugs came out of. A remembered failure ranked above a live probe
+ * leaves a job reading "failed" for ever; a probe's cached `running` ranked
+ * above a list that has just returned `failed` keeps the building sentence on
+ * screen. Asking "is it failed" of everything at once has neither.
+ *
+ * FAILURE WINS OVER EVERY OTHER SOURCE. The only thing that gives up is a job
+ * going failed and then succeeded, which the product cannot reach: retry mints
+ * a new id and deletes the old row, and no runner path rewrites a failed row to
+ * succeeded.
+ *
+ * `probed` absent is NOT "gone", and must never become "failed". A 404 from the
+ * detail route is deliberately indistinguishable from a job belonging to
+ * another project manager, which a tab that changed hands reaches, and the
+ * dismissed-row case that matters is already carried by `failedJobIds`. So an
+ * unanswered probe falls back to `seed`, the status the server itself put in
+ * its own 202, which is the last authoritative word about this job. That is a
+ * stale answer, never an invented one, and the building sentence already names
+ * the list that resolves it.
+ */
+export function acceptedReportState(
+  jobId: number | null,
+  seed: ReportJob["status"] | null,
+  probed: ReportJob["status"] | undefined,
+  jobs: readonly ReportJob[],
+  failedJobIds: ReadonlySet<number>,
+): AcceptedReportState {
+  if (
+    acceptedJobFailed(jobId, jobs, failedJobIds) ||
+    probed === "failed" ||
+    seed === "failed"
+  ) {
+    return "failed";
+  }
+  if (probed === "succeeded" || seed === "succeeded") return "succeeded";
+  return "building";
 }

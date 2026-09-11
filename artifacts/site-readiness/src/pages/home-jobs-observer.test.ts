@@ -43,12 +43,12 @@ function sourceWithoutComments(file: string): string {
     .replace(/^\s*\/\/.*$/gm, "");
 }
 
-/** The `useListReportJobs(...)` call's own argument text, parenthesis-balanced. */
-function jobsObserverCall(source: string): string {
-  const start = source.indexOf("useListReportJobs(");
-  if (start === -1) throw new Error("no useListReportJobs call found");
+/** A named call's own argument text, parenthesis-balanced. */
+function callText(source: string, callee: string): string {
+  const start = source.indexOf(`${callee}(`);
+  if (start === -1) throw new Error(`no ${callee} call found`);
   let depth = 0;
-  for (let i = start + "useListReportJobs".length; i < source.length; i += 1) {
+  for (let i = start + callee.length; i < source.length; i += 1) {
     const char = source[i];
     if (char === "(") depth += 1;
     if (char === ")") {
@@ -56,7 +56,16 @@ function jobsObserverCall(source: string): string {
       if (depth === 0) return source.slice(start, i + 1);
     }
   }
-  throw new Error("unterminated useListReportJobs call");
+  throw new Error(`unterminated ${callee} call`);
+}
+
+function jobsObserverCall(source: string): string {
+  return callText(source, "useListReportJobs");
+}
+
+/** The probe on the one accepted job, which owns an interval of its own. */
+function acceptedJobProbeCall(source: string): string {
+  return callText(source, "useGetReportJob");
 }
 
 describe("the upload screen's observer on the jobs list", () => {
@@ -72,6 +81,27 @@ describe("the upload screen's observer on the jobs list", () => {
     expect(jobsObserverCall(sourceWithoutComments(HOME))).toMatch(
       /notifyOnChangeProps:\s*\["data"\]/,
     );
+  });
+
+  it("probes the accepted job on an interval that can stop itself", () => {
+    // The list cannot answer this question: it omits succeeded jobs by
+    // construction. An interval that never stops asks for ever about a job id
+    // the server has deleted, on a phone, which is what a bare number here
+    // would do.
+    const probe = acceptedJobProbeCall(sourceWithoutComments(HOME));
+    expect(probe).toMatch(/refetchInterval:\s*\(query\)\s*=>/);
+    expect(probe).toMatch(/query\.state\.status === "error"/);
+    expect(probe).toMatch(/\?\s*false/);
+  });
+
+  it("subscribes the probe to its own error, and to one field", () => {
+    // Without "error" the page never learns the probe failed, so a 404 leaves
+    // the last answer on screen while the interval keeps asking. Without the
+    // select, every stage advance re-renders this whole page for a banner that
+    // did not change.
+    const probe = acceptedJobProbeCall(sourceWithoutComments(HOME));
+    expect(probe).toMatch(/notifyOnChangeProps:\s*\["data",\s*"error"\]/);
+    expect(probe).toMatch(/select:\s*\(job\) => job\.status/);
   });
 
   it("finds an interval where one exists, which is the control", () => {

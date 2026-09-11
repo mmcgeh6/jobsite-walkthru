@@ -53,6 +53,8 @@ import {
 import {
   useListReports,
   useListReportJobs,
+  useGetReportJob,
+  getGetReportJobQueryKey,
   useGetReportStats,
   getListReportsQueryKey,
   getListReportJobsQueryKey,
@@ -62,8 +64,8 @@ import {
   type ReportJobAccepted,
 } from "@workspace/api-client-react";
 import {
-  acceptedJobFailed,
   acceptedJobFailedRowListed,
+  acceptedReportState,
   nextFailedJobIds,
 } from "@/lib/accepted-banner";
 import { JobStatusPanel } from "@/components/job-status-panel";
@@ -89,6 +91,12 @@ import { useQueryClient, keepPreviousData } from "@tanstack/react-query";
 // dependency every render, and this page re-renders on every upload progress
 // sample.
 const NO_JOBS: readonly ReportJob[] = [];
+
+// The same cadence `JobStatusPanel` polls the list on, so a phone watching one
+// report sees one rhythm rather than two request trains beating against each
+// other. It is a different endpoint, asked about one job, and it stops itself
+// the moment that job is terminal.
+const ACCEPTED_JOB_POLL_MS = 3000;
 
 export function Home() {
   const { toast, dismiss } = useToast();
@@ -172,18 +180,6 @@ export function Home() {
   useEffect(() => {
     setFailedJobIds((previous) => nextFailedJobIds(previous, jobs));
   }, [jobs]);
-  // Dismissing the failed row removes it from `jobs`, which is exactly when the
-  // sentence below would otherwise point at a panel that renders nothing.
-  const acceptedFailed = acceptedJobFailed(
-    lastAccepted ? lastAccepted.jobId : null,
-    jobs,
-    failedJobIds,
-  );
-  const acceptedFailedRowListed = acceptedJobFailedRowListed(
-    lastAccepted ? lastAccepted.jobId : null,
-    jobs,
-  );
-
   // The key that makes a resend safe. It lives in sessionStorage rather than in
   // this component, because the event that produces the failure it fences, a
   // phone losing signal or locking mid-upload, is the same event that discards
@@ -429,6 +425,107 @@ export function Home() {
     }
     acknowledgeUploadOutcome();
   }, [activity]);
+
+  /**
+   * The one accepted walkthrough this screen is currently speaking about.
+   *
+   * TWO SOURCES, NEVER BOTH AT ONCE. `lastAccepted` is an upload this mount
+   * watched; `detachedOutcome` is one it did not, copied out of the store on
+   * mount. Picking a video clears both, and reaching `onAccepted` requires
+   * picking one, so they cannot name two different jobs.
+   */
+  const acceptedJob = lastAccepted
+    ? { jobId: lastAccepted.jobId, seed: lastAccepted.status }
+    : detachedOutcome && detachedOutcome.outcome.kind === "accepted"
+      ? {
+          jobId: detachedOutcome.outcome.jobId,
+          seed: detachedOutcome.outcome.status,
+        }
+      : null;
+  const acceptedJobId = acceptedJob ? acceptedJob.jobId : null;
+  /**
+   * What that job is ACTUALLY doing, asked of the one route that can answer.
+   *
+   * `listReportJobs` selects queued, running and recently failed, so a
+   * succeeded job is omitted from it by construction and this screen could
+   * never learn a report was ready from the list it already reads. It said "the
+   * report is building, see Uploads below" for ever, pointing at a panel that
+   * renders nothing precisely because the job succeeded.
+   *
+   * Four options here are load-bearing rather than tuning:
+   *
+   * `notifyOnChangeProps` must include `error`. The generated hook spreads its
+   * result, which defeats the default tracking, and without `error` this page
+   * never learns the probe failed: a 404 would leave the last answer on screen
+   * while the interval kept asking about a deleted row, on a phone, for ever.
+   * Nothing wider belongs in it: `isFetching` and friends flip on every poll
+   * and re-render this whole page twice a tick.
+   *
+   * `select` narrows the subscription to the one field any sentence reads. The
+   * endpoint also returns `stage` and `updated_at`, so subscribing to the whole
+   * object re-renders this page every time a stage advances for a banner that
+   * did not change. An unchanged string does not notify.
+   *
+   * `refetchInterval` stops on a terminal status AND on an error, so a deleted
+   * id is asked about once rather than for ever. Retries are already declined
+   * for settled client errors by `shouldRetryQuery`, so the 404 does not burn
+   * attempts on its way there.
+   */
+  const { data: probedJobStatus } = useGetReportJob(acceptedJobId ?? 0, {
+    query: {
+      queryKey: getGetReportJobQueryKey(acceptedJobId ?? 0),
+      enabled: acceptedJobId !== null,
+      notifyOnChangeProps: ["data", "error"],
+      select: (job) => job.status,
+      refetchInterval: (query) =>
+        query.state.status === "error" ||
+        query.state.data?.status === "succeeded" ||
+        query.state.data?.status === "failed"
+          ? false
+          : ACCEPTED_JOB_POLL_MS,
+    },
+  });
+  // Whether the failure is still on screen as a row. A separate question from
+  // whether it failed: a dismissal empties the list, which is exactly when a
+  // sentence naming the row would point at nothing.
+  const acceptedFailedRowListed = acceptedJobFailedRowListed(
+    acceptedJobId,
+    jobs,
+  );
+  const acceptedState = acceptedReportState(
+    acceptedJobId,
+    acceptedJob ? acceptedJob.seed : null,
+    probedJobStatus,
+    jobs,
+    failedJobIds,
+  );
+  /**
+   * The one sentence a project manager using VoiceOver gets about the OUTCOME.
+   *
+   * It replaces the hook's own announcement in the single live region rather
+   * than joining it, because two polite regions describing one event read the
+   * sentence twice. The hook is not asked to learn about jobs; the page selects
+   * what that node says.
+   *
+   * NULL WHILE BUILDING, and that is the carve-out that matters. Building is
+   * also what an unverifiable state collapses to, so re-announcing here would
+   * spend the PM's one interruption saying nothing they can act on.
+   */
+  const settleAnnouncement =
+    acceptedState === "succeeded"
+      ? "The report is ready. It is in Recent Inspections."
+      : acceptedState === "failed"
+        ? "The report failed. The row under Uploads says what to do next."
+        : null;
+  // Otherwise every sentence below that names Recent Inspections points at a
+  // list that has not asked the server since before the report existed:
+  // acceptance invalidates the JOBS key only, and the reports query declares no
+  // interval of its own. The bare key is a prefix of every filtered variant, so
+  // whichever filter the PM is looking at refetches.
+  useEffect(() => {
+    if (acceptedState !== "succeeded") return;
+    queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+  }, [acceptedState, queryClient]);
 
   const wakeLockHeld = useSyncExternalStore(
     subscribeToWakeLockHeld,
@@ -927,9 +1024,19 @@ export function Home() {
                   </p>
                   <p className="text-base text-balance">
                     {detachedOutcome.outcome.kind === "accepted"
-                      ? detachedOutcome.outcome.duplicate
-                        ? "The same walkthrough, so there is no second report."
-                        : "The report is building. See Uploads below."
+                      ? // The HEADLINE above is constant and stays so: focus
+                        // moves to it on mount and it must not flicker, and
+                        // "upload received" is true whatever the report did
+                        // afterwards. This line is the one that has to keep up.
+                        acceptedState === "succeeded"
+                        ? "The report is done. It is in Recent Inspections below."
+                        : acceptedState === "failed"
+                          ? acceptedFailedRowListed
+                            ? "The report failed. The row under Uploads below says what happened and what to do next."
+                            : "The report failed, so nothing was made."
+                          : detachedOutcome.outcome.duplicate
+                            ? "The same walkthrough, so there is no second report."
+                            : "The report is building. See Uploads below."
                       : detachedOutcome.outcome.kind === "receipt-unknown"
                         ? // NEVER "was not sent" for this one. The whole body
                           // reached the server and only the answer was lost, so
@@ -1403,7 +1510,7 @@ export function Home() {
                       quarter marks and the phase changes.
                     */}
                     <p aria-live="polite" className="sr-only">
-                      {upload.announcement}
+                      {settleAnnouncement ?? upload.announcement}
                     </p>
                     <div data-testid="upload-status" className="mt-4 space-y-2">
                       {upload.state.status === "starting" && (
@@ -1589,17 +1696,16 @@ export function Home() {
                                 control to press, so this sentence sends the PM
                                 to the one place that is accurate per row.
                               */}
-                              {lastAccepted.status === "succeeded"
+                              {acceptedState === "succeeded"
                                 ? "That walkthrough is already done. The report is in Recent Inspections below."
-                                : lastAccepted.status === "failed" ||
-                                    acceptedFailedRowListed
-                                  ? "The earlier attempt failed. The row under Uploads below says what happened and what to do next."
-                                  : acceptedFailed
-                                    ? // Remembered rather than listed, which is
-                                      // what a dismissal leaves behind, so this
+                                : acceptedState === "failed"
+                                  ? acceptedFailedRowListed
+                                    ? "The earlier attempt failed. The row under Uploads below says what happened and what to do next."
+                                    : // Remembered or answered by id, either of
+                                      // which outlives the row, so this
                                       // sentence names no row.
                                       "The earlier attempt failed, so no report was made."
-                                    : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
+                                  : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
                             </p>
                           </div>
                         ) : (
@@ -1611,13 +1717,19 @@ export function Home() {
                             second statement here would either repeat it or send
                             the PM to look at a blank space.
                           */
-                          !acceptedFailed && (
+                          acceptedState !== "failed" && (
                             <p
                               data-testid="upload-accepted"
                               className="text-base font-semibold"
                             >
-                              Upload received. The report is building, see
-                              Uploads below.
+                              {acceptedState === "succeeded"
+                                ? // Uploads has already dropped this job, so
+                                  // pointing there would be pointing at blank
+                                  // space. Recent Inspections is where the
+                                  // report actually is, and it has just been
+                                  // refetched.
+                                  "Your report is ready. It is in Recent Inspections below."
+                                : "Upload received. The report is building, see Uploads below."}
                             </p>
                           )
                         ))}

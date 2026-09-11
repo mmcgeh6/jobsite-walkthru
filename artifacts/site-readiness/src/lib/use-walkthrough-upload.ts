@@ -392,9 +392,20 @@ export function useWalkthroughUpload(options: {
       // BEFORE THE FENCE, like `reportOnce` below and for the same reason: an
       // attempt that settles after the person moved on still has to record what
       // it did. The store fences on the attempt token itself.
+      // A 2xx with an empty body parses to null, and the transport casts that
+      // to this type, so `job` can be null however the signature reads. An
+      // earlier version guarded only one read of it, which was worth nothing:
+      // the others still threw, the throw became an `onError`, and a genuinely
+      // accepted upload was recorded as a failure.
+      const accepted = job as ReportJobAccepted | null;
+      // THE JOB TRAVELS WITH THE OUTCOME. A 202 is answered before the analysis
+      // starts, so a screen that mounts later needs a job to ask about rather
+      // than a sentence frozen at the moment the body landed.
       settleUpload(uploadId, {
         kind: "accepted",
-        duplicate: (job as ReportJobAccepted | null)?.duplicate === true,
+        duplicate: accepted?.duplicate === true,
+        jobId: accepted?.job_id ?? null,
+        status: accepted?.status ?? "queued",
       });
       // SPENT HERE, not in a component effect, and not inside `onAccepted`.
       // `home.tsx` used to do this and it stopped happening the moment that
@@ -416,13 +427,7 @@ export function useWalkthroughUpload(options: {
       // still created a real report, and dropping it would leave the failure
       // count divided by a denominator that is missing exactly the successes
       // nobody watched.
-      // A 2xx with an empty body parses to null, and the transport casts that
-      // to this type, so `job` can be null however the signature reads. An
-      // earlier version guarded only the read on the next line, which was worth
-      // nothing: the two reads below still threw, the throw became an
-      // `onError`, and a genuinely accepted upload was recorded as a failure.
       // Whatever else is true, the server accepted it.
-      const accepted = job as ReportJobAccepted | null;
       reportOnce(metrics, {
         ...measured(metrics),
         outcome: "succeeded",

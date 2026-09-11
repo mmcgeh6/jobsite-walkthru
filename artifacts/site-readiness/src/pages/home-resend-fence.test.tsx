@@ -1,7 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
+import type { ReportJob } from "@workspace/api-client-react";
 import {
   renderSignedIn,
   stubFetch,
@@ -32,8 +33,29 @@ import {
 
 const CURRENT_USER = { id: 3, email: "pm@texasmetal.test", name: "Dana Cruz" };
 
+/**
+ * What `GET /api/jobs` lists, which is not the same question as what the
+ * replay's 202 said: the list drops a failed row once it ages out, and a
+ * dismissal removes it at once.
+ */
+let jobsList: ReportJob[] = [];
+
+const failedJob = (id: number): ReportJob => ({
+  id,
+  status: "failed",
+  stage: null,
+  project_name: "Perry's - Cypress Wood",
+  report_id: null,
+  error: "The analysis did not finish.",
+  created_at: "2026-09-09T12:00:00",
+  updated_at: "2026-09-09T12:00:00",
+  can_retry: true,
+  needs_new_recording: false,
+});
+
 function stubAll(): FetchStub {
   return stubFetch((url) => {
+    if (url.startsWith("/api/jobs")) return jsonResponse(jobsList);
     if (url.startsWith("/api/auth/me"))
       return jsonResponse({ user: CURRENT_USER });
     if (url.startsWith("/api/projects"))
@@ -48,6 +70,10 @@ function stubAll(): FetchStub {
     return jsonResponse([]);
   });
 }
+
+beforeEach(() => {
+  jobsList = [];
+});
 
 const videoFile = (name = "walkthrough.mp4") =>
   new File([new Uint8Array(64)], name, { type: "video/mp4" });
@@ -321,6 +347,11 @@ describe("what the screen says about a replay", () => {
   });
 
   it("sends a failed walkthrough to the row, so nobody waits for nothing", async () => {
+    // THE ROW HAS TO BE THERE for this sentence to be the right one. It used
+    // to be given on the 202's word alone, which is the same defect this file
+    // is about one step over: a direction to a panel that renders nothing when
+    // the row has aged out or been dismissed. The case below is that one.
+    jobsList = [failedJob(55)];
     const panel = await replayAnswering("failed");
     expect(panel).toHaveTextContent(/earlier attempt failed/i);
     expect(panel).toHaveTextContent(/uploads below/i);
@@ -360,6 +391,17 @@ describe("what the screen says about a replay", () => {
     expect(panelSource).toContain("JobStatusPanel");
     expect(panelSource).toContain("{job.error ??");
     expect(panelSource).toContain("Upload the walkthrough again to try.");
+  });
+
+  it("names no row when the row is not there to name", async () => {
+    // A failed row past the ageing window, or one the PM already dismissed,
+    // still produces this replay. Pointing at Uploads then sends them to look
+    // at blank space, which is the defect this card exists to remove.
+    const panel = await replayAnswering("failed");
+    expect(panel).toHaveTextContent(/earlier attempt failed/i);
+    expect(panel).toHaveTextContent(/no report was made/i);
+    expect(panel).not.toHaveTextContent(/uploads below/i);
+    expect(panel).not.toHaveTextContent(/building/i);
   });
 
   it("falls back to the pre-fence wording when the API sends no duplicate field", async () => {

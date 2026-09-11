@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { ReportJobStatus } from "@workspace/api-client-react";
 
 /**
  * What a walkthrough upload is doing, for the parts of the app that outlive the
@@ -32,8 +33,25 @@ import { useSyncExternalStore } from "react";
 
 /** How an upload ended, in the terms a returning reader needs. */
 export type SettledOutcome =
-  /** Accepted and queued. `duplicate` means the server recognised a resend. */
-  | { kind: "accepted"; duplicate: boolean }
+  /**
+   * Accepted. `duplicate` means the server recognised a resend.
+   *
+   * IT CARRIES THE JOB, because "accepted" is not an outcome a returning reader
+   * can be told about on its own. The 202 is answered the instant the body
+   * lands, minutes before the analysis runs, so by the time somebody comes back
+   * to the dashboard the report may be finished or failed, and a statement
+   * built from this alone said "the report is building" about both.
+   *
+   * `status` is the server's own word in that 202, which is the last thing
+   * anything authoritative said about this job. `jobId` is null for the 2xx
+   * with an empty body, an existing and documented path that names no job.
+   */
+  | {
+      kind: "accepted";
+      duplicate: boolean;
+      jobId: number | null;
+      status: ReportJobStatus;
+    }
   /**
    * It did not finish, and no bytes reached the server unanswered, so nothing
    * can have been queued. Safe to send again.
