@@ -14,7 +14,11 @@ import {
   type FetchStub,
   type XhrStub,
 } from "@/test/utils";
-import { noteSessionConfirmed, resetSessionSignals } from "@/lib/auth";
+import {
+  noteProbeAnswer,
+  noteSessionConfirmed,
+  resetSessionSignals,
+} from "@/lib/auth";
 import { beginUpload, settleUpload } from "@/lib/upload-activity";
 import { useToast } from "@/hooks/use-toast";
 import { MAX_WALKTHROUGH_BYTES } from "@workspace/video-upload";
@@ -408,6 +412,23 @@ describe("the block over somebody else's submission", () => {
     await user.click(generateButton());
 
     expect(xhr.instances.length).toBe(0);
+  });
+
+  it("stands even over a video picked while no session was confirmed", async () => {
+    stubAll();
+    stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    // A 401 clears the tab's own record of who it belongs to before anybody new
+    // signs in, so a pick landing in that gap has nothing to read from the
+    // module. Recording nothing there would disarm both ownership checks at
+    // once, over a video that is about to be somebody else's problem.
+    act(() => noteProbeAnswer(401));
+    await pick(user, "walkthrough.mp4", /Cypress Wood/i);
+
+    await handOverTo(queryClient, OTHER_USER);
+    expect(screen.getByText(/somebody else added this video/i)).toBeTruthy();
   });
 
   it("is not disarmed by a video the app refuses", async () => {

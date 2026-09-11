@@ -774,10 +774,10 @@ export function Home() {
       // on purpose. Read from the module rather than the render, for the reason
       // `handleGenerate` gives at length: a pick can land in the window where
       // the probe has confirmed somebody new and the render has not caught up.
-      setSubmissionOwner(confirmedTabUser());
+      setSubmissionOwner(confirmedTabUser() ?? currentUser?.id ?? null);
       return true;
     },
-    [toast, dismiss, resetUpload],
+    [toast, dismiss, resetUpload, currentUser?.id],
   );
 
   const handleDrop = useCallback(
@@ -1040,13 +1040,31 @@ export function Home() {
     // contractor.
     setAcceptedRecord(null);
 
+    /**
+     * WHO THIS REQUEST WILL BE, asked at press time.
+     *
+     * FROM THE MODULE, NOT FROM THE RENDER, and `report-editors.tsx` froze the
+     * wrong owner in this same window before it read it this way. React Query
+     * updates its observer before it notifies React, and `noteSessionConfirmed`
+     * runs synchronously from the query cache's own success handler, so between
+     * a probe confirming a new person and the re-render that reports them the
+     * rendered value is still the previous one, while the request goes out on
+     * the newcomer's cookie.
+     *
+     * The key is read AND written under this one id. Split between the two
+     * sources, a press in that window looked in one person's slot and wrote
+     * into another's, so a walkthrough the server may already hold went out
+     * under a key it had never seen and the general contractor got it twice.
+     */
+    const actingUser = confirmedTabUser() ?? currentUser.id;
+
     // Computed at PRESS time from the same `file` and `project` the send uses,
     // so the key can never describe a different submission than the one going
     // out. The project is encoded the way the ROUTE stores it, by id or by the
     // name it will create; `walkthrough-idempotency.ts` carries why that is not
     // run through the picker's name normaliser.
     const minted = keyForSubmission(
-      currentUser ? readHeldKey(currentUser.id) : null,
+      readHeldKey(actingUser),
       submissionSignature({
         file: {
           name: file.name,
@@ -1073,7 +1091,6 @@ export function Home() {
      * one slot while the report went to another account, and every statement
      * about the upload was then addressed to somebody who had already left.
      */
-    const actingUser = confirmedTabUser() ?? currentUser.id;
     // THE SAME QUESTION THE BLOCK ASKS, asked against the identity the request
     // will actually carry, and this is the one that has to hold. The block is
     // computed during a render, and a render lags the confirmed session by a
