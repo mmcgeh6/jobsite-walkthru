@@ -194,6 +194,7 @@ const enforceFailedVideoRetention = vi.hoisted(() =>
     retained: new Set<string>(),
     removed: 0,
     removedRefused: 0,
+    removedDismissed: 0,
   })),
 );
 vi.mock("./failed-video-retention", () => ({ enforceFailedVideoRetention }));
@@ -290,6 +291,7 @@ function job(overrides: Record<string, unknown> = {}) {
     mimeType: "video/quicktime",
     reportId: null,
     error: null,
+    dismissedAt: null,
     createdBy: 3,
     createdAt: new Date("2026-01-01T00:00:00Z"),
     updatedAt: new Date("2026-01-01T00:00:00Z"),
@@ -368,6 +370,7 @@ beforeEach(() => {
     retained: new Set<string>(),
     removed: 0,
     removedRefused: 0,
+    removedDismissed: 0,
   });
   logger.warn.mockReset();
   logger.info.mockReset();
@@ -1887,6 +1890,7 @@ describe("the orphaned video sweep", () => {
       retained: new Set([retained]),
       removed: 0,
       removedRefused: 0,
+      removedDismissed: 0,
     });
     selectResults = [[]];
 
@@ -1949,11 +1953,13 @@ describe("the orphaned video sweep", () => {
           videoPath: newest,
           failedAt: new Date("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
         {
           videoPath: oldest,
           failedAt: new Date("2026-08-29T09:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ] satisfies FailedVideoRow[],
     ];

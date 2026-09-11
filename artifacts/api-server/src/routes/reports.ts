@@ -718,12 +718,13 @@ router.post(
         return;
       }
 
-      // THE ROW CAN BE GONE BY THE TIME THIS READS, through three paths, and
-      // all three are ordinary rather than exotic: `DELETE /jobs/:id` dismisses
-      // a failed row, `POST /jobs/:id/retry` deletes the row it replaces, and
-      // deleting a report cascades through `report_jobs.report_id`. The
-      // realistic one is a PM tapping Try again while dismissing the failed
-      // upload in the Uploads panel.
+      // THE ROW CAN BE UNREACHABLE BY THE TIME THIS READS, through three paths,
+      // and all three are ordinary rather than exotic: `DELETE /jobs/:id`
+      // dismisses a failed row, which nulls the key this reads by, so the row
+      // survives and this lookup cannot match it; `POST /jobs/:id/retry`
+      // deletes the row it replaces; and deleting a report cascades through
+      // `report_jobs.report_id`. The realistic one is a PM tapping Try again
+      // while dismissing the failed upload in the Uploads panel.
       //
       // WHY THE SNAPSHOT MATTERS: this route runs at READ COMMITTED, where the
       // SELECT takes a fresh snapshot and therefore sees the row the conflict

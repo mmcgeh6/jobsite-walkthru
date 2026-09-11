@@ -242,6 +242,27 @@ export const reportJobsTable = pgTable(
     // migration's backfill, which spells the cast out.
     heartbeatAt: timestamp("heartbeat_at"),
 
+    // When the project manager cleared this failure off their home page.
+    //
+    // A SOFT DELETE, AND THE ONLY REASON IT EXISTS IS THE WALKTHROUGH FILE.
+    // This row is the only thing in the product that names `video_path`, and
+    // `failed-video-retention.ts` reads `failed` rows to decide which
+    // walkthroughs to keep; `sweepOrphanedVideos` then unlinks every file that
+    // keep set does not name, one hour after its mtime. So removing the row
+    // does not merely hide a panel, it hands the file to the sweep. A refusal
+    // is held for `REFUSED_WALKTHROUGH_HOLD_MS` because a refusal can be wrong,
+    // and dismissing one used to cut that seven day hold to one hour.
+    //
+    // NULLABLE AND NEVER BACKFILLED. Every row written before this column
+    // existed was either never dismissed or was dismissed by being deleted, and
+    // in both cases null is the truth.
+    //
+    // It is written as a JavaScript Date or through `DB_NOW_NAIVE`, never a
+    // bare `now()`, for the same reason as `heartbeat_at` above: this is a
+    // naive column read back as UTC, and `now()` is a `timestamptz` converted
+    // through the session zone.
+    dismissedAt: timestamp("dismissed_at"),
+
     createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
     updatedAt: timestamp("updated_at").default(DB_NOW_NAIVE).notNull(),
   },

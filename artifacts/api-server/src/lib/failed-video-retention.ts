@@ -55,6 +55,15 @@ export type FailedVideoCandidate = {
    * fixtures opt out deliberately rather than by accident.
    */
   refused: boolean;
+  /**
+   * Did the project manager clear this failure off their home page?
+   *
+   * REQUIRED for the same reason `refused` is. A caller that forgot it would
+   * classify a dismissed walkthrough as live by omission, which is the
+   * direction that hoards: it would keep competing for the retryable budget
+   * long after anything could act on it.
+   */
+  dismissed: boolean;
 };
 
 /**
@@ -121,6 +130,21 @@ export function retentionBudget(
  * still be looked at. Two budgets rather than one rank, because the two
  * populations answer different questions and only one of them has a control
  * beside it.
+ *
+ * A DISMISSED WALKTHROUGH IS DROPPED HERE TOO, ahead of the rank and the
+ * arithmetic for the same reason a refusal is: nothing renders a Retry once the
+ * panel is gone, so it must not compete for the budget a live failure depends
+ * on, and the floor below must not reach for one either.
+ *
+ * DROPPED FROM ELIGIBILITY, NOT FROM THE MEASUREMENT, and that distinction is
+ * load-bearing rather than pedantic. Its bytes still count in
+ * `totalFailedBytes`, because that number means "the free space there WOULD be
+ * if every failed walkthrough were deleted" and this pass is about to delete
+ * exactly this one. Taking them out of the total instead shrinks BOTH budgets,
+ * and the one that runs out first is the hold: 400MB dismissed, 400MB live and
+ * a 100MB refusal against a reserve of 1GiB and 724MB free leaves the hold 200MB
+ * with the bytes counted and ZERO without them, so the refusal this card exists
+ * to keep would be deleted by the fix for it.
  */
 export function selectRetainedVideos(
   candidates: readonly FailedVideoCandidate[],
@@ -131,7 +155,7 @@ export function selectRetainedVideos(
   // it is not keeping; a refusal dropped only from the loop comes back through
   // the floor below. Removing it from the population answers both at once.
   const ordered = candidates
-    .filter((c) => !c.refused)
+    .filter((c) => !c.refused && !c.dismissed)
     .sort((a, b) => {
       const byTime = b.failedAt.getTime() - a.failedAt.getTime();
       return byTime !== 0 ? byTime : a.videoPath.localeCompare(b.videoPath);
@@ -156,9 +180,9 @@ export function selectRetainedVideos(
   // live uploads, not from these files, so the delete buys the disk a moment
   // and costs several people a drive back to a jobsite.
   //
-  // One file, the newest failure somebody can still retry, since refusals are
-  // no longer in `ordered`. What actually answers a full disk is the orphan
-  // sweep and the upload ceiling, not this.
+  // One file, the newest failure somebody can still retry, since neither a
+  // refusal nor a dismissal is in `ordered`. What actually answers a full disk
+  // is the orphan sweep and the upload ceiling, not this.
   if (retained.length === 0 && ordered.length > 0) {
     retained.push(ordered[0].videoPath);
   }
@@ -178,6 +202,23 @@ export function selectRetainedVideos(
  * is stale enough that re-filming is the answer anyway.
  */
 export const REFUSED_WALKTHROUGH_HOLD_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * WHEN A DISMISSED RETRYABLE WALKTHROUGH GOES, and it is sooner than it used to.
+ *
+ * Dismissing used to delete the job row, so the file became an orphan and
+ * `sweepOrphanedVideos` took it on its next hourly tick, but not before an hour
+ * of mtime grace had passed. The row survives now, so this pass sees the file
+ * and unlinks it on its very next run, which can be seconds later.
+ *
+ * That is deliberate rather than tolerated. The grace protects a file that may
+ * still be being written; a dismissed row's upload finished long ago, by
+ * definition, since only a `failed` row can be dismissed. Nothing renders a
+ * Retry beside it and no path can bring it back, so the hour bought nobody
+ * anything and cost a 10GB disk up to 500MB. What is NOT affected is the
+ * refusal: it is held for the full window above whether or not it was
+ * dismissed, which is the whole of this card.
+ */
 
 /**
  * The most the hold may ever occupy.
@@ -241,6 +282,14 @@ export function refusedHoldBudget(
  * EXACTLY AT THE WINDOW PURGES. The comparison is strict, so the boundary
  * belongs to the purge rather than to the hold, and a test can tell the two
  * apart.
+ *
+ * A DISMISSED REFUSAL RANKS BEHIND EVERY LIVE ONE, ahead of the failure time.
+ * It is still held, because that is this card's whole point, but the budget is
+ * a gibibyte and the upload ceiling is 500MB, so this population is two files
+ * wide in the worst case. Without this key a refusal nobody has looked at since
+ * they cleared it off their home page could evict one a project manager still
+ * has on screen, purely for having failed more recently. Before dismissals
+ * joined this population the question could not arise.
  */
 export function selectHeldRefusedVideos(
   candidates: readonly FailedVideoCandidate[],
@@ -251,6 +300,7 @@ export function selectHeldRefusedVideos(
   const ordered = candidates
     .filter((c) => c.refused && c.failedAt.getTime() > cutoff)
     .sort((a, b) => {
+      if (a.dismissed !== b.dismissed) return a.dismissed ? 1 : -1;
       const byTime = b.failedAt.getTime() - a.failedAt.getTime();
       return byTime !== 0 ? byTime : a.videoPath.localeCompare(b.videoPath);
     });
@@ -297,6 +347,8 @@ export type FailedVideoRow = {
   failedAt: Date;
   /** The sentence the runner stored. The refusal is derived from it. */
   error: string | null;
+  /** When the PM cleared this failure off their home page, or null. */
+  dismissedAt: Date | null;
 };
 
 export type FailedVideoRetentionDeps = {
@@ -319,6 +371,16 @@ export type FailedVideoRetentionOutcome = {
    * this no longer means "not for space".
    */
   removedRefused: number;
+  /**
+   * How many the project manager had dismissed.
+   *
+   * ITS OWN COUNTER because it is its own reason. Without it these removals
+   * land in the budget's arithmetic below and an operator reads that the disk
+   * evicted a walkthrough, when in fact somebody cleared it off their home
+   * page and the disk was never involved. That is the same conflation the two
+   * log lines at the end of this function already exist to undo.
+   */
+  removedDismissed: number;
 };
 
 /**
@@ -337,6 +399,7 @@ export function failedVideoRowsQuery() {
       videoPath: reportJobsTable.videoPath,
       failedAt: reportJobsTable.updatedAt,
       error: reportJobsTable.error,
+      dismissedAt: reportJobsTable.dismissedAt,
     })
     .from(reportJobsTable)
     .where(eq(reportJobsTable.status, "failed"))
@@ -455,6 +518,7 @@ export async function enforceFailedVideoRetention(
       failedAt: row.failedAt,
       sizeBytes: size.bytes,
       refused: isRefusedWalkthroughMessage(row.error),
+      dismissed: row.dismissedAt !== null,
     });
   }
 
@@ -477,22 +541,36 @@ export async function enforceFailedVideoRetention(
 
   let removed = 0;
   let removedRefused = 0;
+  let removedDismissed = 0;
   for (const candidate of candidates) {
     if (retained.has(candidate.videoPath)) continue;
     try {
       await unlink(candidate.videoPath);
       removed++;
+      // A dismissed REFUSAL that reaches here is past its window or past the
+      // hold's budget, so it is counted as the refusal it is; the dismissal is
+      // not why it went.
       if (candidate.refused) removedRefused++;
+      else if (candidate.dismissed) removedDismissed++;
       // NAMED, not just counted. This is the only record of which piece of
       // irreplaceable client footage went, and the counts below cannot answer
       // that question after a classification turns out to have been wrong.
       log.info(
-        { videoPath: candidate.videoPath, refused: candidate.refused },
+        {
+          videoPath: candidate.videoPath,
+          refused: candidate.refused,
+          dismissed: candidate.dismissed,
+        },
         "removed a failed job's walkthrough",
       );
     } catch (err) {
       log.warn(
-        { err, videoPath: candidate.videoPath, refused: candidate.refused },
+        {
+          err,
+          videoPath: candidate.videoPath,
+          refused: candidate.refused,
+          dismissed: candidate.dismissed,
+        },
         "could not remove a failed job's walkthrough",
       );
     }
@@ -507,12 +585,22 @@ export async function enforceFailedVideoRetention(
       "removed refused walkthroughs, which cannot be retried",
     );
   }
-  if (removed > removedRefused) {
+  if (removedDismissed > 0) {
+    log.info(
+      { removedDismissed },
+      "removed walkthroughs their project manager had dismissed",
+    );
+  }
+  if (removed > removedRefused + removedDismissed) {
     log.warn(
-      { removedForBudget: removed - removedRefused, budget, totalFailedBytes },
+      {
+        removedForBudget: removed - removedRefused - removedDismissed,
+        budget,
+        totalFailedBytes,
+      },
       "removed failed walkthroughs past the retention budget",
     );
   }
 
-  return { retained, removed, removedRefused };
+  return { retained, removed, removedRefused, removedDismissed };
 }

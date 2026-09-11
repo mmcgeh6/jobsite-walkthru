@@ -1847,8 +1847,12 @@ export async function reconcileInterruptedJobs(): Promise<{
  * 500MB that is a handful of crashes away from a full disk, and a full disk
  * takes the whole service down.
  *
- * It also covers a smaller case: a failed job whose video could not be unlinked,
- * and which was then dismissed from the UI, taking the last pointer with it.
+ * It also covers two smaller cases: a failed job whose row was deleted outright
+ * while its video could not be unlinked, which deleting a jobsite still does,
+ * and a walkthrough whose owner dismissed it, which retention drops from its
+ * keep set. Dismissing no longer takes the last pointer with it: the row
+ * survives so that retention can still tell a held refusal from a cleared
+ * failure.
  *
  * THE KEEP SET HAS THREE CLASSES NOW, not two. `queued` and `running` are the
  * live work; the third is the failed walkthroughs `failed-video-retention.ts`

@@ -345,6 +345,61 @@ describe("selectRetainedVideos, after a dismissal", () => {
   });
 });
 
+describe("selectHeldRefusedVideos, after a dismissal", () => {
+  /**
+   * A LIVE REFUSAL OUTRANKS A DISMISSED ONE, ahead of the failure time.
+   *
+   * The hold is a gibibyte against a 500MB upload ceiling, so this population
+   * is two files wide in the worst case. Ranking purely by failure time would
+   * let a refusal nobody has looked at since they cleared it off their home
+   * page evict one a project manager still has on screen, for no reason but
+   * having failed more recently. Before dismissals could reach this function
+   * the question could not arise.
+   *
+   * The dismissed one is NEWER in this fixture, so a version without the key
+   * picks it and this fails.
+   */
+  it("keeps a refusal still on screen over a newer dismissed one", () => {
+    const dismissed = candidate(
+      "/v/dismissed-refusal.mov",
+      "2026-08-29T12:00:00Z",
+      100,
+      true,
+      true,
+    );
+    const live = candidate(
+      "/v/live-refusal.mov",
+      "2026-08-29T09:00:00Z",
+      100,
+      true,
+    );
+
+    // Room for exactly one.
+    expect(
+      selectHeldRefusedVideos(
+        [dismissed, live],
+        at("2026-08-30T00:00:00Z"),
+        100,
+      ),
+    ).toEqual(["/v/live-refusal.mov"]);
+  });
+
+  /** And a dismissed refusal is still HELD when there is room for it. */
+  it("still holds a dismissed refusal when the budget has room", () => {
+    const dismissed = candidate(
+      "/v/dismissed-refusal.mov",
+      "2026-08-29T12:00:00Z",
+      100,
+      true,
+      true,
+    );
+
+    expect(
+      selectHeldRefusedVideos([dismissed], at("2026-08-30T00:00:00Z"), 10_000),
+    ).toEqual(["/v/dismissed-refusal.mov"]);
+  });
+});
+
 describe("enforceFailedVideoRetention", () => {
   let videos: string[];
 
@@ -371,11 +426,13 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: newest,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
         {
           videoPath: oldest,
           failedAt: at("2026-08-29T09:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       // Chosen so the budget lands at 1000 bytes: 1200 of failed walkthroughs
@@ -411,6 +468,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: outside,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => 0,
@@ -455,6 +513,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: throughLink,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => 0,
@@ -500,6 +559,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: path.join(VIDEOS_DIR, "never-existed.mov"),
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => DISK_LOW_BYTES,
@@ -531,6 +591,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: unreadable,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       statBytes: async () => ({
@@ -569,6 +630,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: outside,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => 0,
@@ -599,11 +661,17 @@ describe("enforceFailedVideoRetention", () => {
 
     const outcome = await withBlindDisk({
       readFailedVideos: async () => [
-        { videoPath: first, failedAt: at("2026-08-29T11:00:00Z"), error: null },
+        {
+          videoPath: first,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+          dismissedAt: null,
+        },
         {
           videoPath: second,
           failedAt: at("2026-08-29T09:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       log: { warn: vi.fn(), info: vi.fn() },
@@ -636,11 +704,13 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: stubborn,
           failedAt: at("2026-08-29T08:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
         {
           videoPath: ordinary,
           failedAt: at("2026-08-29T09:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       unlink: async (p) => {
@@ -686,13 +756,20 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: refused,
           failedAt: at("2026-08-29T12:00:00Z"),
           error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
         },
         {
           videoPath: newer,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: "Something went wrong while building this report.",
+          dismissedAt: null,
         },
-        { videoPath: older, failedAt: at("2026-08-29T10:00:00Z"), error: null },
+        {
+          videoPath: older,
+          failedAt: at("2026-08-29T10:00:00Z"),
+          error: null,
+          dismissedAt: null,
+        },
       ],
       // 1200 bytes of failed walkthroughs plus this much free, less the
       // reserve, is a budget of 800. The refused file's bytes stay in that sum
@@ -752,14 +829,26 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: refused,
           failedAt: at("2026-08-29T12:00:00Z"),
           error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
         },
         {
           videoPath: newest,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
-        { videoPath: newer, failedAt: at("2026-08-29T10:00:00Z"), error: null },
-        { videoPath: older, failedAt: at("2026-08-29T09:00:00Z"), error: null },
+        {
+          videoPath: newer,
+          failedAt: at("2026-08-29T10:00:00Z"),
+          error: null,
+          dismissedAt: null,
+        },
+        {
+          videoPath: older,
+          failedAt: at("2026-08-29T09:00:00Z"),
+          error: null,
+          dismissedAt: null,
+        },
       ],
       // A budget of 400: one retryable file fits, the other two are evicted for
       // space, and the refused one goes by the rule rather than the arithmetic.
@@ -801,6 +890,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: unreadable,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
         },
       ],
       statBytes: async () => ({
@@ -826,6 +916,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: outside,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => 0,
@@ -857,11 +948,13 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: refused,
           failedAt: at("2026-08-29T12:00:00Z"),
           error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
         },
         {
           videoPath: retryable,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => DISK_LOW_BYTES,
@@ -934,6 +1027,7 @@ describe("enforceFailedVideoRetention", () => {
   it("still ends a retryable walkthrough that was dismissed", async () => {
     const dismissed = video("dismissed-retryable.mov", 400);
     const kept = video("live-retryable.mov", 400);
+    const warn = vi.fn();
 
     const outcome = await enforceFailedVideoRetention({
       readFailedVideos: async () => [
@@ -950,16 +1044,84 @@ describe("enforceFailedVideoRetention", () => {
           dismissedAt: null,
         },
       ],
+      // Roomy on purpose. Nothing here is under disk pressure, so the ONLY
+      // thing that can remove a file in this fixture is the dismissal.
       freeBytes: async () => FAILED_VIDEO_BUDGET_BYTES,
       now: () => at("2026-08-30T12:00:00Z"),
-      log: { warn: vi.fn(), info: vi.fn() },
+      log: { warn, info: vi.fn() },
     });
 
     expect(outcome.retained.has(dismissed)).toBe(false);
     expect(fs.existsSync(dismissed)).toBe(false);
+    expect(outcome.removedDismissed).toBe(1);
     // The pair, so this cannot pass by the pass having deleted everything.
     expect(outcome.retained.has(kept)).toBe(true);
     expect(fs.existsSync(kept)).toBe(true);
+
+    // AND IT DOES NOT BLAME THE DISK. The budget line is what an operator reads
+    // when a walkthrough disappears, and saying "past the retention budget"
+    // about a file somebody chose to clear sends them to look at a disk that
+    // was never involved.
+    const budgetLine = warn.mock.calls.find((c) =>
+      String(c[1]).includes("past the retention budget"),
+    );
+    expect(budgetLine).toBeUndefined();
+  });
+
+  /**
+   * A DISMISSED WALKTHROUGH'S BYTES STILL COUNT, and this fixture is the reason
+   * that sentence is in the source rather than left to taste.
+   *
+   * `totalFailedBytes` means "the free space there would be if every failed
+   * walkthrough were deleted", and this pass is about to delete the dismissed
+   * one, so its bytes are genuinely reclaimable and belong in the total.
+   * Leaving them out shrinks both budgets, and the one that runs out first is
+   * the hold, which is the thing this whole card exists to protect.
+   *
+   * Sized so the difference is the verdict rather than a margin. 900 measured
+   * against a free reading of the reserve less 300 gives a retryable budget of
+   * 600: the live 400 is kept, and the hold is then credited 900 - 300 - 400 =
+   * 200, which fits the 100 byte refusal. Drop the dismissed 400 from the total
+   * and the retryable budget is 200, the live file no longer fits and survives
+   * only on the floor, and the hold computes 100 - 400 clamped to zero, so the
+   * refusal is destroyed.
+   */
+  it("counts a dismissed walkthrough's bytes when it sizes the hold", async () => {
+    const dismissed = video("budget-dismissed.mov", 400);
+    const live = video("budget-live.mov", 400);
+    const refused = video("budget-refused.mov", 100);
+
+    const outcome = await enforceFailedVideoRetention({
+      readFailedVideos: async () => [
+        {
+          videoPath: dismissed,
+          failedAt: at("2026-08-29T12:00:00Z"),
+          error: null,
+          dismissedAt: at("2026-08-29T12:05:00Z"),
+        },
+        {
+          videoPath: live,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+          dismissedAt: null,
+        },
+        {
+          videoPath: refused,
+          failedAt: at("2026-08-29T10:00:00Z"),
+          error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
+        },
+      ],
+      freeBytes: async () => DISK_LOW_BYTES - 300,
+      now: () => at("2026-08-30T12:00:00Z"),
+      log: { warn: vi.fn(), info: vi.fn() },
+    });
+
+    expect(fs.existsSync(refused)).toBe(true);
+    expect(outcome.retained.has(refused)).toBe(true);
+    expect(fs.existsSync(live)).toBe(true);
+    // The dismissed one is what paid for that, and it still goes.
+    expect(fs.existsSync(dismissed)).toBe(false);
   });
 
   /**
@@ -977,11 +1139,13 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: refused,
           failedAt: at("2026-08-29T12:00:00Z"),
           error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
         },
         {
           videoPath: retryable,
           failedAt: at("2026-08-29T11:00:00Z"),
           error: null,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => DISK_LOW_BYTES,
@@ -1019,6 +1183,7 @@ describe("enforceFailedVideoRetention", () => {
           videoPath: refused,
           failedAt: at("2026-08-29T12:00:00Z"),
           error: REFUSED_WALKTHROUGH,
+          dismissedAt: null,
         },
       ],
       freeBytes: async () => 0,
@@ -1120,7 +1285,15 @@ describe("selectHeldRefusedVideos", () => {
 
     expect(
       selectHeldRefusedVideos(
-        [{ videoPath: "/edge", failedAt: edge, sizeBytes: 10, refused: true }],
+        [
+          {
+            videoPath: "/edge",
+            failedAt: edge,
+            sizeBytes: 10,
+            refused: true,
+            dismissed: false,
+          },
+        ],
         NOW,
         1000,
       ),
@@ -1133,6 +1306,7 @@ describe("selectHeldRefusedVideos", () => {
             failedAt: inside,
             sizeBytes: 10,
             refused: true,
+            dismissed: false,
           },
         ],
         NOW,

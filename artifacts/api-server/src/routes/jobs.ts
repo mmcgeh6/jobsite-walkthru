@@ -2,7 +2,7 @@ import fs from "fs/promises";
 import path from "path";
 import { randomUUID } from "crypto";
 import { Router, Request, Response } from "express";
-import { and, desc, eq, gt, inArray, or } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, or } from "drizzle-orm";
 import {
   db,
   reportJobsTable,
@@ -138,6 +138,11 @@ router.get("/", async (req: Request, res: Response) => {
       .where(
         and(
           eq(reportJobsTable.createdBy, owner.id),
+          // The dismissal is what took it off this list. The row survives so
+          // that retention still knows which walkthrough it names, so the
+          // hiding that used to be a side effect of deleting the row has to be
+          // asked for here.
+          isNull(reportJobsTable.dismissedAt),
           or(
             inArray(reportJobsTable.status, ["queued", "running"]),
             and(
@@ -188,6 +193,10 @@ router.get("/:jobId", async (req: Request, res: Response) => {
         and(
           eq(reportJobsTable.id, jobId),
           eq(reportJobsTable.createdBy, owner.id),
+          // A dismissed job is gone as far as its owner is concerned, and this
+          // route answers for any status, so without this the tab that was
+          // polling keeps being answered about a failure the PM has cleared.
+          isNull(reportJobsTable.dismissedAt),
         ),
       )
       .limit(1);
@@ -209,9 +218,29 @@ router.get("/:jobId", async (req: Request, res: Response) => {
 
 // DELETE /api/jobs/:jobId — clear a failed job off the home page.
 //
-// Only a failed job, and only your own. Deleting a queued or running one would
+// Only a failed job, and only your own. Dismissing a queued or running one would
 // leave the runner holding a row it is about to write to, and orphan the video
 // file it is reading from.
+//
+// IT STAMPS THE ROW RATHER THAN REMOVING IT, and the walkthrough file is the
+// entire reason. This row is the only thing in the product that names
+// `video_path`: `failed-video-retention.ts` reads `failed` rows to choose which
+// walkthroughs to keep, and `sweepOrphanedVideos` unlinks every file that keep
+// set does not name, one hour after its mtime. A refusal is held for seven days
+// because a refusal can be wrong, so deleting the row here handed a held
+// recording to the sweep within the hour. Clearing a panel is not a judgement
+// about the footage.
+//
+// AND IT NULLS THE IDEMPOTENCY KEY, which deleting the row used to do for free.
+// `report_jobs_owner_idempotency_key` is what turns a resend into a conflict
+// rather than a second report into the general contractor's Dropbox, and
+// `upload-failure-panel.tsx` is written against dismissal being one of the
+// three things that frees it. Postgres treats NULLs as distinct, so nulling the
+// key releases the pair exactly as removing the row did.
+//
+// `dismissed_at IS NULL` is in the predicate so a second press answers 404 the
+// way a second delete did, rather than restamping a row that is already gone
+// from the PM's view.
 router.delete("/:jobId", async (req: Request, res: Response) => {
   const jobId = Number(req.params.jobId);
   if (!Number.isInteger(jobId) || jobId <= 0) {
@@ -226,25 +255,35 @@ router.delete("/:jobId", async (req: Request, res: Response) => {
       return;
     }
 
-    const deleted = await db
-      .delete(reportJobsTable)
+    const dismissed = await db
+      .update(reportJobsTable)
+      // THESE TWO COLUMNS AND NOTHING ELSE. In particular NOT `updated_at`,
+      // which every other UPDATE in this repository carries by convention and
+      // which would be wrong here in two directions at once: retention reads
+      // `updated_at` as the FAILURE time, so stamping it restarts the seven day
+      // hold this change exists to preserve, and it also reranks the row to the
+      // top of the eviction order, so a walkthrough nobody can act on would
+      // start evicting ones somebody can. A dismissal is not a failure and does
+      // not re-date one.
+      .set({ dismissedAt: new Date(), idempotencyKey: null })
       .where(
         and(
           eq(reportJobsTable.id, jobId),
           eq(reportJobsTable.createdBy, owner.id),
           eq(reportJobsTable.status, "failed"),
+          isNull(reportJobsTable.dismissedAt),
         ),
       )
       .returning({ id: reportJobsTable.id });
 
-    if (deleted.length === 0) {
+    if (dismissed.length === 0) {
       res.status(404).json({ error: "Job not found" });
       return;
     }
 
     res.status(204).send();
   } catch (err) {
-    req.log.error({ err }, "Failed to delete report job");
+    req.log.error({ err }, "Failed to dismiss report job");
     res.status(500).json({ error: "Failed to delete job" });
   }
 });
@@ -312,6 +351,7 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
           eq(reportJobsTable.id, jobId),
           eq(reportJobsTable.createdBy, owner.id),
           eq(reportJobsTable.status, "failed"),
+          isNull(reportJobsTable.dismissedAt),
         ),
       )
       .limit(1);
@@ -433,7 +473,13 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
       // request wait and then find nothing, which is the 404 it deserves.
       //
       // It is also what serialises this against a concurrent dismiss and
-      // against a project delete, both of which remove failed rows.
+      // against a project delete. The project delete removes failed rows; a
+      // dismiss now stamps `dismissed_at` instead, which is why the predicate
+      // below carries it. WITHOUT IT HERE the dismissal is invisible to the
+      // half of this route that decides: a dismiss committing between the
+      // unlocked read above and this one would let the retry insert a
+      // replacement over a walkthrough the PM has just cleared, and then the
+      // delete below would take the dismissed row and its hold record with it.
       const [locked] = await tx
         .select({ id: reportJobsTable.id })
         .from(reportJobsTable)
@@ -442,6 +488,7 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
             eq(reportJobsTable.id, jobId),
             eq(reportJobsTable.createdBy, owner.id),
             eq(reportJobsTable.status, "failed"),
+            isNull(reportJobsTable.dismissedAt),
           ),
         )
         .limit(1)
