@@ -2,8 +2,10 @@ import { describe, it, expect } from "vitest";
 import type { ReportJob } from "@workspace/api-client-react";
 import {
   acceptedJobFailed,
+  acceptedReportState,
   acceptedJobFailedRowListed,
   nextFailedJobIds,
+  shouldKeepProbing,
 } from "./accepted-banner";
 
 function job(id: number, status: ReportJob["status"]): ReportJob {
@@ -35,8 +37,8 @@ describe("what this screen remembers about failed jobs", () => {
   });
 
   it("forgets a job that came back under another status", () => {
-    // Retry re-queues the SAME id, so a set that only grew would silence the
-    // building sentence for ever on a job that really is building again.
+    // A set that only grew would silence the building sentence for ever on a
+    // job the server really has put back to work.
     const remembered = nextFailedJobIds(new Set([7]), [job(7, "queued")]);
     expect([...remembered]).toEqual([]);
   });
@@ -94,5 +96,132 @@ describe("whether that failure is still listed under Uploads", () => {
 
   it("ignores a failed row belonging to a different job", () => {
     expect(acceptedJobFailedRowListed(7, [job(9, "failed")])).toBe(false);
+  });
+});
+
+describe("what this screen may truthfully say about the job it accepted", () => {
+  const none = new Set<number>();
+
+  it("says building on the server's own word, before anything else answers", () => {
+    expect(acceptedReportState(7, "queued", undefined, [], none)).toBe(
+      "building",
+    );
+  });
+
+  it("says succeeded when the probe says so", () => {
+    expect(acceptedReportState(7, "queued", "succeeded", [], none)).toBe(
+      "succeeded",
+    );
+  });
+
+  it("lets a live failure overrule a probe that says succeeded", () => {
+    // The ordering bug the other way round: a precedence list that read the
+    // probe first would keep "ready" on screen over a list that has just
+    // reported the failure.
+    expect(
+      acceptedReportState(7, "queued", "succeeded", [job(7, "failed")], none),
+    ).toBe("failed");
+  });
+
+  it("lets the probe overrule a seed that is out of date", () => {
+    expect(acceptedReportState(7, "running", "succeeded", [], none)).toBe(
+      "succeeded",
+    );
+  });
+
+  it("says failed on the probe alone, with no row and no memory", () => {
+    // The case only the detail route can answer: a failed job old enough to
+    // have aged out of the list still answers by id, and this screen was never
+    // mounted to see it fail.
+    expect(acceptedReportState(7, "queued", "failed", [], none)).toBe("failed");
+  });
+
+  it("remembers a failure the list has stopped showing", () => {
+    // Dismissal is the case: the row goes and the probe answers 404, so the
+    // memory is the only thing left that knows.
+    expect(acceptedReportState(7, "queued", undefined, [], new Set([7]))).toBe(
+      "failed",
+    );
+  });
+
+  it("treats an unanswered probe as the server's last word, never as failure", () => {
+    // A 404 is indistinguishable from a job belonging to somebody else. Saying
+    // "failed" here tells the next person holding the phone that a report they
+    // never sent has failed.
+    expect(acceptedReportState(7, "running", undefined, [], none)).toBe(
+      "building",
+    );
+  });
+
+  it("says building when there is no job to ask about", () => {
+    // The 2xx with an empty body: the server accepted it and named nothing.
+    expect(acceptedReportState(null, null, undefined, [], none)).toBe(
+      "building",
+    );
+  });
+
+  it("carries a replay's failed status straight from its 202", () => {
+    expect(acceptedReportState(7, "failed", undefined, [], none)).toBe(
+      "failed",
+    );
+  });
+
+  it("ignores a different job's failure", () => {
+    expect(
+      acceptedReportState(7, "queued", undefined, [job(9, "failed")], none),
+    ).toBe("building");
+  });
+});
+
+describe("whether the probe on the accepted job keeps asking", () => {
+  const dropped = new Error("Failed to fetch");
+  const answered = (status: number) =>
+    Object.assign(new Error("no"), { status });
+
+  it("keeps asking before the first answer", () => {
+    expect(shouldKeepProbing(undefined, null)).toBe(true);
+  });
+
+  it("keeps asking through a dropped connection", () => {
+    // THE STALL THIS SCREEN EXISTS TO REMOVE, one layer down. A jobsite link
+    // drops, the retries run out, and a rule that stopped on any error would
+    // never ask again: the list cannot answer for a succeeded job, so the
+    // building sentence would stand for ever with nothing left to revise it.
+    expect(shouldKeepProbing(undefined, dropped)).toBe(true);
+    expect(shouldKeepProbing("running", dropped)).toBe(true);
+  });
+
+  it("keeps asking when the server said not now", () => {
+    expect(shouldKeepProbing(undefined, answered(429))).toBe(true);
+    expect(shouldKeepProbing(undefined, answered(408))).toBe(true);
+  });
+
+  it("stops when the server has answered about the job itself", () => {
+    // A 404 is not proof of failure and never becomes one, but it does end the
+    // asking: the id is gone or was never this person's, and neither changes.
+    expect(shouldKeepProbing(undefined, answered(404))).toBe(false);
+    expect(shouldKeepProbing("queued", answered(404))).toBe(false);
+    expect(shouldKeepProbing(undefined, answered(403))).toBe(false);
+  });
+
+  it("keeps asking while the job is still working", () => {
+    expect(shouldKeepProbing("queued", null)).toBe(true);
+    expect(shouldKeepProbing("running", null)).toBe(true);
+  });
+
+  it("stops once the job is terminal", () => {
+    expect(shouldKeepProbing("succeeded", null)).toBe(false);
+    expect(shouldKeepProbing("failed", null)).toBe(false);
+  });
+
+  it("stops on a status this bundle does not recognise", () => {
+    // Named the two live states rather than the two terminal ones on purpose.
+    // A status added server-side reaches a deployed bundle as a word it has
+    // never seen, and the safe reading of an unknown word is "stop asking":
+    // the other way round polls one id every few seconds for as long as the
+    // tab is open, on a phone, and this screen cannot see itself doing it.
+    expect(shouldKeepProbing("paused" as ReportJob["status"], null)).toBe(
+      false,
+    );
   });
 });

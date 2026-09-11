@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import { screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
@@ -11,6 +11,7 @@ import {
   type FetchStub,
 } from "@/test/utils";
 import { beginUpload, settleUpload } from "@/lib/upload-activity";
+import type { ReportJob } from "@workspace/api-client-react";
 
 /**
  * What the dashboard says to a project manager who left mid-upload and came
@@ -24,8 +25,43 @@ import { beginUpload, settleUpload } from "@/lib/upload-activity";
  * next move is to send the whole video again.
  */
 
+/**
+ * What `GET /api/jobs/<id>` answers, or null for a 404.
+ *
+ * Routed BEFORE the catch-all below on purpose: `/api/jobs/9` would otherwise
+ * fall through to the empty array, the probe would read a status off a list,
+ * and every assertion about a settled report would pass whatever the screen
+ * does.
+ */
+let jobDetail: ReportJob | null = null;
+/** What `GET /api/jobs` lists. Succeeded jobs are never in it, by design. */
+let jobsList: ReportJob[] = [];
+
+const job = (id: number, status: ReportJob["status"]): ReportJob => ({
+  id,
+  status,
+  stage: "analyzing",
+  project_name: "Perry's - Cypress Wood",
+  report_id: null,
+  error: status === "failed" ? "The analysis did not finish." : null,
+  created_at: "2026-09-09T12:00:00",
+  updated_at: "2026-09-09T12:00:00",
+  can_retry: status === "failed",
+  needs_new_recording: false,
+});
+
 function stubAll(): FetchStub {
   return stubFetch((url) => {
+    const byId = /^\/api\/jobs\/(\d+)/.exec(url);
+    if (byId) {
+      // ANSWERS FOR THAT ID ONLY. A stub answering every id with the same
+      // fixture would hand the configured status to a screen probing the wrong
+      // job, and every assertion below would pass on it.
+      if (!jobDetail || jobDetail.id !== Number(byId[1]))
+        return new Response(null, { status: 404 });
+      return jsonResponse(jobDetail);
+    }
+    if (url.startsWith("/api/jobs")) return jsonResponse(jobsList);
     if (url.startsWith("/api/auth/me"))
       return jsonResponse({ user: TEST_USER });
     if (url.startsWith("/api/projects"))
@@ -81,6 +117,11 @@ async function pickVideoAndProject(
     await screen.findByRole("option", { name: /Cypress Wood/i }),
   );
 }
+
+beforeEach(() => {
+  jobDetail = null;
+  jobsList = [];
+});
 
 async function signedInAnchor() {
   await screen.findByRole("button", { name: /choose or drag a video here/i });
@@ -531,7 +572,14 @@ describe("coming back after a walkthrough settled while away", () => {
     stubAll();
     stubXhr();
     act(() => beginUpload(record()));
-    act(() => settleUpload(1, { kind: "accepted", duplicate: false }));
+    act(() =>
+      settleUpload(1, {
+        kind: "accepted",
+        duplicate: false,
+        jobId: 9,
+        status: "queued",
+      }),
+    );
     renderSignedIn(<Home />);
 
     const panel = await screen.findByTestId("detached-upload-outcome");
@@ -546,7 +594,14 @@ describe("coming back after a walkthrough settled while away", () => {
     stubAll();
     stubXhr();
     act(() => beginUpload(record()));
-    act(() => settleUpload(1, { kind: "accepted", duplicate: true }));
+    act(() =>
+      settleUpload(1, {
+        kind: "accepted",
+        duplicate: true,
+        jobId: 9,
+        status: "queued",
+      }),
+    );
     renderSignedIn(<Home />);
 
     const panel = await screen.findByTestId("detached-upload-outcome");
@@ -593,3 +648,164 @@ describe("coming back after a walkthrough settled while away", () => {
     expect(screen.queryByTestId("detached-upload-outcome")).toBeNull();
   });
 });
+
+/**
+ * What the returning statement says about a walkthrough whose REPORT has since
+ * finished or failed.
+ *
+ * The statement is one-shot and it is the first thing read on a phone, so a
+ * sentence that was true when the 202 landed and false by the time the PM came
+ * back is the whole defect: "the report is building, see Uploads below" points
+ * at a panel that renders nothing at all once the job succeeded, because
+ * `listReportJobs` drops succeeded jobs.
+ */
+describe("coming back to a report that has already settled", () => {
+  const acceptedQueued = () =>
+    settleUpload(1, {
+      kind: "accepted",
+      duplicate: false,
+      jobId: 9,
+      status: "queued",
+    });
+
+  it("says the report is done, and names where it is", async () => {
+    stubAll();
+    stubXhr();
+    jobDetail = job(9, "queued");
+    act(() => beginUpload(record()));
+    act(acceptedQueued);
+    const { queryClient } = renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    // BUILDING FIRST, so the assertion below means the sentence was revised
+    // rather than never written.
+    await waitFor(() => expect(panel).toHaveTextContent(/report is building/i));
+
+    jobDetail = job(9, "succeeded");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report is done. It is in Recent Inspections below.",
+      ),
+    );
+    expect(panel).not.toHaveTextContent(/building/i);
+    // The headline does not flicker: focus moves to it on mount, and the
+    // upload WAS received whatever the report did afterwards.
+    expect(panel).toHaveTextContent(/upload received while you were away/i);
+  });
+
+  it("says the report failed, and points at the row that knows why", async () => {
+    stubAll();
+    stubXhr();
+    jobDetail = job(9, "queued");
+    act(() => beginUpload(record()));
+    act(acceptedQueued);
+    const { queryClient } = renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() => expect(panel).toHaveTextContent(/report is building/i));
+
+    jobDetail = job(9, "failed");
+    jobsList = [job(9, "failed")];
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report failed. The row under Uploads below says what happened and what to do next.",
+      ),
+    );
+    expect(panel).not.toHaveTextContent(/building/i);
+  });
+
+  it("names no row when the row is not there", async () => {
+    // A failure the PM already dismissed, or one old enough to have aged out
+    // of the list, still answers by id. Pointing at Uploads then sends them to
+    // look at blank space, which is the same lie one step over.
+    stubAll();
+    stubXhr();
+    jobDetail = job(9, "queued");
+    act(() => beginUpload(record()));
+    act(acceptedQueued);
+    const { queryClient } = renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() => expect(panel).toHaveTextContent(/report is building/i));
+
+    jobDetail = job(9, "failed");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report failed, so nothing was made.",
+      ),
+    );
+    expect(panel).not.toHaveTextContent(/uploads below/i);
+  });
+
+  it("keeps the server's own word when the probe cannot answer", async () => {
+    // A 404 is deliberately indistinguishable from a job belonging to somebody
+    // else, so it proves nothing, and the 202's own status is the last thing
+    // the server actually said.
+    //
+    // Waits for the probe to have ASKED and been refused. The signed-in anchor
+    // is already satisfied when this panel mounts, so asserting against it
+    // reads the sentence before the 404 has landed and would pass against a
+    // rule that turned an unanswered probe into a failure.
+    const fetchStub = stubAll();
+    stubXhr();
+    act(() => beginUpload(record()));
+    act(acceptedQueued);
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() =>
+      expect(
+        fetchStub.calls.filter((call) => /^\/api\/jobs\/\d+/.test(call.url))
+          .length,
+      ).toBeGreaterThan(0),
+    );
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        /the report is building\. see uploads below\./i,
+      ),
+    );
+  });
+
+  it("leaves the sentence to the panel, rather than saying it twice", async () => {
+    // THE PANEL IS ITSELF A LIVE REGION on this path: role="status", already
+    // mounted, so revising its second line is announced. The screen's sr-only
+    // region announcing the same settle at the same moment reads the outcome
+    // to a VoiceOver user twice, which is the thing this page's own rule about
+    // one voice per surface exists to prevent.
+    stubAll();
+    stubXhr();
+    jobDetail = job(9, "queued");
+    act(() => beginUpload(record()));
+    act(acceptedQueued);
+    const { queryClient } = renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    // The premise of this test, pinned: with the role gone, the settle below is
+    // announced by nothing and every assertion here still passes.
+    expect(panel).toHaveAttribute("role", "status");
+    await waitFor(() => expect(panel).toHaveTextContent(/report is building/i));
+
+    jobDetail = job(9, "succeeded");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report is done. It is in Recent Inspections below.",
+      ),
+    );
+    expect(liveRegion()).not.toHaveTextContent(/recent inspections/i);
+  });
+});
+
+/** The screen's single sr-only live region, the one the hook narrates into. */
+function liveRegion(): Element {
+  const el = document.querySelector('[aria-live="polite"].sr-only');
+  if (!el) throw new Error("no live region rendered");
+  return el;
+}

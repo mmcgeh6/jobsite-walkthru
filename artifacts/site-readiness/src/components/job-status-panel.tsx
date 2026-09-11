@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, AlertCircle, RotateCcw, X } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   useListReportJobs,
   useDismissReportJob,
@@ -18,7 +18,8 @@ import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { isConflict } from "@/lib/api-errors";
 import { useToast } from "@/hooks/use-toast";
 
-const ACTIVE_POLL_MS = 3000;
+/** Also the cadence the upload screen probes one accepted job on. */
+export const ACTIVE_POLL_MS = 3000;
 
 function isActive(job: ReportJob): boolean {
   return job.status === "queued" || job.status === "running";
@@ -38,6 +39,36 @@ function stageLabel(job: ReportJob): string {
     default:
       return job.status === "queued" ? "Waiting to start" : "Working";
   }
+}
+
+/**
+ * Everything that goes stale the moment a report exists.
+ *
+ * TWO CALLERS THAT MUST AGREE. This panel notices a job going from active to
+ * finished; the upload screen's probe on the one job it accepted notices the
+ * same finish, and notices it alone when the job started and ended between two
+ * of this panel's polls. A list that only one of them refreshed is a screen
+ * half telling the truth.
+ *
+ * getListReportsQueryKey() with no arguments is the PREFIX of every filtered
+ * variant, so it still reaches a list currently narrowed by a filter. That is a
+ * property of the generated key and of react-query's prefix matching, not an
+ * accident, and there is a test for it.
+ *
+ * The other three are not under that prefix and none is reached by it:
+ *
+ *  - projects: the upload may have created the jobsite it was filed under.
+ *  - owners: a report by a PM who had never generated one before adds a name to
+ *    the filter's dropdown. Without this they stay unselectable until a reload.
+ *  - stats: total_reports is the M in the list's "N OF M" counter. N comes from
+ *    the freshly invalidated list, so leaving M stale is how the counter ends
+ *    up reading "7 OF 6" right after an upload lands.
+ */
+export function invalidateAfterReportCompleted(queryClient: QueryClient): void {
+  queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+  queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
+  queryClient.invalidateQueries({ queryKey: getListReportOwnersQueryKey() });
+  queryClient.invalidateQueries({ queryKey: getGetReportStatsQueryKey() });
 }
 
 /**
@@ -118,28 +149,7 @@ export function JobStatusPanel() {
     const succeeded = finished.filter((id) => !failedNow.has(id));
 
     if (succeeded.length > 0) {
-      // The report now exists and the projects list may have gained the one this
-      // upload created. Both lists are stale until told otherwise.
-      //
-      // getListReportsQueryKey() with no arguments is the PREFIX of every
-      // filtered variant, so this still reaches a list currently narrowed by a
-      // filter. That is a property of the generated key and of react-query's
-      // prefix matching, not an accident, and there is a test for it.
-      queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
-      queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
-      // The two lists above are not enough any more. Neither of these keys is
-      // under the reports prefix, so neither is reached by the call above.
-      //
-      //  - owners: a report by a PM who had never generated one before adds a
-      //    name to the filter's dropdown. Without this they stay unselectable
-      //    until a reload.
-      //  - stats: total_reports is the M in the list's "N OF M" counter. N comes
-      //    from the freshly invalidated list, so leaving M stale is how the
-      //    counter ends up reading "7 OF 6" right after an upload lands.
-      queryClient.invalidateQueries({
-        queryKey: getListReportOwnersQueryKey(),
-      });
-      queryClient.invalidateQueries({ queryKey: getGetReportStatsQueryKey() });
+      invalidateAfterReportCompleted(queryClient);
       toast({
         title:
           succeeded.length === 1

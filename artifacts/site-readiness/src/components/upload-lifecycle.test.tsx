@@ -112,7 +112,14 @@ describe("the confirmation before leaving the page", () => {
   it("stops asking once the upload settles", () => {
     render(<UploadLifecycle />);
     act(() => beginUpload(started()));
-    act(() => settleUpload(1, { kind: "accepted", duplicate: false }));
+    act(() =>
+      settleUpload(1, {
+        kind: "accepted",
+        duplicate: false,
+        jobId: 9,
+        status: "queued",
+      }),
+    );
     expect(unloadIsGuarded()).toBe(false);
   });
 
@@ -291,7 +298,14 @@ describe("the screen wake lock", () => {
     act(() => beginUpload(started()));
     await waitFor(() => expect(getWakeLockHeld()).toBe(true));
 
-    act(() => settleUpload(1, { kind: "accepted", duplicate: false }));
+    act(() =>
+      settleUpload(1, {
+        kind: "accepted",
+        duplicate: false,
+        jobId: 9,
+        status: "queued",
+      }),
+    );
     await waitFor(() => expect(getWakeLockHeld()).toBe(false));
     expect(sentinel.release).toHaveBeenCalled();
   });
