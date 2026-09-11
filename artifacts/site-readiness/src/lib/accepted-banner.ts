@@ -1,5 +1,7 @@
 import type { ReportJob } from "@workspace/api-client-react";
 
+import { isSettledClientError } from "./query-retry";
+
 /**
  * Whether the upload screen may still claim the accepted walkthrough is
  * building.
@@ -15,13 +17,13 @@ import type { ReportJob } from "@workspace/api-client-react";
  * The ids this screen has seen fail, minus any that are back in the list under
  * another status.
  *
- * THE PRUNE IS NOT TIDINESS. A job the server put back into `queued` or
- * `running` is building again, and a set that only ever grew would suppress the
- * building sentence for ever, which is this screen's own defect pointing the
- * other way. Retry is NOT that case and this comment used to claim it was: the
- * retry route inserts a NEW row and deletes the old one, to keep the runner's
- * (id, attempts) fencing token intact, so the old id never comes back under
- * another status. The rule still earns its place; the reason was wrong.
+ * THE PRUNE IS DEFENSIVE, and nothing on the server reaches it today: the two
+ * writers of `queued` both select `running` rows, and retry inserts a NEW row
+ * and deletes the old one to keep the runner's (id, attempts) fencing token
+ * intact, so a failed id never comes back under another status. It is kept
+ * because this screen cannot rule that out from a polled list, and a set that
+ * only ever grew would suppress the building sentence for ever, which is this
+ * screen's own defect pointing the other way.
  *
  * Returns `previous` unchanged when no job's failed-ness moved, so a poll that
  * only changed a stage or a timestamp costs no render of its own. It does not
@@ -127,4 +129,29 @@ export function acceptedReportState(
   }
   if (probed === "succeeded" || seed === "succeeded") return "succeeded";
   return "building";
+}
+
+/**
+ * May the probe on the accepted job ask again?
+ *
+ * A FAILED REQUEST IS NOT ONE THING, and collapsing the two is how this screen
+ * stalls. A 404 or a 403 is the server ANSWERING about the job: the id is gone
+ * or was never this person's, asking again gets the same answer, so the probe
+ * stops and the sentence falls back to the server's own 202. A dropped link on
+ * a jobsite answers nothing, and stopping there would leave the building
+ * sentence standing for ever with nothing left that could revise it, because
+ * the list omits succeeded jobs by construction.
+ *
+ * The live states are named rather than the terminal ones, so a status added
+ * server-side reaches an old bundle as a word it has never seen and STOPS the
+ * asking. The other way round polls one id every few seconds for as long as
+ * the tab is open, on a phone, and nothing on this screen could see it happen.
+ */
+export function shouldKeepProbing(
+  probed: ReportJob["status"] | undefined,
+  error: unknown,
+): boolean {
+  if (isSettledClientError(error)) return false;
+  if (probed === undefined) return true;
+  return probed === "queued" || probed === "running";
 }

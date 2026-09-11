@@ -65,10 +65,14 @@ import {
 } from "@workspace/api-client-react";
 import {
   acceptedJobFailedRowListed,
+  shouldKeepProbing,
   acceptedReportState,
   nextFailedJobIds,
 } from "@/lib/accepted-banner";
-import { JobStatusPanel } from "@/components/job-status-panel";
+import {
+  ACTIVE_POLL_MS as JOB_POLL_MS,
+  JobStatusPanel,
+} from "@/components/job-status-panel";
 import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
 import { ManageProjectsSection } from "@/components/manage-projects";
@@ -91,12 +95,6 @@ import { useQueryClient, keepPreviousData } from "@tanstack/react-query";
 // dependency every render, and this page re-renders on every upload progress
 // sample.
 const NO_JOBS: readonly ReportJob[] = [];
-
-// The same cadence `JobStatusPanel` polls the list on, so a phone watching one
-// report sees one rhythm rather than two request trains beating against each
-// other. It is a different endpoint, asked about one job, and it stops itself
-// the moment that job is terminal.
-const ACCEPTED_JOB_POLL_MS = 3000;
 
 export function Home() {
   const { toast, dismiss } = useToast();
@@ -466,23 +464,25 @@ export function Home() {
    * object re-renders this page every time a stage advances for a banner that
    * did not change. An unchanged string does not notify.
    *
-   * `refetchInterval` stops on a terminal status AND on an error, so a deleted
-   * id is asked about once rather than for ever. Retries are already declined
-   * for settled client errors by `shouldRetryQuery`, so the 404 does not burn
-   * attempts on its way there.
+   * `shouldKeepProbing` is what ends it: a server that ANSWERED about this job
+   * is the whole of the stop condition, so a deleted id is asked about once
+   * rather than for ever, while a dropped jobsite link keeps being retried
+   * rather than leaving the building sentence standing with nothing left that
+   * could revise it. Retries are already declined for settled client errors by
+   * `shouldRetryQuery`, so the 404 does not burn attempts on its way there.
    */
   const { data: probedJobStatus } = useGetReportJob(acceptedJobId ?? 0, {
     query: {
       queryKey: getGetReportJobQueryKey(acceptedJobId ?? 0),
       enabled: acceptedJobId !== null,
-      notifyOnChangeProps: ["data", "error"],
+      notifyOnChangeProps: ["data"],
       select: (job) => job.status,
+      // `JobStatusPanel`'s own cadence, so a phone watching one report sees one
+      // rhythm rather than two request trains beating against each other.
       refetchInterval: (query) =>
-        query.state.status === "error" ||
-        query.state.data?.status === "succeeded" ||
-        query.state.data?.status === "failed"
-          ? false
-          : ACCEPTED_JOB_POLL_MS,
+        shouldKeepProbing(query.state.data?.status, query.state.error)
+          ? JOB_POLL_MS
+          : false,
     },
   });
   // Whether the failure is still on screen as a row. A separate question from
@@ -512,11 +512,22 @@ export function Home() {
    * spend the PM's one interruption saying nothing they can act on.
    */
   const settleAnnouncement =
-    acceptedState === "succeeded"
-      ? "The report is ready. It is in Recent Inspections."
-      : acceptedState === "failed"
-        ? "The report failed. The row under Uploads says what to do next."
-        : null;
+    detachedOutcome !== null
+      ? // SILENT ON THE RETURNING PATH. The panel that carries the revised
+        // sentence there is itself a `role="status"`, already mounted, so
+        // rewriting its second line is announced. Saying it here as well reads
+        // the same outcome to a VoiceOver user twice.
+        null
+      : acceptedState === "succeeded"
+        ? "The report is ready. It is in Recent Inspections."
+        : acceptedState === "failed"
+          ? acceptedFailedRowListed
+            ? "The report failed. The row under Uploads says what to do next."
+            : // Remembered, or answered by id after the row went. Naming
+              // Uploads sends the PM to a panel that renders nothing, which is
+              // the same lie this card exists to remove, one surface over.
+              "The report failed, so no report was made."
+          : null;
   // Otherwise every sentence below that names Recent Inspections points at a
   // list that has not asked the server since before the report existed:
   // acceptance invalidates the JOBS key only, and the reports query declares no

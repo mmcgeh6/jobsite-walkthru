@@ -239,6 +239,14 @@ describe("the doubt a previous attempt left", () => {
     act(() => second.respond(202, null));
 
     await waitFor(() => expect(getReceiptDoubtOwner()).toBeNull());
+    // AND WHAT THE RECORD SAYS ABOUT IT. There is no job id to carry, so the
+    // screen has nothing to ask the server about, and the only status it may
+    // claim is the one the server's own 202 means: still queued. Any other
+    // word here is the screen announcing an outcome nobody reported.
+    expect(getUploadActivity()).toMatchObject({
+      status: "settled",
+      outcome: { kind: "accepted", jobId: null, status: "queued" },
+    });
   });
 
   it("survives a success belonging to somebody else, which is the control", async () => {

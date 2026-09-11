@@ -357,17 +357,28 @@ describe("the building sentence, after the job it names finishes", () => {
     // from a job belonging to another project manager. The building sentence
     // is the status the server itself put in its 202, so it stands, and the
     // PM's one interruption is not spent announcing a state nothing verified.
-    const { queryClient } = await acceptQueuedJob();
-    expect(await screen.findByTestId("upload-accepted")).toHaveTextContent(
-      /the report is building/i,
+    //
+    // NEVER ANSWERED, rather than answered and then 404'd. React Query keeps
+    // the last `data` through a failed refetch, so unseeding the detail route
+    // after a good answer leaves the good answer in place and the fallback
+    // this test is named for is never reached.
+    const fetchStub = stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    renderSignedIn(<Home />);
+    await startUpload(user);
+    (await firstRequest(xhr)).respond(202, { job_id: 5, status: "queued" });
+
+    await waitFor(() =>
+      expect(
+        fetchStub.calls.filter((call) => /^\/api\/jobs\/\d+/.test(call.url))
+          .length,
+      ).toBeGreaterThan(0),
     );
-
-    jobDetail = null;
-    await queryClient.invalidateQueries();
-    await screen.findByText(/choose or drag a video here/i);
-
-    expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
-      /the report is building/i,
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
+        /the report is building/i,
+      ),
     );
     expect(liveRegion()).toHaveTextContent(
       "Upload received. The report is building.",
@@ -425,8 +436,49 @@ describe("the building sentence, after the job it names finishes", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("upload-accepted")).toBeNull(),
     );
+    // NAMES NO ROW, because there is none: the list is empty and the failure
+    // came back by id. A VoiceOver user sent to Uploads here is sent to a
+    // panel that renders nothing, which is this screen's own defect wearing
+    // the other face.
     expect(liveRegion()).toHaveTextContent(
-      "The report failed. The row under Uploads says what to do next.",
+      "The report failed, so no report was made.",
     );
+    expect(liveRegion()).not.toHaveTextContent(/uploads/i);
+  });
+
+  it("sends a VoiceOver user to the row when the row is really there", async () => {
+    // The counterpart, and the reason the sentence above is not simply the
+    // shorter one everywhere: the row carries the server's own words and the
+    // control to press, so it is worth naming whenever it exists.
+    const { queryClient } = await acceptQueuedJob();
+    await screen.findByTestId("upload-accepted");
+
+    jobs = [job(5, "failed")];
+    jobDetail = job(5, "failed");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(liveRegion()).toHaveTextContent(
+        "The report failed. The row under Uploads says what to do next.",
+      ),
+    );
+  });
+
+  it("asks about no job at all until one has been accepted", async () => {
+    // `enabled` is the whole of this guard, and nothing else could see it go:
+    // every stub here answers an unknown id with a 404 and the screen paints
+    // the same thing either way, so dropping it would ask the client's API
+    // about job 0 on every dashboard mount, for every project manager, for
+    // ever, in silence.
+    const fetchStub = stubAll();
+    stubXhr();
+    renderSignedIn(<Home />);
+    await screen.findByRole("button", {
+      name: /choose or drag a video here/i,
+    });
+    const detailCalls = () =>
+      fetchStub.calls.filter((call) => /^\/api\/jobs\/\d+/.test(call.url))
+        .length;
+    expect(detailCalls()).toBe(0);
   });
 });

@@ -88,19 +88,28 @@ describe("the upload screen's observer on the jobs list", () => {
     // construction. An interval that never stops asks for ever about a job id
     // the server has deleted, on a phone, which is what a bare number here
     // would do.
+    //
+    // The rule itself is `shouldKeepProbing`, driven directly in
+    // `accepted-banner.test.ts` where every branch of it can be killed. What
+    // this scan protects is that the interval is still WIRED to it, reading
+    // both halves: the answered status, and the error that says the server
+    // answered about the job rather than the link dropping.
     const probe = acceptedJobProbeCall(sourceWithoutComments(HOME));
     expect(probe).toMatch(/refetchInterval:\s*\(query\)\s*=>/);
-    expect(probe).toMatch(/query\.state\.status === "error"/);
-    expect(probe).toMatch(/\?\s*false/);
+    expect(probe).toMatch(
+      /shouldKeepProbing\(\s*query\.state\.data\?\.status,\s*query\.state\.error,?\s*\)/,
+    );
+    expect(probe).toMatch(/:\s*false/);
   });
 
-  it("subscribes the probe to its own error, and to one field", () => {
-    // Without "error" the page never learns the probe failed, so a 404 leaves
-    // the last answer on screen while the interval keeps asking. Without the
-    // select, every stage advance re-renders this whole page for a banner that
-    // did not change.
+  it("subscribes the probe to one field, and renders one thing from it", () => {
+    // Without the select, every stage advance re-renders this whole page for a
+    // banner that did not change. "error" is deliberately NOT tracked: nothing
+    // renders from it, and the interval is recomputed by the observer on every
+    // query update regardless of what the component subscribes to, so tracking
+    // it buys a whole-page render per failed attempt and nothing else.
     const probe = acceptedJobProbeCall(sourceWithoutComments(HOME));
-    expect(probe).toMatch(/notifyOnChangeProps:\s*\["data",\s*"error"\]/);
+    expect(probe).toMatch(/notifyOnChangeProps:\s*\["data"\]/);
     expect(probe).toMatch(/select:\s*\(job\) => job\.status/);
   });
 

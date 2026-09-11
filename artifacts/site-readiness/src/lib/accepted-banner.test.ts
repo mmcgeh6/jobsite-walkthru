@@ -5,6 +5,7 @@ import {
   acceptedReportState,
   acceptedJobFailedRowListed,
   nextFailedJobIds,
+  shouldKeepProbing,
 } from "./accepted-banner";
 
 function job(id: number, status: ReportJob["status"]): ReportJob {
@@ -169,5 +170,58 @@ describe("what this screen may truthfully say about the job it accepted", () => 
     expect(
       acceptedReportState(7, "queued", undefined, [job(9, "failed")], none),
     ).toBe("building");
+  });
+});
+
+describe("whether the probe on the accepted job keeps asking", () => {
+  const dropped = new Error("Failed to fetch");
+  const answered = (status: number) =>
+    Object.assign(new Error("no"), { status });
+
+  it("keeps asking before the first answer", () => {
+    expect(shouldKeepProbing(undefined, null)).toBe(true);
+  });
+
+  it("keeps asking through a dropped connection", () => {
+    // THE STALL THIS SCREEN EXISTS TO REMOVE, one layer down. A jobsite link
+    // drops, the retries run out, and a rule that stopped on any error would
+    // never ask again: the list cannot answer for a succeeded job, so the
+    // building sentence would stand for ever with nothing left to revise it.
+    expect(shouldKeepProbing(undefined, dropped)).toBe(true);
+    expect(shouldKeepProbing("running", dropped)).toBe(true);
+  });
+
+  it("keeps asking when the server said not now", () => {
+    expect(shouldKeepProbing(undefined, answered(429))).toBe(true);
+    expect(shouldKeepProbing(undefined, answered(408))).toBe(true);
+  });
+
+  it("stops when the server has answered about the job itself", () => {
+    // A 404 is not proof of failure and never becomes one, but it does end the
+    // asking: the id is gone or was never this person's, and neither changes.
+    expect(shouldKeepProbing(undefined, answered(404))).toBe(false);
+    expect(shouldKeepProbing("queued", answered(404))).toBe(false);
+    expect(shouldKeepProbing(undefined, answered(403))).toBe(false);
+  });
+
+  it("keeps asking while the job is still working", () => {
+    expect(shouldKeepProbing("queued", null)).toBe(true);
+    expect(shouldKeepProbing("running", null)).toBe(true);
+  });
+
+  it("stops once the job is terminal", () => {
+    expect(shouldKeepProbing("succeeded", null)).toBe(false);
+    expect(shouldKeepProbing("failed", null)).toBe(false);
+  });
+
+  it("stops on a status this bundle does not recognise", () => {
+    // Named the two live states rather than the two terminal ones on purpose.
+    // A status added server-side reaches a deployed bundle as a word it has
+    // never seen, and the safe reading of an unknown word is "stop asking":
+    // the other way round polls one id every few seconds for as long as the
+    // tab is open, on a phone, and this screen cannot see itself doing it.
+    expect(shouldKeepProbing("paused" as ReportJob["status"], null)).toBe(
+      false,
+    );
   });
 });

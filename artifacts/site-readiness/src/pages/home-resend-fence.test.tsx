@@ -55,6 +55,19 @@ const failedJob = (id: number): ReportJob => ({
 
 function stubAll(): FetchStub {
   return stubFetch((url) => {
+    // FIRST, and the order is load-bearing. `/api/jobs/55` also starts with
+    // `/api/jobs`, so matching the list route first answers the screen's probe
+    // on one job with the ARRAY: every status read off it is undefined, the
+    // probe is inert, and every assertion here passes whatever the screen does.
+    const byId = /^\/api\/jobs\/(\d+)/.exec(url);
+    if (byId) {
+      const listed = jobsList.find((job) => job.id === Number(byId[1]));
+      // A job the list no longer carries is a job the row was dismissed for,
+      // and the route answers that by id with a 404.
+      return listed
+        ? jsonResponse(listed)
+        : new Response(null, { status: 404 });
+    }
     if (url.startsWith("/api/jobs")) return jsonResponse(jobsList);
     if (url.startsWith("/api/auth/me"))
       return jsonResponse({ user: CURRENT_USER });

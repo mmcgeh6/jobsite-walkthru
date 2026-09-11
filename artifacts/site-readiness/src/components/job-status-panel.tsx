@@ -18,7 +18,8 @@ import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { isConflict } from "@/lib/api-errors";
 import { useToast } from "@/hooks/use-toast";
 
-const ACTIVE_POLL_MS = 3000;
+/** Also the cadence the upload screen probes one accepted job on. */
+export const ACTIVE_POLL_MS = 3000;
 
 function isActive(job: ReportJob): boolean {
   return job.status === "queued" || job.status === "running";

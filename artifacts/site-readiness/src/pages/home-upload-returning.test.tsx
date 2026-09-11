@@ -742,16 +742,62 @@ describe("coming back to a report that has already settled", () => {
     // A 404 is deliberately indistinguishable from a job belonging to somebody
     // else, so it proves nothing, and the 202's own status is the last thing
     // the server actually said.
-    stubAll();
+    //
+    // Waits for the probe to have ASKED and been refused. The signed-in anchor
+    // is already satisfied when this panel mounts, so asserting against it
+    // reads the sentence before the 404 has landed and would pass against a
+    // rule that turned an unanswered probe into a failure.
+    const fetchStub = stubAll();
     stubXhr();
     act(() => beginUpload(record()));
     act(acceptedQueued);
     renderSignedIn(<Home />);
 
     const panel = await screen.findByTestId("detached-upload-outcome");
-    await signedInAnchor();
-    expect(panel).toHaveTextContent(
-      /the report is building\. see uploads below\./i,
+    await waitFor(() =>
+      expect(
+        fetchStub.calls.filter((call) => /^\/api\/jobs\/\d+/.test(call.url))
+          .length,
+      ).toBeGreaterThan(0),
+    );
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        /the report is building\. see uploads below\./i,
+      ),
     );
   });
+
+  it("leaves the sentence to the panel, rather than saying it twice", async () => {
+    // THE PANEL IS ITSELF A LIVE REGION on this path: role="status", already
+    // mounted, so revising its second line is announced. The screen's sr-only
+    // region announcing the same settle at the same moment reads the outcome
+    // to a VoiceOver user twice, which is the thing this page's own rule about
+    // one voice per surface exists to prevent.
+    stubAll();
+    stubXhr();
+    jobDetail = job(9, "queued");
+    act(() => beginUpload(record()));
+    act(acceptedQueued);
+    const { queryClient } = renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() => expect(panel).toHaveTextContent(/report is building/i));
+
+    jobDetail = job(9, "succeeded");
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report is done. It is in Recent Inspections below.",
+      ),
+    );
+    expect(liveRegion()).not.toHaveTextContent(/recent inspections/i);
+  });
 });
+
+/** The screen's single sr-only live region, the one the hook narrates into. */
+function liveRegion(): Element {
+  const el = document.querySelector('[aria-live="polite"].sr-only');
+  if (!el) throw new Error("no live region rendered");
+  return el;
+}
