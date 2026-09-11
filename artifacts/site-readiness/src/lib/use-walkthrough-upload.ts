@@ -344,6 +344,12 @@ export function useWalkthroughUpload(options: {
   // looking at it. Carried as a ref rather than in the state itself so a
   // settled outcome can be fenced without rewriting every place that sets it.
   const ownerRef = useRef<UploadOwner | null>(null);
+  // Who pressed Stop, which is a second audience for the same outcome. The
+  // press belongs to whoever is holding the phone and it really does abort the
+  // transfer, so blanking the answer would leave a control that acts in silence.
+  // It never replaces the owner: the upload that stopped was still theirs, and
+  // that is the one thing they need to find when they come back.
+  const stoppedByRef = useRef<number | null>(null);
 
   const mutation = useMutation({
     ...walkthroughUploadMutationOptions,
@@ -592,6 +598,7 @@ export function useWalkthroughUpload(options: {
     (input: WalkthroughUploadInput, owner: UploadOwner) => {
       attemptRef.current += 1;
       ownerRef.current = owner;
+      stoppedByRef.current = null;
       bandRef.current = null;
       bodyFullySentRef.current = false;
       setState({ status: "starting" });
@@ -619,6 +626,7 @@ export function useWalkthroughUpload(options: {
   );
 
   const stop = useCallback(() => {
+    stoppedByRef.current = confirmedTabUser();
     // NOTHING LEFT TO STOP. Once the last byte has gone the server may already
     // have queued the report, and no request from this device can un-send a
     // body or cancel a job. Aborting here would only throw away the answer,
@@ -662,6 +670,7 @@ export function useWalkthroughUpload(options: {
     // owner any more. Left set, `disowned` would keep the page's block up over
     // the video the newcomer just chose.
     ownerRef.current = null;
+    stoppedByRef.current = null;
     setState({ status: "idle" });
     setAnnouncement("");
   }, []);
@@ -690,7 +699,13 @@ export function useWalkthroughUpload(options: {
    * is left standing once the transfer is over.
    */
   const outcomeOwner = ownerRef.current;
-  const disowned = outcomeOwner !== null && handedOver(outcomeOwner);
+  // A Stop press is addressed to whoever made it, so the fence lets that one
+  // answer through even when the attempt belongs to somebody else.
+  const pressedStop =
+    stoppedByRef.current !== null &&
+    stoppedByRef.current === confirmedTabUser();
+  const disowned =
+    outcomeOwner !== null && handedOver(outcomeOwner) && !pressedStop;
   const settledOutcome =
     state.status === "failed" || state.status === "stopped";
 

@@ -259,6 +259,13 @@ export function Home() {
    * out under somebody else. `report-editors.tsx` reads the session this way
    * for the same reason, and `handleGenerate` asks again at tap time, because a
    * tap can land after a confirmation and before any render at all.
+   *
+   * THE TWO STORE HOOKS BELOW ARE EXEMPT, and asked with the rendered value on
+   * purpose. `noteSessionConfirmed` sweeps the store through
+   * `clearUploadActivityExcept` in the same synchronous step that changes the
+   * confirmed person, so by the first render after it there is nothing of the
+   * previous person's left for either of them to select. Reading the module
+   * there would answer the same question against an already empty store.
    */
   const viewer = confirmedTabUser() ?? currentUser?.id ?? null;
   const { data: stats } = useGetReportStats();

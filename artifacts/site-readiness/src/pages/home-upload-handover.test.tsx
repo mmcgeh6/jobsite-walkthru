@@ -504,3 +504,38 @@ describe("the newcomer's own walkthrough", () => {
     );
   });
 });
+
+describe("a Stop the newcomer presses themselves", () => {
+  /**
+   * The fence withholds an outcome from the person it is not about. A Stop
+   * press is about whoever pressed it, and the transfer really does abort, so a
+   * fence that blanks the answer leaves a control that acts and says nothing.
+   * Raised by review, on this change's own diff.
+   */
+  const liveRegion = () => document.querySelector('[aria-live="polite"]');
+
+  it("answers the press, and the owner still learns their upload stopped", async () => {
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(3000, 10000);
+
+    // The transfer is still in flight, so the control is still on screen for
+    // whoever is holding the phone.
+    await handOverTo(queryClient, OTHER_USER);
+    await user.click(screen.getByRole("button", { name: /stop upload/i }));
+
+    expect(request.aborted).toBe(true);
+    expect(await screen.findByTestId("upload-stopped")).toBeTruthy();
+    expect(liveRegion()).toHaveTextContent(/upload stopped/i);
+
+    // AND NOTHING IS TAKEN FROM THE OWNER. The upload they started really did
+    // stop, which is the one thing they need to find when they come back.
+    await handOverTo(queryClient, TEST_USER);
+    expect(screen.getByTestId("upload-stopped")).toBeTruthy();
+  });
+});
