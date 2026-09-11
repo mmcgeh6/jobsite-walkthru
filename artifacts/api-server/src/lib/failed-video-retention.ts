@@ -25,6 +25,13 @@ import { logger } from "./logger";
  * worst-case walkthroughs fit, and in practice a walkthrough is well under the
  * 500MB ceiling, so it is usually many more.
  *
+ * `REFUSED_WALKTHROUGH_HOLD_BYTES` spends up to another gibibyte on the same
+ * volume, so the worst case for both failed populations is 3GiB and the
+ * remainder above is 4.3GiB rather than 5.3GiB. That gibibyte is the first
+ * thing given back: `refusedHoldBudget` subtracts what retention actually kept
+ * before it spends anything, so the hold reaches zero while this budget is
+ * still whole.
+ *
  * There is no failure rate to size this against: production had eight jobs in
  * its first twenty four days and every one of them succeeded. The number is
  * therefore derived from what must not happen rather than from what has.
@@ -306,7 +313,11 @@ export type FailedVideoRetentionOutcome = {
   retained: Set<string>;
   /** Every walkthrough this pass unlinked, for either reason. */
   removed: number;
-  /** How many of those were refused rather than evicted for space. */
+  /**
+   * How many of those the provider had refused: past the hold's window, or
+   * inside it with no room in the hold's budget. Both are evictions now, so
+   * this no longer means "not for space".
+   */
   removedRefused: number;
 };
 
@@ -452,10 +463,11 @@ export async function enforceFailedVideoRetention(
   // budget is derived from the same number the retryable budget spent.
   const free = await freeBytes();
   const budget = retentionBudget(totalFailedBytes, free);
-  const retainedPaths = selectRetainedVideos(candidates, budget);
-  const retainedBytes = candidates
-    .filter((c) => retainedPaths.includes(c.videoPath))
-    .reduce((sum, c) => sum + c.sizeBytes, 0);
+  const retainedPaths = new Set(selectRetainedVideos(candidates, budget));
+  const retainedBytes = candidates.reduce(
+    (sum, c) => (retainedPaths.has(c.videoPath) ? sum + c.sizeBytes : sum),
+    0,
+  );
   const held = selectHeldRefusedVideos(
     candidates,
     now(),

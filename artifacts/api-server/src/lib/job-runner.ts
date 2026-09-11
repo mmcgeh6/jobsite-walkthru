@@ -970,7 +970,8 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // above is terminal on attempt one and reaches this branch the same way.
       // What happens next is retention's call, not this one. For a refusal
       // that call is made a few lines below, in the same step, and its answer
-      // is to delete the file.
+      // is to hold the file for `REFUSED_WALKTHROUGH_HOLD_MS` inside a byte
+      // budget of its own, then purge it when either bound runs out.
       //
       // Two paragraphs used to sit here arguing the split. The first claimed an
       // unconditional keep and described code this branch never ran; the second
@@ -1121,6 +1122,13 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // the name says what the phone called it, and the two labels together say
     // whether our own fallback relabelled a recording into something the
     // provider then rejected.
+    //
+    // THE NAME IS HERE ON PURPOSE, and it does not contradict `gemini.ts`
+    // keeping it from the provider: that boundary is about what a third party
+    // is told, and this is our own log, which already carries the jobsite
+    // folder from the archive. The stat is deliberately unguarded, unlike the
+    // two other readers of this column, because its answer is a number for
+    // this line and never a path to act on.
     if ("error" in outcome && isRefusedWalkthroughMessage(outcome.error)) {
       const sizeBytes = await fs.promises
         .stat(job.videoPath)

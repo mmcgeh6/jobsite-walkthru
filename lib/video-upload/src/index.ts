@@ -18,7 +18,7 @@
  * Strip a parameter suffix and normalise case, e.g. `video/webm; codecs=vp9` to
  * `video/webm` and `VIDEO/MP4` to `video/mp4`.
  *
- * `gemini.ts` does this too, and calls THIS function rather than repeating it.
+ * `video-mime.ts` does this too, and calls THIS function rather than repeating it.
  * Two normalisers that can drift is exactly the duplication the single list
  * exists to prevent: if the gate accepted a parameterised label the resolver did
  * not recognise, a file would be taken at the door and mislabelled at analysis.
@@ -57,7 +57,7 @@ export const GENERIC_MIME_TYPES: ReadonlySet<string> = new Set([
  * should be DECLARED as when the label is missing.
  *
  * Every value here must be a member of `SUPPORTED_VIDEO_MIME_TYPES` in
- * `gemini.ts`, and `video-upload.test.ts` fails if one is not. That closure is
+ * `video-mime.ts`, and `video-upload.test.ts` fails if one is not. That closure is
  * load-bearing rather than tidy: this map feeds `resolveVideoMimeType`, so a
  * value outside the supported set would change what is declared for files that
  * work today.
@@ -66,7 +66,7 @@ export const GENERIC_MIME_TYPES: ReadonlySet<string> = new Set([
  * container, written in Gemini's vocabulary. That vocabulary is not the
  * registered type, and the difference matters when reading this list. A .mov is
  * registered `video/quicktime` and Gemini calls the same container `video/mov`;
- * `MIME_ALIASES` in gemini.ts exists precisely to translate between them. So
+ * `MIME_ALIASES` in video-mime.ts exists precisely to translate between them. So
  * `mov: "video/mov"` is the same container under another name, which is allowed,
  * while `mkv: "video/mp4"` would be a DIFFERENT container, which is not.
  *

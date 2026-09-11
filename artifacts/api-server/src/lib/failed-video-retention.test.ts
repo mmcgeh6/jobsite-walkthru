@@ -1087,8 +1087,16 @@ describe("selectHeldRefusedVideos", () => {
  * Stated as an implication rather than flatly, because the retryable floor can
  * breach the reserve on its own by design: it keeps one walkthrough somebody
  * can still press Retry on. What this asserts is that the HOLD never makes that
- * worse. A hold budget that forgot to credit `retryableKeptBytes` double-spends
- * the same free space and fails the middle row.
+ * worse.
+ *
+ * THE THIRD ROW IS THE ONE THAT BINDS, and it is worth naming because the
+ * other two do not. A hold budget that forgot to credit `retryableKeptBytes`
+ * double-spends the same free space, and on a disk under the reserve that is
+ * 876MB of budget against the correct 376MB: it holds all 700MB of refusals
+ * instead of 300MB and lands 324MB below the reserve. On the roomy disk and at
+ * the reserve the refused population is smaller than either budget, so both
+ * answer the same set and a reader trimming this to "the binding row" would
+ * delete the only row that goes red.
  */
 describe("the hold never takes free space below the reserve", () => {
   const population = [
@@ -1131,5 +1139,40 @@ describe("the hold never takes free space below the reserve", () => {
       // add nothing to it.
       expect(freeAfterHold).toBe(freeAfterRetention);
     }
+  });
+
+  /**
+   * THE ELSE BRANCH ABOVE, REACHED. None of the three disk states gets there:
+   * they leave 8892MB, 1724MB and 1400MB free against a 1024MB reserve, so the
+   * implication's second half had never once run and could have been written
+   * wrong. It needs the retryable FLOOR to fire, which the three rows never
+   * make it do, so it needs a population of its own.
+   */
+  it("adds nothing when the retryable floor has already breached the reserve", () => {
+    const floored = [
+      candidate("/refused", "2026-09-04T12:00:00Z", 100 * MB, true),
+      candidate("/retryable", "2026-09-04T11:00:00Z", 900 * MB),
+    ];
+    const total = 1000 * MB;
+    const free = 0;
+
+    const retained = selectRetainedVideos(
+      floored,
+      retentionBudget(total, free),
+    );
+    // The budget clamps to zero and the floor keeps it regardless.
+    expect(retentionBudget(total, free)).toBe(0);
+    expect(retained).toEqual(["/retryable"]);
+
+    const freeAfterRetention = free + total - 900 * MB;
+    expect(freeAfterRetention).toBeLessThan(DISK_LOW_BYTES);
+
+    const held = selectHeldRefusedVideos(
+      floored,
+      at("2026-09-05T12:00:00Z"),
+      refusedHoldBudget(total, free, 900 * MB),
+    );
+    expect(refusedHoldBudget(total, free, 900 * MB)).toBe(0);
+    expect(held).toEqual([]);
   });
 });

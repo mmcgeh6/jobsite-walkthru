@@ -3690,5 +3690,42 @@ describe("the runner, when the provider refuses the walkthrough itself", () => {
       expect.objectContaining({ jobId: 1, sizeBytes: null }),
       expect.stringContaining("refused"),
     );
+    // THE ASSERTION THAT DISCRIMINATES. The terminal row above is written
+    // before the stat, so it survives a rejection that escapes; what does not
+    // is the retention pass a few lines below it, which would be skipped and
+    // the drain left to its own catch. Without this, deleting the `.catch`
+    // costs only a log field.
+    expect(enforceFailedVideoRetention).toHaveBeenCalled();
+  });
+
+  /**
+   * THE CONTROL. Every assertion above fires on a walkthrough the provider
+   * refused, so all of them stay green with the guard inverted, and an
+   * inverted guard puts "the provider refused this walkthrough" on top of
+   * every ordinary failure with a mime label nobody sent. The forensic line is
+   * worth only what its absence is worth.
+   */
+  it("says nothing about a refusal for a failure the provider never refused", async () => {
+    const queued = job({ id: 46, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(
+      new Error("Empty response from Gemini"),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    // The row IS terminal, so the block the guard sits in definitely ran.
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+    expect(logger.warn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("refused this walkthrough"),
+    );
   });
 });

@@ -1,13 +1,18 @@
 /**
- * The video MIME rules, in their own module because `gemini.ts` cannot be
- * imported without a provider key.
+ * The video MIME rules, in their own module because they are a pure string
+ * rule and `gemini.ts` is not.
  *
- * `gemini.ts` throws at module load when `GEMINI_API_KEY` is unset, which is
- * right for the client and wrong for a pure string function the runner also
- * needs: the runner records the label it sent when a walkthrough is refused,
- * and importing the client to get it would make the whole job runner refuse to
- * load without a key. Re-exported from `gemini.ts`, so every existing import
- * site still resolves.
+ * `gemini.ts` constructs the provider client at module scope and throws when
+ * `GEMINI_API_KEY` is unset. The runner needs this rule and nothing else from
+ * that file: it records the label it sent when a walkthrough is refused. Here,
+ * the rule can be read by anything.
+ *
+ * SAID PLAINLY, because the first version of this paragraph claimed more than
+ * the move delivers: this does NOT make the job runner loadable without a key.
+ * It still imports `report-pipeline.ts`, which imports `gemini.ts`, so the
+ * throw is on its path either way. What the move buys is that the rule no
+ * longer drags the client behind it. Re-exported from `gemini.ts`, so every
+ * existing import site still resolves.
  */
 import {
   normalizeMimeType,
@@ -54,16 +59,16 @@ const FALLBACK_VIDEO_MIME_TYPE = "video/mp4";
  * supported. Normalizes known browser aliases to Gemini's spelling; anything
  * unrecognized falls back to video/mp4 rather than failing an upload that works
  * today. The browser value is a hint about intent, not content, so this never
- * throws — if it ever gates a security decision it must be replaced with content
- * sniffing (see plans/004).
+ * throws. If it ever gates a security decision it must be replaced with content
+ * sniffing.
  *
  * `originalFilename` is REQUIRED rather than optional, and that is deliberate.
  * Since the upload gates accept a video whose phone attached no label, this
  * function is the third place the label is read: without the name, a blank
  * labelled .mov would be DECLARED to Gemini as mp4, which just moves the failure
  * from the upload to the analysis. An optional parameter would also have left
- * the two single-argument tests below green while pinning a call shape
- * production no longer makes. Required compile-forces the one call site.
+ * the two single-argument tests in `gemini.test.ts` green while pinning a call
+ * shape production no longer makes. Required compile-forces both call sites.
  *
  * ORDER IS THE CONTRACT: alias, then the supported set, then the extension, then
  * the mp4 fallback. A label Gemini recognizes still WINS, so an mp4-labelled
