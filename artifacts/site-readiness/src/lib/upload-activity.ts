@@ -273,32 +273,6 @@ export function acknowledgeUploadOutcome(): void {
 }
 
 /**
- * Signing out drops it whatever state it is in.
- *
- * THE UPLOAD ITSELF IS NOT CANCELLED HERE, and the reason is not the one an
- * earlier version of this comment gave. It claimed the request would fail on
- * its own because its session cookie was gone; that is false. `requireAuth`
- * runs at header time, before multer consumes the body, so a request that was
- * already authorised finishes and queues its report whatever happens to the
- * session afterwards.
- *
- * It is left running deliberately: aborting a walkthrough somebody spent four
- * minutes sending, because they signed out on a shared phone, destroys their
- * work and books an interrupted body against a count that exists to decide
- * something else. What this function stops is the NEXT person being shown it.
- * See the memo for the open question of whether sign out should abort.
- */
-export function clearUploadActivity(): void {
-  // THE DOUBT IS NOT TOUCHED, and it was. A sign out is not an answer from the
-  // server, and on a shared phone the person signing out is often not the one
-  // owed an answer, so this cleared a warning that belonged to somebody who was
-  // not even here. What made it look safe is that the doubt used to be a single
-  // slot swept on every handover; now it is per owner and read through an owner
-  // filter, so the next person is already told nothing.
-  publish(IDLE);
-}
-
-/**
  * The server answered, so the question the doubt asks is settled.
  *
  * A refusal does NOT settle it: that is this attempt's answer, not the previous
@@ -335,6 +309,12 @@ export function getReceiptDoubtOwners(): ReadonlySet<number> {
  * What protects the next person instead is the owner filter on the two hooks
  * below. A record belonging to somebody else reads as nothing at all, which is
  * the same guarantee without destroying the answer its owner is owed.
+ *
+ * A SIGN OUT DOES NOT SWEEP IT EITHER, for the same reason and one more: the
+ * transfer is deliberately left running, so its answer arrives after the
+ * session is gone, and a record dropped on the way out means `settleUpload`
+ * finds nothing to settle and the person who sent the walkthrough is never told
+ * what happened to it.
  *
  * ONE SLOT STILL, so an unread outcome survives the handover and no longer than
  * the next walkthrough sent from this tab, which replaces it. The doubt is the
