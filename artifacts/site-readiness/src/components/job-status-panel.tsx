@@ -20,6 +20,15 @@ import { useViewerId } from "@/lib/auth";
 import { reportJobsQueryKey } from "@/lib/report-jobs";
 import { useToast } from "@/hooks/use-toast";
 
+/**
+ * One identity for an empty list, never a fresh literal.
+ *
+ * The effect below depends on `jobs`, and a viewer change swaps to a key with
+ * nothing cached, so `data` returns to undefined and a literal here would make
+ * that effect run on every render for as long as the refetch takes.
+ */
+const NO_JOBS: readonly ReportJob[] = [];
+
 /** Also the cadence the upload screen probes one accepted job on. */
 export const ACTIVE_POLL_MS = 3000;
 
@@ -102,7 +111,7 @@ export function JobStatusPanel() {
       refetchInterval: polling ? ACTIVE_POLL_MS : false,
     },
   });
-  const { data: jobs = [], isError, isFetching, refetch } = jobsQuery;
+  const { data: jobs = NO_JOBS, isError, isFetching, refetch } = jobsQuery;
   // See `isRetryingAfterFailure`: `isError` alone unmounts this panel, and its
   // Retry with it, the instant that Retry is pressed.
   // Named showFailure rather than failed: a `failed` already exists further

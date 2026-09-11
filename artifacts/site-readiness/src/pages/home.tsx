@@ -496,7 +496,9 @@ export function Home() {
    * AN ANSWER THAT LANDS WHILE THE TAB BELONGS TO SOMEBODY ELSE COMES BACK
    * TOO. The fence in the hook skips `onAccepted` for it, so this mount says
    * nothing at the time, and the store keeps the record for its owner: the
-   * statement is waiting on the screen they left when they sign back in.
+   * statement is waiting on the screen they left when they sign back in, unless
+   * the next person sent a walkthrough of their own in between, which replaces
+   * the one record the store holds.
    *
    * The same object when it matches, never a fresh literal: the focus effect
    * below keys on this value, and a new identity per render would move focus on
@@ -958,8 +960,8 @@ export function Home() {
     detachedInFlight || foreignInFlight
       ? "A walkthrough is still uploading. Wait for it to finish."
       : // AHEAD OF "add a video", because there IS one and it is the problem.
-        // The dropzone still holds the walkthrough the previous person sent and
-        // the jobsite they picked, and the two things that were guarding it have
+        // The dropzone still holds the walkthrough the previous person sent,
+        // and the two things that were guarding it have
         // just been taken down with their outcome: acceptance is what empties the
         // dropzone, and the resend confirm is what made a doubtful failure cost
         // two taps. Sending from here files a second report of their walkthrough
@@ -1104,7 +1106,17 @@ export function Home() {
     // page only once the probe has answered with a user. It is in the guard
     // because the upload now carries the owner's id, and a silent no-op is a
     // better failure than starting an upload nobody owns.
-    if (!file || !project || !currentUser) return;
+    if (!file || !project || !currentUser) {
+      // NOT A SILENT RETURN, because Retry on the failure panel reaches here
+      // without passing the Generate button, and the jobsite is hidden from
+      // whoever did not pick it: the person who comes back to their own failure
+      // panel after the next person chose a jobsite has a Try again over
+      // nothing. `blockedReason` already says what is missing, and it is
+      // described by the button, so moving focus there is what makes the press
+      // answer at all.
+      generateButtonRef.current?.focus();
+      return;
+    }
 
     // A walkthrough belonging to somebody else is still going out of this tab.
     // The store holds one record, so starting a second upload here would
@@ -1915,7 +1927,7 @@ export function Home() {
                           data-testid="upload-stopped"
                           className="text-base font-semibold"
                         >
-                          Upload stopped. Your video is still attached.
+                          Upload stopped. The video is still attached.
                         </p>
                       )}
 

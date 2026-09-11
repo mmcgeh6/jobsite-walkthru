@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import {
   acknowledgeUploadOutcome,
   nextUploadId,
@@ -282,5 +282,34 @@ describe("the owner filter, which is what the next person is protected by", () =
     settleUpload(1, { kind: "receipt-unknown" });
     expect(renderHook(() => useReceiptDoubt(9)).result.current).toBe(false);
     expect(renderHook(() => useReceiptDoubt(7)).result.current).toBe(true);
+  });
+
+  it("survives somebody else signing out", () => {
+    // A SIGN OUT IS NOT AN ANSWER FROM THE SERVER, and on a shared phone the
+    // person signing out is often not the person owed one. Cleared here, the
+    // first person comes back to a one-tap Generate over a walkthrough the
+    // server may already hold, which is the second report at the general
+    // contractor this doubt exists to prevent.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+
+    clearUploadActivity();
+
+    expect(getReceiptDoubtOwners().has(7)).toBe(true);
+  });
+
+  it("goes away for a subscriber, not only for the getter", () => {
+    // The set is REPLACED on the way out as well as on the way in. Deleted in
+    // place, the snapshot is the same reference before and after and
+    // `useSyncExternalStore` reports no change, so the warning above Generate
+    // stays on screen after the server has answered.
+    beginUpload(started({ ownerId: 7 }));
+    settleUpload(1, { kind: "receipt-unknown" });
+    const { result } = renderHook(() => useReceiptDoubt(7));
+    expect(result.current).toBe(true);
+
+    act(() => clearReceiptDoubt(7));
+
+    expect(result.current).toBe(false);
   });
 });

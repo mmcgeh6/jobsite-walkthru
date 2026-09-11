@@ -169,13 +169,17 @@ describe("coming back while a walkthrough is still uploading", () => {
     expect(screen.getByText(/add a video to continue/i)).toBeTruthy();
   });
 
-  it("says a walkthrough is uploading, and nothing about whose", async () => {
+  it("says a walkthrough is uploading, for a record that is not theirs", async () => {
     // A shared jobsite phone: the record belongs to whoever was signed in
     // before, and the transfer is genuinely still going out of this tab.
     // Saying nothing would leave the person holding the phone looking at an
     // idle screen with a blocked Generate, and closing the tab would lose four
-    // minutes of somebody's work. What they get is the fact, never the file
-    // name and never the jobsite.
+    // minutes of somebody's work. They get the fact and the block.
+    //
+    // NOT THAT THE FILE NAME IS WITHHELD, which nothing on this mount could
+    // show: no video was picked here, so the dropzone has nothing to paint
+    // either way. That half is asserted in `home-upload-handover.test.tsx`,
+    // where the previous person's video really is still attached.
     stubAll();
     stubXhr();
     act(() => beginUpload(record({ ownerId: TEST_USER.id + 1 })));
@@ -183,8 +187,7 @@ describe("coming back while a walkthrough is still uploading", () => {
     await signedInAnchor();
 
     expect(screen.getByTestId("detached-upload-in-flight")).toBeTruthy();
-    expect(screen.queryByText("walkthrough.mp4")).toBeNull();
-    expect(screen.queryByText(/Perry's - Cypress Wood/)).toBeNull();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
     expect(
       screen.getByText(/a walkthrough is still uploading\. wait/i),
     ).toBeTruthy();

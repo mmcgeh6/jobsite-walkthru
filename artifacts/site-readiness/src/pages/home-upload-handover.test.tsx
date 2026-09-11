@@ -741,8 +741,8 @@ describe("an outcome that settles while the tab belongs to somebody else", () =>
 
     // UNMOUNTED BETWEEN THE SETTLE AND THE RETURN, which is what makes this
     // about the store rather than about the hook. With the screen mounted the
-    // statement below resolves off `upload.state`, and it is green with the
-    // record already swept.
+    // statement below resolves off `upload.state`, which would be green
+    // whether or not the store had kept anything.
     rerenderWithClient(<div />);
     request.uploadComplete();
     request.failTransport();
@@ -782,5 +782,96 @@ describe("the report-ready announcement on a tab that changed hands", () => {
 
     expect(screen.queryByText(/report ready/i)).toBeNull();
     expect(screen.queryByText(/top of the reports list/i)).toBeNull();
+  });
+});
+
+describe("what the newcomer is told about a walkthrough they stopped", () => {
+  it("does not call somebody else's video theirs", async () => {
+    // Stop is deliberately offered to whoever is holding the phone, so the
+    // press earns its own answer and the settled statement renders unfenced.
+    // The sentence it rendered claimed the video: two elements above, the
+    // dropzone was telling the same person the video is somebody else's.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    const request = await firstRequest(xhr);
+    request.uploadProgress(3000, 10000);
+
+    await handOverTo(queryClient, OTHER_USER);
+    await user.click(screen.getByRole("button", { name: /stop upload/i }));
+
+    expect(screen.getByTestId("foreign-video")).toBeTruthy();
+    const stopped = await screen.findByTestId("upload-stopped");
+    expect(stopped.textContent).not.toMatch(/your video/i);
+    expect(
+      document.querySelector('[aria-live="polite"]'),
+    ).not.toHaveTextContent(/your video/i);
+  });
+});
+
+describe("Try again, on a screen whose jobsite the next person replaced", () => {
+  it("says why it cannot send rather than doing nothing", async () => {
+    // The jobsite is hidden from whoever did not pick it, so the person who
+    // comes back to their own failure panel has a Try again over no jobsite.
+    // A control that answers a press with silence is the defect this screen
+    // guards against everywhere else it offers one.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+
+    await startUpload(user);
+    (await firstRequest(xhr)).failTransport();
+    await screen.findByRole("button", { name: /try again/i });
+
+    await handOverTo(queryClient, OTHER_USER);
+    const picker = document.querySelector("#project-picker");
+    if (!picker) throw new Error("no project picker rendered");
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: /Hillside/i }));
+
+    await handOverTo(queryClient, TEST_USER);
+    await user.click(await screen.findByRole("button", { name: /try again/i }));
+
+    expect(generateButton()).toHaveFocus();
+    expect(generateButton()).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText(/pick a project/i)).toBeTruthy();
+  });
+});
+
+describe("the report-ready announcement, for whoever the job belongs to", () => {
+  it("is still made to the newcomer about their own job", async () => {
+    // THE POSITIVE CONTROL for the reset above, and it has to be the NEWCOMER's
+    // own job: a reset that fires but never advances what it tracks takes the
+    // early return on every render from then on, so the person now holding the
+    // phone is never told their own report is ready and every absence assertion
+    // in this file still passes.
+    jobsByPerson = {
+      [TEST_USER.id]: [queuedJob(11, "Perry's - Cypress Wood")],
+      [OTHER_USER.id]: [queuedJob(12, "Hillside Steel")],
+    };
+    stubAll();
+    stubXhr();
+    const { queryClient } = renderSignedIn(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+
+    expect(await screen.findByText("Perry's - Cypress Wood")).toBeTruthy();
+    await handOverTo(queryClient, OTHER_USER);
+    expect(await screen.findByText("Hillside Steel")).toBeTruthy();
+
+    jobsByPerson[OTHER_USER.id] = [];
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["/api/jobs"] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(await screen.findByText(/report ready/i)).toBeTruthy();
   });
 });

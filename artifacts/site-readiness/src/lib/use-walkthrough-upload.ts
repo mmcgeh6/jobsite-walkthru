@@ -311,8 +311,8 @@ function measured(metrics: UploadMetrics) {
  * `confirmed !== null` is load-bearing and a bare inequality is wrong. A 401
  * sets the tab's person to null before the next one signs in, which is the
  * sign out window, and firing there would silence the outcome of an upload the
- * person who started it is still watching. `noteSessionConfirmed` records the
- * same trap from the other direction.
+ * person who started it is still watching. `noteSessionEnded` in `auth.tsx` is
+ * where that null is written.
  */
 function handedOver(owner: UploadOwner): boolean {
   const confirmed = confirmedTabUser();
@@ -541,7 +541,7 @@ export function useWalkthroughUpload(options: {
         // somebody changed their mind. It is why the count is a floor.
         if (attempt !== attemptRef.current) return;
         setState({ status: "stopped" });
-        setAnnouncement("Upload stopped. Your video is still attached.");
+        setAnnouncement("Upload stopped. The video is still attached.");
         return;
       }
       const failure = classify(error, metrics.bodyFullySent);
@@ -647,7 +647,10 @@ export function useWalkthroughUpload(options: {
     // ordering is the contract: say what happened, then stop listening, then
     // abort.
     setState({ status: "stopped" });
-    setAnnouncement("Upload stopped. Your video is still attached.");
+    // NOT "your video". Stop is offered to whoever is holding the phone, so a
+    // handover reaches this sentence with the video belonging to the person
+    // before them, and the dropzone is telling them so at the same moment.
+    setAnnouncement("Upload stopped. The video is still attached.");
     attemptRef.current += 1;
     controllerRef.current?.abort();
   }, []);

@@ -384,7 +384,7 @@ describe("Stop, once the whole body has gone", () => {
 
     expect(result.current.state.status).toBe("stopped");
     expect(result.current.announcement).toBe(
-      "Upload stopped. Your video is still attached.",
+      "Upload stopped. The video is still attached.",
     );
     expect(req.aborted).toBe(true);
   });

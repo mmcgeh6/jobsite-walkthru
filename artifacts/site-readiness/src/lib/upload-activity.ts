@@ -289,7 +289,12 @@ export function acknowledgeUploadOutcome(): void {
  * See the memo for the open question of whether sign out should abort.
  */
 export function clearUploadActivity(): void {
-  receiptDoubtOwners = NO_DOUBT;
+  // THE DOUBT IS NOT TOUCHED, and it was. A sign out is not an answer from the
+  // server, and on a shared phone the person signing out is often not the one
+  // owed an answer, so this cleared a warning that belonged to somebody who was
+  // not even here. What made it look safe is that the doubt used to be a single
+  // slot swept on every handover; now it is per owner and read through an owner
+  // filter, so the next person is already told nothing.
   publish(IDLE);
 }
 
@@ -330,6 +335,11 @@ export function getReceiptDoubtOwners(): ReadonlySet<number> {
  * What protects the next person instead is the owner filter on the two hooks
  * below. A record belonging to somebody else reads as nothing at all, which is
  * the same guarantee without destroying the answer its owner is owed.
+ *
+ * ONE SLOT STILL, so an unread outcome survives the handover and no longer than
+ * the next walkthrough sent from this tab, which replaces it. The doubt is the
+ * half that had to outlive that, and it does: it is a set keyed by owner and
+ * nothing but the server's own answer takes an entry out of it.
  * `UploadLifecycle` reads unfiltered on purpose: the unload prompt and the wake
  * lock follow the transfer, whoever it belongs to.
  */

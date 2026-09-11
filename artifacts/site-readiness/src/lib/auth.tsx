@@ -738,10 +738,11 @@ export function useCurrentUser() {
  * with two different sources, that window let a block read as satisfied while
  * the request went out under somebody else.
  *
- * ONE DERIVATION, which is why this is a hook rather than a line each screen
- * writes for itself. The uploads list is cached under this id, and two readers
- * deriving it differently would mean two cache entries for one list and twice
- * the poll rate against it.
+ * ONE DERIVATION FOR THE CACHED LIST, which is why the screens share a hook
+ * rather than each deriving it. The uploads list is cached under this id, and
+ * two readers deriving it differently would mean two cache entries for one list
+ * and twice the poll rate against it. A tap-time read is a separate question
+ * and is written out at the press, because a hook cannot be called there.
  */
 export function useViewerId(): number | null {
   const currentUser = useCurrentUser();

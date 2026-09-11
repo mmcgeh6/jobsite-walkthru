@@ -5,9 +5,9 @@ import { refreshReportJobs, reportJobsQueryKey } from "./report-jobs";
 
 describe("the Uploads cache key", () => {
   it("sits under the base key, so a prefix invalidation still reaches it", () => {
-    // Four other call sites invalidate the base key and expect to reach this
-    // list. Prefix matching is what carries them, and it only works while the
-    // person is appended to the generated key rather than replacing it.
+    // Other call sites invalidate the base key and expect to reach this list.
+    // Prefix matching is what carries them, and it only works while the person
+    // is appended to the generated key rather than replacing it.
     const base = getListReportJobsQueryKey();
     expect(reportJobsQueryKey(3).slice(0, base.length)).toEqual([...base]);
   });

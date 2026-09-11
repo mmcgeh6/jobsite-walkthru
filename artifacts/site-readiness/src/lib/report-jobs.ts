@@ -9,7 +9,7 @@ import { getListReportJobsQueryKey } from "@workspace/api-client-react";
  * tab had held. On a shared jobsite phone the next person to sign in was
  * painted the previous one's uploads until the first poll came back.
  *
- * THE PERSON IS APPENDED, never substituted. Four call sites invalidate the
+ * THE PERSON IS APPENDED, never substituted. Other call sites invalidate the
  * generated key and reach this list by prefix; replacing the key would leave
  * every one of them silently reaching nothing.
  */
