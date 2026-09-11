@@ -270,8 +270,11 @@ class RetryRaceLost extends Error {}
 // this path, since it renders no control and a terminal row cannot change
 // under it; the only caller left is a bundle cached before the deploy, and
 // this route's 409 is rendered by exactly one fixed pair of sentences saying
-// the video is no longer stored. That press behaves as it did before this
-// field existed, and the runner's own sentence survives it.
+// the video is no longer stored, so the refusal would buy a new false
+// explanation in the only window it can fire. Without it that press behaves as
+// it did before this field existed. It does not preserve the runner's
+// sentence: a successful retry replaces the row and the new one carries no
+// error, which is what a retry has always meant here.
 //
 // Retention now deletes a refused walkthrough on its next pass, so this window
 // also closes on its own: once the file is gone the read below finds nothing

@@ -10,6 +10,7 @@ import {
 import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECK_VIOLATION } from "./pg-error";
 import { isRefusedWalkthroughMessage } from "./refused-walkthrough";
+import type { FailedVideoRow } from "./failed-video-retention";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -1944,9 +1945,17 @@ describe("the orphaned video sweep", () => {
     selectResults = [
       [],
       [
-        { videoPath: newest, failedAt: new Date("2026-08-29T11:00:00Z") },
-        { videoPath: oldest, failedAt: new Date("2026-08-29T09:00:00Z") },
-      ],
+        {
+          videoPath: newest,
+          failedAt: new Date("2026-08-29T11:00:00Z"),
+          error: null,
+        },
+        {
+          videoPath: oldest,
+          failedAt: new Date("2026-08-29T09:00:00Z"),
+          error: null,
+        },
+      ] satisfies FailedVideoRow[],
     ];
 
     // A CONTROL, and without it this test passes with the sweep's unlink loop

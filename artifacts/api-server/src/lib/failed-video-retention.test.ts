@@ -680,9 +680,16 @@ describe("enforceFailedVideoRetention", () => {
    * `removedRefused` are equal and a counter that ignores `refused` entirely
    * survives. So does a budget line that reports the total instead of its own
    * share, which is the false attribution the split exists to remove.
+   *
+   * THE TWO COUNTS ARE UNEQUAL, two against one, and that is not spare
+   * fixture. With one of each, a budget line reporting `removedRefused` is
+   * arithmetically identical to one reporting the budget's own share, so it
+   * would say zero budget removals for a pure eviction and nothing here would
+   * notice. Measured.
    */
   it("counts and reports the two kinds of removal separately", async () => {
     const refused = video("mixed-refused.mov", 400);
+    const newest = video("mixed-newest.mov", 400);
     const newer = video("mixed-newer.mov", 400);
     const older = video("mixed-older.mov", 400);
     const warn = vi.fn();
@@ -694,26 +701,32 @@ describe("enforceFailedVideoRetention", () => {
           failedAt: at("2026-08-29T12:00:00Z"),
           error: REFUSED_WALKTHROUGH,
         },
-        { videoPath: newer, failedAt: at("2026-08-29T11:00:00Z"), error: null },
-        { videoPath: older, failedAt: at("2026-08-29T10:00:00Z"), error: null },
+        {
+          videoPath: newest,
+          failedAt: at("2026-08-29T11:00:00Z"),
+          error: null,
+        },
+        { videoPath: newer, failedAt: at("2026-08-29T10:00:00Z"), error: null },
+        { videoPath: older, failedAt: at("2026-08-29T09:00:00Z"), error: null },
       ],
-      // A budget of 400: one retryable file fits, the second is evicted for
+      // A budget of 400: one retryable file fits, the other two are evicted for
       // space, and the refused one goes by the rule rather than the arithmetic.
-      freeBytes: async () => DISK_LOW_BYTES - 800,
+      freeBytes: async () => DISK_LOW_BYTES - 1200,
       log: { warn, info: vi.fn() },
     });
 
-    expect(outcome.removed).toBe(2);
+    expect(outcome.removed).toBe(3);
     expect(outcome.removedRefused).toBe(1);
     expect(fs.existsSync(refused)).toBe(false);
-    expect(fs.existsSync(newer)).toBe(true);
+    expect(fs.existsSync(newest)).toBe(true);
+    expect(fs.existsSync(newer)).toBe(false);
     expect(fs.existsSync(older)).toBe(false);
     expect(warn).toHaveBeenCalledWith(
       expect.objectContaining({ removedRefused: 1 }),
       expect.stringContaining("cannot be retried"),
     );
     expect(warn).toHaveBeenCalledWith(
-      expect.objectContaining({ removedForBudget: 1 }),
+      expect.objectContaining({ removedForBudget: 2 }),
       expect.stringContaining("past the retention budget"),
     );
   });
