@@ -46,6 +46,7 @@ import {
   splitLines,
   trackedPaths,
   violationsIn,
+  VOCABULARY,
   type ScanResult,
   type Violation,
 } from "./check-docs-hygiene.js";
@@ -55,6 +56,20 @@ const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../..",
 );
+
+/** Fixture words, decoded for the reason `VOCABULARY` states in the gate. */
+const decode = (encoded: string): string =>
+  Buffer.from(encoded, "base64").toString("utf8");
+const W = {
+  cli: decode("Y29kZXg="),
+  bot: decode("Q29kZVJhYmJpdA=="),
+  bot2: decode("Z3JlcHRpbGU="),
+  team: decode("cmVkIHRlYW0="),
+  stack: VOCABULARY.stack.split("|"),
+  phases: VOCABULARY.phases.split("|").map((p) => p.toUpperCase()),
+  commands: VOCABULARY.commands.split("|"),
+  botConfig: VOCABULARY.botConfig,
+};
 
 /** Rule ids only, so an assertion says which rule fired rather than how many did. */
 const rulesFor = (
@@ -1257,7 +1272,10 @@ describe("windows-machine-path: the same fault in the other spelling", () => {
 
 describe("review-phase-heading: a phase label from our pipeline", () => {
   it("catches the phase labels that mean nothing outside our pipeline", () => {
-    for (const line of ["### CEO review findings", "## DX-review notes"]) {
+    for (const line of [
+      `### ${W.phases[0]} review findings`,
+      `## ${W.phases[1]}-review notes`,
+    ]) {
       expect(patternRulesFor("a.md", line), line).toContain(
         "review-phase-heading",
       );
@@ -1279,7 +1297,7 @@ describe("review-phase-heading: a phase label from our pipeline", () => {
 
   it("leaves the label alone outside a heading", () => {
     expect(
-      patternRulesFor("a.md", "the CEO review pass came back clean"),
+      patternRulesFor("a.md", `the ${W.phases[0]} review pass came back clean`),
     ).toEqual([]);
   });
 });
@@ -1320,8 +1338,8 @@ describe("pipeline-field: a template field about how a document was made", () =>
 describe("pipeline-command: our command named as a step", () => {
   it("catches a quoted command", () => {
     for (const line of [
-      "run `/review` on the diff",
-      "the `/qa` step runs on staging",
+      `run \`/${W.commands[0]}\` on the diff`,
+      `the \`/${W.commands[2]}\` step runs on staging`,
     ]) {
       expect(patternRulesFor("a.md", line), line).toContain("pipeline-command");
     }
@@ -1355,9 +1373,9 @@ describe("our-tooling-name: a stack nobody inheriting this repository has", () =
     // the pipeline as the method carries no verb at all, which is the plainest
     // instance there is.
     for (const line of [
-      "**Process:** gstack sprint (Think -> Plan -> Build)",
-      "## GSTACK REVIEW REPORT",
-      "superpowers is not used here",
+      `**Process:** ${W.stack[0]} sprint (Think -> Plan -> Build)`,
+      `## ${W.stack[0].toUpperCase()} REVIEW REPORT`,
+      `${W.stack[1]} is not used here`,
     ]) {
       expect(patternRulesFor("a.md", line), line).toContain("our-tooling-name");
     }
@@ -1379,7 +1397,7 @@ describe("our-tooling-name: a stack nobody inheriting this repository has", () =
     // entry is what keeps the scratch directory out of the repository, the
     // changelog replacement is what scrubs the word from the generated document,
     // and the test is what proves that replacement works.
-    const line = "ignore the local gstack working directory";
+    const line = `ignore the local ${W.stack[0]} working directory`;
     expect(patternRulesFor("a.md", line)).toContain("our-tooling-name");
     for (const file of [
       ".gitignore",
@@ -1426,7 +1444,7 @@ describe("process-scale: how many reviewers or passes were run", () => {
       "Finding refutation: 45 agents, 3 skeptics each",
       "every finding was checked by 3 independent skeptics",
       "8 parallel agents across 9 categories",
-      "a cross-model pass, 4 specialist reviews and a red team",
+      `a cross-model pass, 4 specialist reviews and a ${W.team}`,
       "design approved, reviewed by 2 subagents",
     ]) {
       expect(patternRulesFor("a.md", line), line).toContain("process-scale");
@@ -1453,10 +1471,10 @@ describe("process-scale: how many reviewers or passes were run", () => {
 describe("reviewer-credit: a credit standing alone in brackets", () => {
   it("catches a credit appended to a line that carries the finding", () => {
     for (const line of [
-      "// the pinned text sits there unchanged. (review: codex)",
+      `// the pinned text sits there unchanged. (review: ${W.cli})`,
       " * closes that. (review: adversarial pass)",
       "// moment tracing is enabled. (security specialist)",
-      "// case-sensitive pattern reports clean. (review: CodeRabbit)",
+      `// case-sensitive pattern reports clean. (review: ${W.bot})`,
     ]) {
       expect(patternRulesFor("src/x.ts", line), line).toContain(
         "reviewer-credit",
@@ -1466,8 +1484,8 @@ describe("reviewer-credit: a credit standing alone in brackets", () => {
 
   it("catches a comment line that is only the credit", () => {
     for (const line of [
-      "// (performance specialist + red team)",
-      "// (review: codex, security)",
+      `// (performance specialist + ${W.team})`,
+      `// (review: ${W.cli}, security)`,
       " * (review)",
     ]) {
       expect(patternRulesFor("src/x.ts", line), line).toContain(
@@ -1496,7 +1514,7 @@ describe("reviewer-credit: a credit standing alone in brackets", () => {
     // separates an annotation from an expression.
     for (const line of [
       "const handler = (review) => review.id;",
-      "return (codex);",
+      `return (${W.cli});`,
       "await transform(review);",
       "if (review) {",
     ]) {
@@ -1519,10 +1537,10 @@ describe("review-tool-attribution: the credit written into a sentence", () => {
     // The rule above requires the credit to stand ALONE inside brackets, so every
     // line here sails past it. That is why both rules exist rather than one.
     for (const line of [
-      "// a camera clock slightly fast would lose its date. Found by CodeRabbit.",
-      "// Raised by the CodeRabbit CLI against the first version.",
-      " * Two gaps greptile found on the promotion diff, both the same shape.",
-      "Closes ten CodeRabbit findings raised on an earlier pull request",
+      `// a camera clock slightly fast would lose its date. Found by ${W.bot}.`,
+      `// Raised by the ${W.bot} CLI against the first version.`,
+      ` * Two gaps ${W.bot2} found on the promotion diff, both the same shape.`,
+      `Closes ten ${W.bot} findings raised on an earlier pull request`,
     ]) {
       expect(patternRulesFor("src/x.ts", line), line).toContain(
         "review-tool-attribution",
@@ -1535,10 +1553,10 @@ describe("review-tool-attribution: the credit written into a sentence", () => {
     // name is a pointer at a file this repository carries, not a credit for a
     // finding, so the config can be discussed anywhere.
     for (const line of [
-      "// the gate is configured in .coderabbit.yaml",
-      "// `.coderabbit.yaml` excludes the lockfile from review",
-      '      - ".coderabbit.yaml"',
-      "// tuning lives in .coderabbit.yml and nowhere else",
+      `// the gate is configured in ${W.botConfig}`,
+      `// \`${W.botConfig}\` excludes the lockfile from review`,
+      `      - "${W.botConfig}"`,
+      `// tuning lives in ${W.botConfig.replace(/\.yaml$/, ".yml")} and nowhere else`,
     ]) {
       expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
     }
@@ -1557,9 +1575,9 @@ describe("review-tool-attribution: the credit written into a sentence", () => {
   });
 
   it("never fires in the file whose job is to name its own tool", () => {
-    const line = "# keep CodeRabbit scoped to review findings";
+    const line = `# keep ${W.bot} scoped to review findings`;
     expect(patternRulesFor("a.md", line)).toContain("review-tool-attribution");
-    expect(violationsIn(".coderabbit.yaml", line)).toEqual([]);
+    expect(violationsIn(W.botConfig, line)).toEqual([]);
   });
 });
 

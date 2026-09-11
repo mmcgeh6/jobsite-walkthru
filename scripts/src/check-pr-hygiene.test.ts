@@ -22,7 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-import { clamp } from "./check-docs-hygiene.js";
+import { clamp, VOCABULARY } from "./check-docs-hygiene.js";
 import {
   BRANCH_RULES,
   PROSE_ONLY_RULES,
@@ -30,6 +30,9 @@ import {
   scanProse,
   type SurfaceRule,
 } from "./check-pr-hygiene.js";
+
+const commands = VOCABULARY.commands.split("|");
+const stack = VOCABULARY.stack.split("|");
 
 const SCRIPT = fileURLToPath(new URL("./check-pr-hygiene.ts", import.meta.url));
 const TSX = path.resolve(path.dirname(SCRIPT), "../node_modules/.bin/tsx");
@@ -114,9 +117,9 @@ describe("branch rules", () => {
 describe("prose-only rules", () => {
   it("catches a bare pipeline command", () => {
     for (const bad of [
-      "Ran /review, 8 findings",
-      "then /qa on staging",
-      "/codex on the diff",
+      `Ran /${commands[0]}, 8 findings`,
+      `then /${commands[2]} on staging`,
+      `/${commands[1]} on the diff`,
     ]) {
       expect(fires(PROSE_ONLY_RULES, bad), bad).toBe(true);
     }
@@ -152,7 +155,7 @@ describe("it reuses the shipped rule table", () => {
     // doc-only rules would silently stop applying to all three surfaces.
     const found = scanProse(
       "pull request body",
-      "## GSTACK REVIEW REPORT\nSized at 8 SP.",
+      `## ${stack[0].toUpperCase()} REVIEW REPORT\nSized at 8 SP.`,
     );
     const rules = found.map((f) => f.rule);
     expect(rules).toContain("review-report-heading");

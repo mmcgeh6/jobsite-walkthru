@@ -45,7 +45,7 @@
 
 import { execFileSync } from "node:child_process";
 
-import { clamp, violationsIn } from "./check-docs-hygiene.js";
+import { clamp, violationsIn, VOCABULARY } from "./check-docs-hygiene.js";
 import { isMainModule } from "./is-main-module.js";
 
 const EXIT_CLEAN = 0;
@@ -110,8 +110,10 @@ export const BRANCH_RULES: readonly SurfaceRule[] = [
 export const PROSE_ONLY_RULES: readonly SurfaceRule[] = [
   {
     id: "pipeline-command-in-prose",
-    pattern:
-      /(?<=^|\s)\/(?:review|codex|qa|autoplan|learn|ship|card-estimate|office-hours|investigate)\b(?![\w/-])/i,
+    pattern: new RegExp(
+      String.raw`(?<=^|\s)\/(?:${VOCABULARY.commands})\b(?![\w/-])`,
+      "i",
+    ),
     message:
       "a command from our authoring pipeline. Say what was checked and what it found; " +
       "the pull request page keeps this body for good.",
