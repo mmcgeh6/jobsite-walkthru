@@ -2,6 +2,26 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.29.0 changes no shape and no status code. It corrects what
+  # dismissReportJob SAYS it does.
+  #
+  # Dismissing a failed job used to delete its row. It now stamps the row as
+  # dismissed and releases the idempotency key, because the row is the only
+  # thing in the product that names the walkthrough file on disk, and a
+  # walkthrough the analysis provider refused is held for seven days so a wrong
+  # refusal can still be looked at. Deleting the row handed that file to the
+  # orphan sweep within the hour.
+  #
+  # It is a description-only bump, and it is a bump rather than an edit because
+  # orval stamps the description into both generated packages: leaving the old
+  # text there tells every reader of the client that the row is gone.
+  #
+  # The 0.10.0 note below says dismissReportJob "takes no guard, because there
+  # is nothing to say and nothing to race". The first half still holds, 204 with
+  # no body. The second no longer does: the predicate carries
+  # `dismissed_at IS NULL`, which is what serialises a dismissal against a
+  # concurrent retry and what makes a second press a 404 rather than a restamp.
+  #
   # 0.28.0 adds a REQUIRED ReportJob.needs_new_recording.
   #
   # It says the stored failure already prescribes the recovery, so the client
@@ -467,7 +487,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.28.0
+  version: 0.29.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -954,9 +974,14 @@ paths:
       tags: [jobs]
       summary: Clear a failed job off the caller's home page
       description: >
-        Only a failed job, and only the caller's own. Deleting a queued or
-        running job would leave the runner writing to a row that no longer
-        exists and orphan the video file it is reading.
+        Only a failed job, and only the caller's own. Dismissing a queued or
+        running job would leave the runner writing to a row it is about to
+        change under itself. The row is kept rather than deleted, because it is
+        the only thing that names the walkthrough file, which is held for seven
+        days when the analysis provider refused it; the job stops being
+        returned by either read and its idempotency key is released, so the
+        same walkthrough can be sent again. A job already dismissed answers
+        404.
       parameters:
         - name: jobId
           in: path
@@ -975,7 +1000,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          description: No such failed job for this caller
+          description: No such failed job for this caller, or it is already dismissed
           content:
             application/json:
               schema:

@@ -1593,16 +1593,20 @@ vendored fork whose comments a re-vendor deletes, the assertion in
 
 `report_jobs` carries `UNIQUE (created_by, idempotency_key)`, and that
 constraint is the whole guarantee behind "sending the same walkthrough twice
-does not queue a second report". The row it lives on is not permanent:
+does not queue a second report". The pair it lives on is not permanent:
 
-- `DELETE /api/jobs/:jobId` dismisses a **failed** row.
+- `DELETE /api/jobs/:jobId` dismisses a **failed** row. It is a soft delete: the
+  row stays and the key is set to NULL, and NULLs are distinct under a unique
+  constraint, so the pair is freed without the row going anywhere. The row has
+  to stay, because it is the only thing that names the walkthrough on disk and
+  a refused one is held for seven days.
 - `POST /api/jobs/:jobId/retry` inserts a replacement and **deletes** the row it
   replaces. The replacement deliberately inherits no key, because a retry is a
   new submission rather than a replay of the lost one.
 - Deleting a **report** cascades through `report_jobs.report_id`.
 
-So the fence covers a submission for as long as its job row exists, and every
-one of those three is a deliberate act meaning "run this again". That is the
+So the fence covers a submission for as long as its job row still carries the
+key, and every one of those three is a deliberate act meaning "run this again". That is the
 accepted shape rather than an oversight, and it is why the confirm step on the
 uncertain-receipt panel stays, and why its copy says the resend will not create
 a second report **for the same jobsite** rather than making an absolute claim.

@@ -29,6 +29,11 @@ let queryResults: unknown[][] = [];
 let queryIndex = 0;
 const conditions: string[] = [];
 let deleteReturns: unknown[] = [];
+// The SET of every UPDATE, in order, and what its RETURNING answered. Dismissal
+// stamps a row rather than removing it, so the columns it writes are the whole
+// of it and a fake that executes no SQL cannot show them any other way.
+const updates: Record<string, unknown>[] = [];
+let updateReturns: unknown[] = [];
 // Every `.for(...)` the router asked for. The row lock is the whole of the
 // retry's concurrency argument and is invisible to a fake that executes no SQL,
 // so the request for it is recorded and asserted instead.
@@ -105,6 +110,7 @@ function describeCondition(node: unknown): string {
   return "";
 }
 
+let resetPendingStatements = () => {};
 vi.mock("@workspace/db", () => {
   const reportJobsTable = fakeTable("report_jobs", [
     "id",
@@ -114,6 +120,13 @@ vi.mock("@workspace/db", () => {
     "projectId",
     "createdAt",
     "videoPath",
+    // BOTH OF THESE ARE LOAD-BEARING IN THE TEST, not just in the route.
+    // `describeCondition` answers "" for an undefined column, so an
+    // `isNull(reportJobsTable.dismissedAt)` against a table that does not
+    // declare it renders as " is null" with NO column name, and an assertion
+    // looking for the predicate passes with it placed on the wrong column.
+    "dismissedAt",
+    "idempotencyKey",
   ]);
   const projectsTable = fakeTable("projects", ["id", "name"]);
 
@@ -131,6 +144,15 @@ vi.mock("@workspace/db", () => {
   };
   c.delete = () => {
     operations.push("delete");
+    return c;
+  };
+  c.update = () => {
+    updatePending = true;
+    operations.push("update");
+    return c;
+  };
+  c.set = (values: unknown) => {
+    updates.push(values as Record<string, unknown>);
     return c;
   };
   c.where = (cond: unknown) => {
@@ -151,6 +173,16 @@ vi.mock("@workspace/db", () => {
   // queue could not express "the insert landed and the delete matched nothing",
   // which is the case that proves the delete reads its own match count.
   let insertPending = false;
+  let updatePending = false;
+  // RESET BETWEEN TESTS. Both flags are cleared only by `returning()`, so a
+  // statement that throws before it reaches one leaves its flag set and the
+  // NEXT test's `returning()` answers from the wrong queue. Nothing triggers it
+  // today because no test makes a statement throw, which is exactly the state
+  // in which the trap is invisible.
+  resetPendingStatements = () => {
+    insertPending = false;
+    updatePending = false;
+  };
   c.insert = () => {
     insertPending = true;
     operations.push("insert");
@@ -165,6 +197,10 @@ vi.mock("@workspace/db", () => {
     if (insertPending) {
       insertPending = false;
       return Promise.resolve(insertReturns);
+    }
+    if (updatePending) {
+      updatePending = false;
+      return Promise.resolve(updateReturns);
     }
     return Promise.resolve(deleteReturns);
   };
@@ -211,6 +247,7 @@ vi.mock("@workspace/db", () => {
     db: {
       select: (...args: unknown[]) => c.select(...args),
       delete: (...args: unknown[]) => c.delete(...args),
+      update: (...args: unknown[]) => c.update(...args),
       transaction,
     },
     reportJobsTable,
@@ -302,6 +339,8 @@ beforeEach(() => {
   queryIndex = 0;
   conditions.length = 0;
   deleteReturns = [];
+  updates.length = 0;
+  updateReturns = [];
   rowLocks.length = 0;
   fsCalls.length = 0;
   operations.length = 0;
@@ -309,6 +348,7 @@ beforeEach(() => {
   insertReturns = [];
   insertThrows = null;
   commitThrows = null;
+  resetPendingStatements();
   lastTransactionCommitted = null;
   kickJobRunner.mockClear();
   fs.rmSync(VIDEOS_DIR, { recursive: true, force: true });
@@ -349,6 +389,20 @@ describe("GET /", () => {
     expect(conditions.join("|")).toContain("report_jobs.createdBy");
   });
 
+  /**
+   * THE DISMISSAL IS WHAT TAKES IT OFF THIS LIST, and that used to be a side
+   * effect of the row being deleted. The row survives now so retention still
+   * knows which walkthrough it names, so the hiding has to be asked for.
+   * Without this predicate Dismiss does nothing a project manager can see.
+   */
+  it("leaves out a job the PM has dismissed", async () => {
+    queryResults = [[jobRow()]];
+
+    await request(app).get("/");
+
+    expect(conditions.join("|")).toContain("report_jobs.dismissedAt is null");
+  });
+
   it("names the project a job will create, when it has not been created yet", async () => {
     // A job for a brand new project has no project row to join to until it
     // succeeds. Without the fallback the PM sees a blank row and cannot tell two
@@ -375,6 +429,19 @@ describe("GET /", () => {
 });
 
 describe("GET /:jobId", () => {
+  /**
+   * This route answers for ANY status, including succeeded, so it is the one
+   * place a dismissed job could still be reported to the tab that was polling
+   * it. A dismissed job is gone as far as its owner is concerned.
+   */
+  it("404s a job the PM has dismissed", async () => {
+    queryResults = [[jobRow()]];
+
+    await request(app).get("/5");
+
+    expect(conditions.join("|")).toContain("report_jobs.dismissedAt is null");
+  });
+
   it("scopes the lookup to the calling PM", async () => {
     queryResults = [[jobRow()]];
 
@@ -422,8 +489,8 @@ describe("GET /:jobId", () => {
 });
 
 describe("DELETE /:jobId", () => {
-  it("only ever deletes a failed job belonging to the caller", async () => {
-    deleteReturns = [{ id: 5 }];
+  it("only ever dismisses a failed job belonging to the caller", async () => {
+    updateReturns = [{ id: 5 }];
 
     const res = await request(app).delete("/5");
 
@@ -431,18 +498,110 @@ describe("DELETE /:jobId", () => {
     const all = conditions.join("|");
     expect(all).toContain("report_jobs.id");
     expect(all).toContain("report_jobs.createdBy");
-    // The status guard is the important one: deleting a queued or running job
-    // leaves the runner writing to a row that no longer exists and orphans the
-    // video it is reading from.
+    // The status guard is the important one: dismissing a queued or running job
+    // leaves the runner writing to a row it is about to change under itself.
     expect(all).toContain("report_jobs.status");
   });
 
+  /**
+   * THE ROW SURVIVES THE DISMISSAL, and this is the whole of the fix.
+   *
+   * The job row is the only thing in the product that names the walkthrough
+   * file on disk. Retention reads `status = 'failed'` rows to decide what to
+   * keep, and the video sweep deletes every file that keep set does not name,
+   * one hour after its mtime. So removing the row does not merely hide the
+   * failure, it hands a walkthrough the hold is supposed to keep for seven days
+   * to a sweep that takes it within the hour.
+   *
+   * Asserting the ABSENCE of the delete rather than just the presence of the
+   * update, because a version that stamped the row and then removed it anyway
+   * would satisfy every other assertion here.
+   */
+  it("stamps the row rather than removing the only thing that names the walkthrough", async () => {
+    updateReturns = [{ id: 5 }];
+
+    const res = await request(app).delete("/5");
+
+    expect(res.status).toBe(204);
+    expect(operations).toContain("update");
+    expect(operations).not.toContain("delete");
+    expect(updates).toHaveLength(1);
+    expect(updates[0].dismissedAt).toBeInstanceOf(Date);
+    // Named, because an `isNull` on a column the fake does not declare renders
+    // with no column name at all and would satisfy a looser assertion.
+    expect(conditions.join("|")).toContain("report_jobs.dismissedAt");
+  });
+
+  /**
+   * IT MUST NOT TOUCH `updated_at`, and this is the assertion that would have
+   * caught the worst version of this change.
+   *
+   * Retention reads `updated_at` as the FAILURE time: it is what
+   * `selectHeldRefusedVideos` measures the seven day window from, and what
+   * `selectRetainedVideos` ranks eviction by. Every other UPDATE in this
+   * repository carries `updatedAt: new Date()` as a matter of convention, so
+   * writing it here is the natural thing to do and it would restart the exact
+   * hold this route was changed to preserve, while promoting the row to the top
+   * of the eviction order. A dismissal is not a failure and does not re-date
+   * one.
+   */
+  it("does not re-date the failure it is clearing", async () => {
+    updateReturns = [{ id: 5 }];
+
+    await request(app).delete("/5");
+
+    expect(updates[0]).not.toHaveProperty("updatedAt");
+    expect(Object.keys(updates[0]).sort()).toEqual([
+      "dismissedAt",
+      "idempotencyKey",
+    ]);
+  });
+
+  /**
+   * AND IT RELEASES THE FENCE, which removing the row used to do for free.
+   *
+   * `report_jobs_owner_idempotency_key` is what turns a resend into a conflict
+   * instead of a second report. Keeping the row would keep that pair occupied,
+   * so a project manager who dismissed a failure and sent the same walkthrough
+   * again would get a 409 where they used to get an accepted upload. Postgres
+   * treats NULLs as distinct, so nulling the key releases the pair exactly the
+   * way deleting the row did.
+   */
+  it("releases the idempotency key it was holding", async () => {
+    updateReturns = [{ id: 5 }];
+
+    await request(app).delete("/5");
+
+    expect(updates[0].idempotencyKey).toBeNull();
+  });
+
   it("404s when nothing matched", async () => {
-    deleteReturns = [];
+    updateReturns = [];
 
     const res = await request(app).delete("/5");
 
     expect(res.status).toBe(404);
+  });
+
+  /**
+   * THE GUARD, BY ITS RENDERED PREDICATE RATHER THAN BY ITS COLUMN.
+   *
+   * `toContain("report_jobs.dismissedAt")` passes for `isNotNull` just as well,
+   * and that version 404s every FIRST press while restamping is the only thing
+   * it would allow. The whole string is what fixes the direction. The engine
+   * gate cannot cover this either: it runs its own hand written UPDATE, and its
+   * drift check reads the SET rather than the WHERE.
+   */
+  it("refuses a row that has already been dismissed", async () => {
+    updateReturns = [{ id: 5 }];
+    await request(app).delete("/5");
+    expect(conditions.join("|")).toContain("report_jobs.dismissedAt is null");
+
+    // Second press: the predicate matches nothing, so the row keeps the stamp
+    // it already has and the PM is told there is nothing there.
+    updateReturns = [];
+    const again = await request(app).delete("/5");
+    expect(again.status).toBe(404);
   });
 });
 
@@ -739,11 +898,17 @@ describe("POST /:jobId/retry", () => {
     // deleting the DELETE's WHERE outright, or rewriting it to match on
     // `created_by`, passed every assertion in this file while production issued
     // an unbounded `DELETE FROM report_jobs`.
+    // `dismissed_at IS NULL` appears on BOTH reads, and the one that counts is
+    // the second. The lock is what serialises this route against a concurrent
+    // dismissal, so a dismissal committing between the two reads is invisible
+    // unless the LOCKED predicate carries it; the retry would then insert a
+    // replacement over a walkthrough the PM has just cleared, and the delete
+    // two lines below would take the dismissed row, and its hold, with it.
     expect(operations).toEqual([
       "select",
-      "where((report_jobs.id = 5 and report_jobs.createdBy = 3 and report_jobs.status = failed))",
+      "where((report_jobs.id = 5 and report_jobs.createdBy = 3 and report_jobs.status = failed and report_jobs.dismissedAt is null))",
       "select",
-      "where((report_jobs.id = 5 and report_jobs.createdBy = 3 and report_jobs.status = failed))",
+      "where((report_jobs.id = 5 and report_jobs.createdBy = 3 and report_jobs.status = failed and report_jobs.dismissedAt is null))",
       "for(update)",
       "insert",
       "delete",

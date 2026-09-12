@@ -55,8 +55,10 @@ export function UploadFailurePanel({
   // they can see. So a resend after a correction really does create a second
   // job, correctly, and no server can tell that apart from a mistaken thumb.
   // The second tap is where the person does. It is also what covers the case
-  // where the key has been freed: dismissing the failed job, retrying it, or
-  // deleting its report all remove the row the fence lives on.
+  // where the key has been freed: retrying the failed job or deleting its
+  // report remove the row the fence lives on, and dismissing it nulls the key
+  // while keeping the row, so that retention can still see which walkthrough
+  // the row names. All three free the pair the fence is built on.
   //
   // What changed is what the two taps SAY. Copy written honestly when there was
   // no fence became false the moment there was one, and false in the expensive

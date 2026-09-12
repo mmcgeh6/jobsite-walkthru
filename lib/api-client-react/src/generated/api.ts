@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.28.0
+ * OpenAPI spec version: 0.29.0
  */
 import {
   useMutation,
@@ -993,7 +993,7 @@ export const getDismissReportJobUrl = (jobId: number,) => {
 }
 
 /**
- * Only a failed job, and only the caller's own. Deleting a queued or running job would leave the runner writing to a row that no longer exists and orphan the video file it is reading.
+ * Only a failed job, and only the caller's own. Dismissing a queued or running job would leave the runner writing to a row it is about to change under itself. The row is kept rather than deleted, because it is the only thing that names the walkthrough file, which is held for seven days when the analysis provider refused it; the job stops being returned by either read and its idempotency key is released, so the same walkthrough can be sent again. A job already dismissed answers 404.
 
  * @summary Clear a failed job off the caller's home page
  */
