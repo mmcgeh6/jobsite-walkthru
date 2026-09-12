@@ -15,7 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { RetryButton } from "@/components/retry-button";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
-import { isConflict } from "@/lib/api-errors";
+import { isConflict, isNotFound } from "@/lib/api-errors";
 import { useViewerId } from "@/lib/auth";
 import { reportJobsQueryKey } from "@/lib/report-jobs";
 import { useToast } from "@/hooks/use-toast";
@@ -116,7 +116,12 @@ export function JobStatusPanel() {
   // Retry with it, the instant that Retry is pressed.
   // Named showFailure rather than failed: a `failed` already exists further
   // down for a job whose UPLOAD failed, which is a different thing entirely.
-  const showFailure = isError || isRetryingAfterFailure(jobsQuery);
+  // AND NOTHING TO SHOW. A failure that arrives on a refetch leaves every row
+  // in hand, and replacing them with the red box costs the PM their whole
+  // uploads list for a request they did not make. The panel reaches that now
+  // that a failed dismiss refetches: offline, both fail, one after the other.
+  const showFailure =
+    (isError || isRetryingAfterFailure(jobsQuery)) && jobs.length === 0;
   const isLoading = jobsQuery.isLoading && !showFailure;
 
   const dismissMutation = useDismissReportJob();
@@ -256,12 +261,34 @@ export function JobStatusPanel() {
             queryKey: getListReportJobsQueryKey(),
           });
         },
-        onError: () => {
-          toast({
-            title: "Could not dismiss",
-            description: "Check your signal and try again.",
-            variant: "destructive",
+        /**
+         * INVALIDATED ON FAILURE TOO, and the 404 named without naming a cause.
+         *
+         * The removal predicate asks for the caller's own failed row that is
+         * not already dismissed, so a 404 has four ways to happen: a Retry
+         * replaced the row, a jobsite removal swept it, it belongs to somebody
+         * else, or this bundle is older than the list it read. Any sentence
+         * naming one of those is wrong for the other three, so the copy says
+         * only that the list this tap came from was behind. The refetch is
+         * what makes it true a moment later.
+         */
+        onError: (err) => {
+          queryClient.invalidateQueries({
+            queryKey: getListReportJobsQueryKey(),
           });
+          toast(
+            isNotFound(err)
+              ? {
+                  title: "Could not dismiss this upload",
+                  description: "Your uploads list was out of date.",
+                  variant: "destructive",
+                }
+              : {
+                  title: "Could not dismiss",
+                  description: "Check your signal and try again.",
+                  variant: "destructive",
+                },
+          );
         },
       },
     );

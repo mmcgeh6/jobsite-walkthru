@@ -362,3 +362,156 @@ describe("the Retry on a failed upload", () => {
     ).toBeInTheDocument();
   });
 });
+
+/**
+ * The per-row Dismiss, whose 404 is a normal outcome rather than a fault.
+ *
+ * A dismiss answers 404 whenever the row this panel is drawing is no longer
+ * the server's to remove, and the predicate behind it has four ways to miss:
+ * a Retry replaced the row, a jobsite removal swept it, the row belongs to
+ * somebody else, or this bundle is older than the list it is reading. So the
+ * message may not name a cause, and the panel has to go and look.
+ */
+describe("the Dismiss on a failed upload", () => {
+  const DISMISS_PERRY = "Dismiss the failed upload for Perry's - Katy";
+
+  /**
+   * A STATEFUL STUB, because the wording alone is half the acceptance.
+   *
+   * Returning the same list for ever would let a version that says the right
+   * sentence and never refetches stay green, and that version leaves the PM
+   * tapping a row the server removed minutes ago. The list answers [] once the
+   * DELETE has been seen, so the row can only leave if a second GET is made.
+   */
+  it("says the list was out of date on a 404, and drops the row", async () => {
+    let dismissed = false;
+    stubFetch((url, init) => {
+      if (url.endsWith("/api/jobs/5") && init?.method === "DELETE") {
+        dismissed = true;
+        return jsonResponse({ error: "Not found" }, { status: 404 });
+      }
+      return jsonResponse(dismissed ? [] : [FAILED_WITH_VIDEO]);
+    });
+
+    renderWithClient(
+      <>
+        <JobStatusPanel />
+        <Toaster />
+      </>,
+    );
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: DISMISS_PERRY }),
+    );
+
+    // PRESENCE FIRST, ABSENCE SYNCHRONOUSLY AFTER. An absence assertion
+    // resolves at t=0, so asserting the signal sentence is gone before the
+    // toast has rendered passes against the version that shows it.
+    expect(
+      await screen.findByText("Could not dismiss this upload"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Your uploads list was out of date."),
+    ).toBeInTheDocument();
+    // Exact, because "Could not dismiss" is a strict prefix of the title above
+    // and a substring matcher cannot tell the two branches apart.
+    expect(
+      screen.queryByText("Check your signal and try again."),
+    ).not.toBeInTheDocument();
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: DISMISS_PERRY }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  /**
+   * A 500 REFETCHES TOO, so this drives one rather than the 404 above.
+   *
+   * The dismiss is a soft delete and its acknowledgement can be lost, so any
+   * failure can mean the row is already gone. A refetch conditioned on the
+   * status would satisfy the 404 test and leave that case drawing a row the
+   * server has cleared.
+   */
+  it("refetches the list after a failed dismiss, whatever the failure was", async () => {
+    const fetch = stubFetch((url, init) => {
+      if (url.endsWith("/api/jobs/5") && init?.method === "DELETE") {
+        return jsonResponse({ error: "boom" }, { status: 500 });
+      }
+      return jsonResponse([FAILED_WITH_VIDEO]);
+    });
+
+    renderWithClient(
+      <>
+        <JobStatusPanel />
+        <Toaster />
+      </>,
+    );
+    await waitFor(() =>
+      expect(fetch.callsTo("/api/jobs").length).toBeGreaterThan(0),
+    );
+    const before = fetch.callsTo("/api/jobs").length;
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: DISMISS_PERRY }),
+    );
+
+    await waitFor(() =>
+      expect(fetch.callsTo("/api/jobs").length).toBeGreaterThan(before),
+    );
+    expect(await screen.findByText("Could not dismiss")).toBeInTheDocument();
+  });
+
+  /**
+   * THE REFETCH THIS CARD ADDS MUST NOT BLANK THE PANEL.
+   *
+   * Offline, the dismiss fails and the refetch it now triggers fails behind
+   * it, which puts the query in `error` while it still holds every row. The
+   * failure state was written for a list that has nothing to show, so reaching
+   * it here replaces a PM's whole uploads list with a red box because they
+   * tapped the small X with no signal.
+   */
+  it("keeps the rows when the refetch behind a failed dismiss also fails", async () => {
+    let dismissTried = false;
+    stubFetch((url, init) => {
+      if (url.endsWith("/api/jobs/5") && init?.method === "DELETE") {
+        dismissTried = true;
+        return jsonResponse({ error: "offline" }, { status: 500 });
+      }
+      return dismissTried
+        ? jsonResponse({ error: "offline" }, { status: 500 })
+        : jsonResponse([FAILED_WITH_VIDEO]);
+    });
+
+    const { queryClient } = renderWithClient(
+      <>
+        <JobStatusPanel />
+        <Toaster />
+      </>,
+    );
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: DISMISS_PERRY }),
+    );
+
+    // A SETTLED QUERY ERROR, not a request in flight. Asserting the rows are
+    // still drawn while the refetch is unresolved measures nothing: the query
+    // has not yet reached the state that would blank them.
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryCache()
+          .getAll()
+          .some((query) => query.state.status === "error"),
+      ).toBe(true),
+    );
+
+    expect(
+      screen.getByRole("button", { name: DISMISS_PERRY }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Could not check on your uploads/),
+    ).not.toBeInTheDocument();
+  });
+});
