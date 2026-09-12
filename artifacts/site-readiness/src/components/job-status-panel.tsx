@@ -376,7 +376,7 @@ export function JobStatusPanel() {
         // Not reachable by tab, only somewhere to PUT focus: the notice below
         // unmounts with the pressed control inside it when the list comes back.
         tabIndex={-1}
-        className="font-bold uppercase text-xs tracking-wider px-3 py-2 border-b-2 border-border bg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+        className="font-bold uppercase text-xs tracking-wider px-3 py-2 border-b-2 border-border bg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         Uploads
       </h2>
@@ -541,7 +541,7 @@ export function JobStatusPanel() {
           there is the shape that works. */}
       <div aria-live="polite">
         {showStaleNotice && (
-          <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b-2 border-destructive/50 bg-destructive/5">
+          <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-t-2 border-destructive/50 bg-destructive/5">
             <p className="text-xs font-mono text-destructive flex items-start gap-1.5 min-w-0 flex-1">
               <AlertCircle
                 className="w-3 h-3 shrink-0 mt-0.5"
