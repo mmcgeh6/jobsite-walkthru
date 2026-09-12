@@ -164,8 +164,16 @@ section("0. the gate still describes what the product does");
         if (!handler) return false;
         const m = /\.set\(\{([^}]*)\}\)/.exec(handler);
         if (!m) return false;
-        const keys = [...m[1].matchAll(/(\w+):/g)].map((k) => k[1]).sort();
-        return keys.join(",") === "dismissedAt,idempotencyKey";
+        const body = m[1].replace(/\s+/g, " ");
+        // A spread is rejected rather than parsed: it can carry `updatedAt`
+        // without adding a name to the list this reads.
+        if (body.includes("...")) return false;
+        const keys = [...body.matchAll(/(\w+)\s*:/g)].map((k) => k[1]).sort();
+        return (
+          keys.join(",") === "dismissedAt,idempotencyKey" &&
+          /\bdismissedAt\s*:\s*new Date\(\)/.test(body) &&
+          /\bidempotencyKey\s*:\s*null\b/.test(body)
+        );
       })(),
     ],
     [
