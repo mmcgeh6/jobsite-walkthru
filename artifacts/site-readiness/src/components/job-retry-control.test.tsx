@@ -396,7 +396,12 @@ describe("the Dismiss on a failed upload", () => {
         dismissed = true;
         return jsonResponse({ error: "Not found" }, { status: 404 });
       }
-      return jsonResponse(dismissed ? [] : [FAILED_WITH_VIDEO]);
+      // A SURVIVING ROW, never an empty list. Answering [] makes "consumed the
+      // replacement list" and "threw the cached list away" indistinguishable,
+      // and the second one loses every other upload the PM had.
+      return jsonResponse(
+        dismissed ? [FAILED_WITHOUT_VIDEO] : [FAILED_WITH_VIDEO],
+      );
     });
 
     renderWithClient(
@@ -435,6 +440,9 @@ describe("the Dismiss on a failed upload", () => {
         screen.queryByRole("button", { name: DISMISS_PERRY }),
       ).not.toBeInTheDocument(),
     );
+    expect(
+      screen.getByRole("button", { name: DISMISS_BUCEES }),
+    ).toBeInTheDocument();
   });
 
   /**
@@ -531,6 +539,12 @@ describe("the Dismiss on a failed upload", () => {
     await waitFor(() =>
       expect(screen.queryByText(STALE_NOTICE)).not.toBeInTheDocument(),
     );
+    // The notice unmounts with the pressed button inside it. Nothing else on
+    // this panel moves, so focus left on `<body>` is a keyboard user put back
+    // at the top of the document by a control that worked.
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: "Uploads" }),
+    );
   });
 
   /**
@@ -580,11 +594,21 @@ describe("the Dismiss on a failed upload", () => {
     );
 
     expect(
-      screen.getByRole("button", { name: "Check again" }),
-    ).toBeInTheDocument();
-    expect(
       screen.queryByRole("button", { name: "Checking…" }),
     ).not.toBeInTheDocument();
+
+    // AND THE PRESS LANDS, which is the half a label assertion cannot reach: a
+    // control that reads "Check again" and refuses the tap while the panel is
+    // busy is the same dead button wearing the right word.
+    const before = fetch.callsTo("/api/jobs").length;
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() =>
+      expect(fetch.callsTo("/api/jobs").length).toBeGreaterThan(before),
+    );
+    // Now it says so, because now it is the PM's own request in flight.
+    expect(
+      await screen.findByRole("button", { name: "Checking…" }),
+    ).toBeInTheDocument();
   });
 
   /**
@@ -602,7 +626,7 @@ describe("the Dismiss on a failed upload", () => {
     const perryAnswered = new Promise<void>((resolve) => {
       releasePerry = resolve;
     });
-    stubFetch((url, init) => {
+    const fetch = stubFetch((url, init) => {
       if (url.endsWith("/api/jobs/5") && init?.method === "DELETE") {
         return perryAnswered.then(() =>
           jsonResponse({ error: "Not found" }, { status: 404 }),
@@ -630,6 +654,7 @@ describe("the Dismiss on a failed upload", () => {
     // first one's arrive. Waiting for them is what makes the order real.
     expect(await screen.findByText("Could not dismiss")).toBeInTheDocument();
 
+    const before = fetch.callsTo("/api/jobs").length;
     releasePerry?.();
 
     // One toast at a time, so the first dismiss reporting at all is visible as
@@ -637,5 +662,11 @@ describe("the Dismiss on a failed upload", () => {
     expect(
       await screen.findByText("Could not dismiss this upload"),
     ).toBeInTheDocument();
+    // AND IT RECONCILES. Speaking without refetching leaves the row the server
+    // may already have removed sitting there, which is the half of this the
+    // overtaken dismiss was losing.
+    await waitFor(() =>
+      expect(fetch.callsTo("/api/jobs").length).toBeGreaterThan(before),
+    );
   });
 });

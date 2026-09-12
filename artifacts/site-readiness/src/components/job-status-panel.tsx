@@ -140,6 +140,11 @@ export function JobStatusPanel() {
    * exists for, and `RetryButton` refuses the press while it says that.
    */
   const [checkingAgain, setCheckingAgain] = useState(false);
+  // Where focus goes when the notice, and the button inside it, stop existing.
+  // `RetryButton` documents that this is the call site's job, because only the
+  // call site knows what is left on screen afterwards.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const checkAgainRef = useRef<HTMLButtonElement>(null);
   const isLoading = jobsQuery.isLoading && !showFailure;
 
   /**
@@ -367,7 +372,11 @@ export function JobStatusPanel() {
     <section aria-labelledby="jobs-heading" className="border-2 border-border">
       <h2
         id="jobs-heading"
-        className="font-bold uppercase text-xs tracking-wider px-3 py-2 border-b-2 border-border bg-muted"
+        ref={headingRef}
+        // Not reachable by tab, only somewhere to PUT focus: the notice below
+        // unmounts with the pressed control inside it when the list comes back.
+        tabIndex={-1}
+        className="font-bold uppercase text-xs tracking-wider px-3 py-2 border-b-2 border-border bg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
       >
         Uploads
       </h2>
@@ -545,12 +554,24 @@ export function JobStatusPanel() {
             <RetryButton
               variant="outline"
               size="sm"
+              ref={checkAgainRef}
               isRetrying={checkingAgain}
               retryingLabel="Checking…"
               label="Check again"
               onRetry={() => {
                 setCheckingAgain(true);
-                void refetch().finally(() => setCheckingAgain(false));
+                // Read before the answer arrives: by then the person may have
+                // moved on, and taking focus back from wherever they went is
+                // worse than leaving it where they put it.
+                const hadFocus =
+                  document.activeElement === checkAgainRef.current;
+                void refetch()
+                  .then((result) => {
+                    if (!result.isError && hadFocus) {
+                      headingRef.current?.focus();
+                    }
+                  })
+                  .finally(() => setCheckingAgain(false));
               }}
               className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"
             />
