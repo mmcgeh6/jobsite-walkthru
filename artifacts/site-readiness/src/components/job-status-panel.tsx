@@ -128,9 +128,62 @@ export function JobStatusPanel() {
   const showFailure =
     (isError && jobs.length === 0) || isRetryingAfterFailure(jobsQuery);
   const showStaleNotice = isError && jobs.length > 0;
+  /**
+   * WHOSE REQUEST IS IN FLIGHT, not whether one is.
+   *
+   * The red box above reads `isFetching`, correctly, because nothing else
+   * fetches while it is up: an empty list turns polling off. The notice is the
+   * opposite case. It is shown over rows, so a walkthrough may still be
+   * processing and the poll still running, and every failed dismiss now
+   * refetches as well. A busy flag built on `isFetching` would put this
+   * control into "working" for most of the wall clock on the connection it
+   * exists for, and `RetryButton` refuses the press while it says that.
+   */
+  const [checkingAgain, setCheckingAgain] = useState(false);
   const isLoading = jobsQuery.isLoading && !showFailure;
 
-  const dismissMutation = useDismissReportJob();
+  /**
+   * THE DISMISS CALLBACKS LIVE ON THE HOOK, not on the `mutate` call, and that
+   * is load-bearing rather than style. One mutation instance serves every row,
+   * and a per-call callback is held by the OBSERVER: starting a second dismiss
+   * replaces the first one's, and unmounting the panel drops them. Two failed
+   * uploads side by side is a bad afternoon on a jobsite rather than an exotic
+   * shape, and a PM who cleared both would have the first failure reported to
+   * them by nothing and reconciled by nothing. `handleRetry` below still
+   * carries the same exposure; it is not what this list was refetching for.
+   *
+   * INVALIDATED ON FAILURE TOO, and the 404 named without naming a cause. The
+   * removal matches only the caller's own failed row that is not already
+   * dismissed, so several different states answer 404: a second press, a Retry
+   * that replaced the row, a jobsite removal that swept it, a row belonging to
+   * somebody else, a bundle older than the list it read. A sentence naming any
+   * one of them is wrong for the rest, so the copy says only that the list this
+   * tap came from was behind, and the refetch is what stops that being true a
+   * moment later.
+   */
+  const dismissMutation = useDismissReportJob({
+    mutation: {
+      onSuccess: () => {
+        queryClient.invalidateQueries({
+          queryKey: getListReportJobsQueryKey(),
+        });
+      },
+      onError: (err) => {
+        queryClient.invalidateQueries({
+          queryKey: getListReportJobsQueryKey(),
+        });
+        toast({
+          title: isNotFound(err)
+            ? "Could not dismiss this upload"
+            : "Could not dismiss",
+          description: isNotFound(err)
+            ? "Your uploads list was out of date. Refreshing it now."
+            : "Check your signal and try again.",
+          variant: "destructive",
+        });
+      },
+    },
+  });
   const retryMutation = useRetryReportJob();
   /**
    * WHICH row is being retried, not WHETHER one is.
@@ -259,41 +312,7 @@ export function JobStatusPanel() {
   };
 
   const handleDismiss = (job: ReportJob) => {
-    dismissMutation.mutate(
-      { jobId: job.id },
-      {
-        onSuccess: () => {
-          queryClient.invalidateQueries({
-            queryKey: getListReportJobsQueryKey(),
-          });
-        },
-        /**
-         * INVALIDATED ON FAILURE TOO, and the 404 named without naming a cause.
-         *
-         * The removal matches only the caller's own failed row that is not
-         * already dismissed, so several different states answer 404: a second
-         * press, a Retry that replaced the row, a jobsite removal that swept
-         * it, a row belonging to somebody else, a bundle older than the list it
-         * read. A sentence naming any one of them is wrong for the rest, so the
-         * copy says only that the list this tap came from was behind, and the
-         * refetch is what stops that being true a moment later.
-         */
-        onError: (err) => {
-          queryClient.invalidateQueries({
-            queryKey: getListReportJobsQueryKey(),
-          });
-          toast({
-            title: isNotFound(err)
-              ? "Could not dismiss this upload"
-              : "Could not dismiss",
-            description: isNotFound(err)
-              ? "Your uploads list was out of date. Refreshing it now."
-              : "Check your signal and try again.",
-            variant: "destructive",
-          });
-        },
-      },
-    );
+    dismissMutation.mutate({ jobId: job.id });
   };
 
   if (showFailure) {
@@ -352,32 +371,6 @@ export function JobStatusPanel() {
       >
         Uploads
       </h2>
-
-      {showStaleNotice && (
-        <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b-2 border-destructive/50 bg-destructive/5">
-          <p className="text-xs font-mono text-destructive flex items-start gap-1.5 min-w-0 flex-1">
-            <AlertCircle
-              className="w-3 h-3 shrink-0 mt-0.5"
-              aria-hidden="true"
-            />
-            <span className="min-w-0">
-              Could not refresh your uploads. These may be out of date.
-            </span>
-          </p>
-          {/* The same control the red box above carries, and `isFetching` for
-              the same reason its comment gives: this is the surface where the
-              list already had data, so a busy flag built on the helper would
-              never say anything here. */}
-          <RetryButton
-            variant="outline"
-            size="sm"
-            isRetrying={isFetching}
-            label="Check again"
-            onRetry={() => void refetch()}
-            className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"
-          />
-        </div>
-      )}
 
       {/* polite, not assertive: stage changes every couple of minutes should be
           announced without interrupting whatever the PM is reading. */}
@@ -527,6 +520,43 @@ export function JobStatusPanel() {
           </li>
         ))}
       </ul>
+
+      {/* BELOW THE LIST, and always inside this container. Above it, the
+          notice appearing and going again on a flapping connection shifted
+          every row by its own height, under a thumb aimed at a control that
+          throws an upload away with no confirmation and no undo. And the
+          container is rendered whether or not it has anything to say, because
+          `error-panel.tsx` records the measurement: a live region INSERTED
+          already populated is announced unreliably, iOS VoiceOver being the
+          case this field tool actually meets. Updating one that is already
+          there is the shape that works. */}
+      <div aria-live="polite">
+        {showStaleNotice && (
+          <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b-2 border-destructive/50 bg-destructive/5">
+            <p className="text-xs font-mono text-destructive flex items-start gap-1.5 min-w-0 flex-1">
+              <AlertCircle
+                className="w-3 h-3 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <span className="min-w-0">
+                Could not refresh your uploads. These may be out of date.
+              </span>
+            </p>
+            <RetryButton
+              variant="outline"
+              size="sm"
+              isRetrying={checkingAgain}
+              retryingLabel="Checking…"
+              label="Check again"
+              onRetry={() => {
+                setCheckingAgain(true);
+                void refetch().finally(() => setCheckingAgain(false));
+              }}
+              className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"
+            />
+          </div>
+        )}
+      </div>
     </section>
   );
 }
