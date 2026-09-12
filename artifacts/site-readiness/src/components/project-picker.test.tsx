@@ -24,6 +24,7 @@ function project(id: number, name: string): Project {
     created_at: "2026-07-01T12:00:00.000Z",
     report_count: 1,
     active_upload_count: 0,
+    failed_upload_count: 0,
   };
 }
 
@@ -605,6 +606,7 @@ describe("telling two jobsites with the same name apart", () => {
       created_at: "2026-03-04T15:00:00.000Z",
       report_count: 1,
       active_upload_count: 0,
+      failed_upload_count: 0,
     },
     {
       id: 8,
@@ -612,6 +614,7 @@ describe("telling two jobsites with the same name apart", () => {
       created_at: "2026-09-12T15:00:00.000Z",
       report_count: 1,
       active_upload_count: 0,
+      failed_upload_count: 0,
     },
     {
       id: 9,
@@ -619,6 +622,7 @@ describe("telling two jobsites with the same name apart", () => {
       created_at: "2026-03-04T15:00:00.000Z",
       report_count: 1,
       active_upload_count: 0,
+      failed_upload_count: 0,
     },
   ];
 

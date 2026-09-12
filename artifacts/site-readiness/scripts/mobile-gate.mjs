@@ -1426,6 +1426,11 @@ await page.route("**/api/**", (route) => {
       return json({
         user: { id: 3, email: "qa@example.test", name: "Dana Cruz" },
       });
+    // failed_upload_count joins them, and jobsite 3 carries a non-zero one on
+    // purpose: it is the only fixture that reaches the confirmation's longer
+    // sentence, which names a count and pluralises around it and is therefore
+    // the variant that can push a 390px column sideways.
+    //
     // report_count and active_upload_count became REQUIRED on Project in
     // PR #75 and were missing here. manage-projects reads `report_count > 0`,
     // and `undefined > 0` is false, so every jobsite looked deletable and
@@ -1447,6 +1452,7 @@ await page.route("**/api/**", (route) => {
           created_at: "2026-07-01",
           report_count: 3,
           active_upload_count: 0,
+          failed_upload_count: 0,
         },
         {
           id: 2,
@@ -1454,6 +1460,7 @@ await page.route("**/api/**", (route) => {
           created_at: "2026-07-02",
           report_count: 0,
           active_upload_count: 1,
+          failed_upload_count: 0,
         },
         {
           id: 3,
@@ -1461,6 +1468,7 @@ await page.route("**/api/**", (route) => {
           created_at: "2026-07-03",
           report_count: 0,
           active_upload_count: 0,
+          failed_upload_count: 2,
         },
       ]);
     case "/api/reports/owners":
@@ -4526,6 +4534,7 @@ check(
             created_at: "2026-03-04T15:00:00.000Z",
             report_count: 3,
             active_upload_count: 0,
+            failed_upload_count: 0,
           },
           {
             id: 72,
@@ -4533,6 +4542,7 @@ check(
             created_at: "2026-09-12T15:00:00.000Z",
             report_count: 1,
             active_upload_count: 0,
+            failed_upload_count: 0,
           },
           {
             id: 73,
@@ -4540,6 +4550,7 @@ check(
             created_at: "2026-03-04T15:00:00.000Z",
             report_count: 2,
             active_upload_count: 0,
+            failed_upload_count: 0,
           },
         ]),
       });

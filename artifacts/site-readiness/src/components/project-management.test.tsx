@@ -31,6 +31,7 @@ function project(over: Partial<Project> = {}): Project {
     created_at: "2026-07-01T00:00:00.000Z",
     report_count: 3,
     active_upload_count: 0,
+    failed_upload_count: 0,
     ...over,
   };
 }
@@ -305,7 +306,11 @@ describe("managing the project list from the dashboard", () => {
         return jsonResponse(live);
       }
       if (method === "DELETE") {
-        const id = Number(url.split("/").pop());
+        // Off the PATH, not off the tail of the string: the delete carries a
+        // query string now, and `split("/").pop()` returned "4?failed_uploads_
+        // seen=0", which is NaN, which filters nothing. The row then survived a
+        // removal the component had really sent.
+        const id = Number(url.split("?")[0].split("/").pop());
         live = live.filter((p) => p.id !== id);
         return new Response(null, { status: 204 });
       }
@@ -387,6 +392,125 @@ describe("managing the project list from the dashboard", () => {
       const del = fetchStub.calls.find((c) => c.method === "DELETE");
       expect(del?.url).toContain("/api/projects/4");
     });
+  });
+
+  /**
+   * The sentence at the destructive moment, in all three of its shapes.
+   *
+   * These are exact rather than matched on a fragment. The panel's whole job
+   * is to say what the tap destroys, and the failure this card was opened for
+   * was a sentence that was grammatical, calm and wrong: it said nothing was
+   * filed under a jobsite that held a failed upload whose walkthrough was
+   * still inside its retention hold. A regex on "cannot be undone" is green
+   * for every one of those.
+   */
+  it("still says nothing is filed when nothing is", async () => {
+    const user = await openPanel([
+      project({ report_count: 0, active_upload_count: 0 }),
+    ]);
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+
+    expect(
+      await screen.findByText(
+        "Remove Perry's - Cypress Wood? Nothing is filed under it. This cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("names the ONE failed upload the removal takes with it", async () => {
+    const user = await openPanel([
+      project({
+        report_count: 0,
+        active_upload_count: 0,
+        failed_upload_count: 1,
+      }),
+    ]);
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+
+    expect(
+      await screen.findByText(
+        "Remove Perry's - Cypress Wood? Its 1 failed upload and any walkthrough still stored go with it. This cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("pluralises when there is more than one", async () => {
+    const user = await openPanel([
+      project({
+        report_count: 0,
+        active_upload_count: 0,
+        failed_upload_count: 2,
+      }),
+    ]);
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+
+    expect(
+      await screen.findByText(
+        "Remove Perry's - Cypress Wood? Its 2 failed uploads and any walkthroughs still stored go with it. This cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps Remove ENABLED when the only thing filed is a failed upload", async () => {
+    // A failed upload is swept by the delete rather than refused by it, so
+    // disabling here would strand the jobsite: the row it is blocked on can be
+    // dismissed by nobody once its PM is gone. The panel's job is to say what
+    // goes, not to refuse.
+    await openPanel([
+      project({
+        report_count: 0,
+        active_upload_count: 0,
+        failed_upload_count: 2,
+      }),
+    ]);
+
+    const remove = await screen.findByRole("button", { name: /remove/i });
+    expect(remove).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("sends the count it showed, so the server can refuse a stale confirmation", async () => {
+    const user = await openPanel([
+      project({
+        report_count: 0,
+        active_upload_count: 0,
+        failed_upload_count: 2,
+      }),
+    ]);
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+    await user.click(await screen.findByRole("button", { name: /^remove$/i }));
+
+    await waitFor(() => {
+      const del = fetchStub.calls.find((c) => c.method === "DELETE");
+      // The number the PM actually read, not a fresh one: a count re-read at
+      // tap time would agree with the server by construction and fence
+      // nothing.
+      expect(del?.url).toContain("failed_uploads_seen=2");
+    });
+  });
+
+  it("says the world moved when the server refuses a stale confirmation", async () => {
+    fetchStub = stubFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "DELETE") return errorResponse(409);
+      return jsonResponse([
+        project({
+          report_count: 0,
+          active_upload_count: 0,
+          failed_upload_count: 1,
+        }),
+      ]);
+    });
+    const user = userEvent.setup();
+    renderWithClient(<ManageProjectsSection onShowProject={noop} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+    await user.click(await screen.findByRole("button", { name: /^remove$/i }));
+
+    expect(
+      await screen.findByText(
+        /was filed under this project while you were looking/i,
+      ),
+    ).toBeInTheDocument();
   });
 
   it("announces a removal, because the row it happened on is gone", async () => {

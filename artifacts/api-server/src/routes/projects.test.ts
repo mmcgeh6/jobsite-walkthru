@@ -210,6 +210,7 @@ describe("GET /api/projects", () => {
           createdAt: new Date("2026-07-01T00:00:00Z"),
           reportCount: 3,
           activeUploadCount: 0,
+          failedUploadCount: 2,
         },
       ],
     ];
@@ -224,8 +225,35 @@ describe("GET /api/projects", () => {
         created_at: "2026-07-01T00:00:00.000Z",
         report_count: 3,
         active_upload_count: 0,
+        failed_upload_count: 2,
       },
     ]);
+  });
+
+  it("maps each count from its OWN column, so two cannot be crossed", () => {
+    // Three integers of the same type in one object: swapping two is silent at
+    // every other layer. The fixture above gives each a distinct value, and
+    // this asserts the mapping rather than the presence of the key.
+    queryResults = [
+      [
+        {
+          id: 1,
+          name: "A",
+          createdAt: new Date("2026-07-01T00:00:00Z"),
+          reportCount: 7,
+          activeUploadCount: 5,
+          failedUploadCount: 3,
+        },
+      ],
+    ];
+
+    return request(app)
+      .get("/")
+      .then((res) => {
+        expect(res.body[0].report_count).toBe(7);
+        expect(res.body[0].active_upload_count).toBe(5);
+        expect(res.body[0].failed_upload_count).toBe(3);
+      });
   });
 
   it("orders by name so near-identical jobsites land next to each other", async () => {
@@ -555,6 +583,73 @@ describe("DELETE /api/projects/:projectId", () => {
 
   it("refuses a project id that is not a plain integer, before any statement", async () => {
     const res = await request(app).delete("/-1");
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).not.toContain("BEGIN");
+  });
+
+  /**
+   * The fence, and what it is for.
+   *
+   * The confirmation the PM reads is computed from a list fetched earlier. An
+   * upload can fail between that fetch and the tap, and the sentence they
+   * agreed to would then have understated what the tap destroys: the delete
+   * sweeps every failed row, and the retention keep set is derived from those
+   * rows, so a walkthrough still inside its hold goes with them. The panel
+   * therefore sends the number it SHOWED, and the delete refuses if it finds
+   * more than that.
+   *
+   * Only an increase refuses. A row dismissed in the meantime leaves fewer
+   * than were acknowledged, and the PM already agreed to more than that.
+   */
+  it("refuses when MORE failed uploads arrived than the confirmation showed", async () => {
+    queryResults = [[{ id: 11 }, { id: 12 }], [{ id: 4 }]];
+
+    const res = await request(app).delete("/4?failed_uploads_seen=1");
+
+    expect(res.status).toBe(409);
+    // The sweep has to be taken back with it. Without the rollback the fence
+    // refuses AND destroys the rows it refused over, which is worse than no
+    // fence at all.
+    expect(builderCalls).toContain("ROLLBACK");
+    expect(builderCalls).not.toContain("COMMIT");
+    // And it must not blame reports: that sends the PM hunting for something
+    // that is not there, the same failure the two constraint branches avoid.
+    expect(JSON.stringify(res.body)).not.toContain("reports");
+  });
+
+  it("removes when the count matches what the confirmation showed", async () => {
+    queryResults = [[{ id: 11 }, { id: 12 }], [{ id: 4 }]];
+
+    const res = await request(app).delete("/4?failed_uploads_seen=2");
+
+    expect(res.status).toBe(204);
+    expect(builderCalls).toContain("COMMIT");
+  });
+
+  it("removes when FEWER remain than the confirmation showed", async () => {
+    // A dismissal landed in between. The PM agreed to lose two and loses one.
+    queryResults = [[{ id: 11 }], [{ id: 4 }]];
+
+    const res = await request(app).delete("/4?failed_uploads_seen=2");
+
+    expect(res.status).toBe(204);
+  });
+
+  it("removes when no count is sent at all", async () => {
+    // The API deploys before the static site, so for a window the page doing
+    // the asking is the old one and sends nothing. A missing count must mean
+    // no fence rather than a fence against zero, which would refuse every
+    // removal of a jobsite that has any failed upload at all.
+    queryResults = [[{ id: 11 }], [{ id: 4 }]];
+
+    const res = await request(app).delete("/4");
+
+    expect(res.status).toBe(204);
+  });
+
+  it("refuses a count that is not a plain integer, before any statement", async () => {
+    const res = await request(app).delete("/4?failed_uploads_seen=0x10");
 
     expect(res.status).toBe(400);
     expect(builderCalls).not.toContain("BEGIN");

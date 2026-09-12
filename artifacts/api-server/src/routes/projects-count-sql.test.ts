@@ -1,8 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { projectsTable, reportsTable, reportJobsTable } from "@workspace/db";
+import { asc, eq, sql } from "drizzle-orm";
+import { projectsTable, reportsTable } from "@workspace/db";
+import { projectColumns } from "./projects";
 
 /**
  * The rendered SQL behind GET /projects' two counts.
@@ -21,6 +22,12 @@ import { projectsTable, reportsTable, reportJobsTable } from "@workspace/db";
  * Asserting the RENDERED TEXT, not a substring of the builder: `toContain` on
  * a fragment cannot see the difference between a qualified and an unqualified
  * comparison, which is the entire defect.
+ *
+ * The columns are IMPORTED from the route rather than rebuilt here. An earlier
+ * version of this file declared its own copy of the same three expressions,
+ * which meant every guarantee below was about the copy: the route could have
+ * gone back to a raw template, or dropped a correlation, and this file would
+ * still have rendered the good version and passed.
  */
 function render(query: {
   getSQL: () => Parameters<PgDialect["sqlToQuery"]>[0];
@@ -30,26 +37,8 @@ function render(query: {
 
 const db = drizzle({ client: {} as never });
 
-const reportCount = db.$count(
-  reportsTable,
-  eq(reportsTable.projectId, projectsTable.id),
-);
-const activeUploadCount = db.$count(
-  reportJobsTable,
-  and(
-    eq(reportJobsTable.projectId, projectsTable.id),
-    inArray(reportJobsTable.status, ["queued", "running"]),
-  ),
-);
-
 const listQuery = db
-  .select({
-    id: projectsTable.id,
-    name: projectsTable.name,
-    createdAt: projectsTable.createdAt,
-    reportCount,
-    activeUploadCount,
-  })
+  .select(projectColumns)
   .from(projectsTable)
   .orderBy(asc(projectsTable.name));
 
@@ -79,8 +68,28 @@ describe("the project counts, as SQL", () => {
   it("binds the active statuses as parameters, not as a Postgres array", () => {
     // An array dropped straight into a template becomes one parameter holding
     // an array, so `status in $1` matches nothing and every count is 0.
-    expect(params).toEqual(["queued", "running"]);
+    expect(params.slice(0, 2)).toEqual(["queued", "running"]);
     expect(text).toContain("in ($1, $2)");
+  });
+
+  it("correlates the FAILED count to projects, qualified like the other two", () => {
+    // Third subquery over the same table as the active count, so it is the one
+    // most exposed to the unqualified-render trap: both counts read
+    // report_jobs, and a broken correlation on either produces a number that
+    // still looks like a plausible count.
+    const failedCount = text.slice(text.indexOf('"status" = $3'));
+    expect(text).toContain('"report_jobs"."project_id" = "projects"."id"');
+    expect(failedCount).not.toContain('"project_id" = "id"');
+  });
+
+  it("counts the failed rows the delete sweeps, pinned to the literal status", () => {
+    // The count the confirm panel reads and the delete's own `where` come from
+    // one constant, so the constant cannot test its own value: mutating it to
+    // "queued" would keep both sides agreeing and the whole suite green while
+    // the panel counted live work and the delete swept it. The literal is
+    // pinned HERE, where it is the rendered parameter rather than the symbol.
+    expect(params).toContain("failed");
+    expect(text).toContain('"status" = $3');
   });
 
   it("proves the guard is live: the hand-written form renders UNQUALIFIED inside a select", () => {

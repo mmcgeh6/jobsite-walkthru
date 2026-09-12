@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.30.0
+ * OpenAPI spec version: 0.31.0
  */
 import * as zod from 'zod';
 
@@ -95,7 +95,8 @@ export const ListProjectsResponseItem = zod.object({
   "name": zod.string().describe('Not unique. Several distinct jobsites share a name (there are multiple locations called \"Perry\'s\"), so PMs disambiguate manually, e.g. \"Perry\'s - Cypress Wood\". Clients must key on id, never name.'),
   "created_at": zod.string(),
   "report_count": zod.number().describe('How many reports are filed under this jobsite. A client needs it to know whether deleteProject can be offered at all, and to say why not when it cannot. Counting client-side would mean listing every report from a phone on a jobsite connection.'),
-  "active_upload_count": zod.number().describe('Uploads still queued or running for this jobsite. Counted separately from report_count because it blocks deletion for a different reason and needs a different sentence: an upload in flight will become a report, and telling a PM that reports are in the way when the real blocker is a stuck upload sends them looking for something that does not exist. Uploads that FAILED are deliberately NOT counted here: deleteProject removes them, so they never block.')
+  "active_upload_count": zod.number().describe('Uploads still queued or running for this jobsite. Counted separately from report_count because it blocks deletion for a different reason and needs a different sentence: an upload in flight will become a report, and telling a PM that reports are in the way when the real blocker is a stuck upload sends them looking for something that does not exist. Uploads that FAILED are deliberately NOT counted here: deleteProject removes them, so they never block. They are counted by failed_upload_count instead.'),
+  "failed_upload_count": zod.number().describe('Uploads that FAILED against this jobsite. They do not block deletion, which is why they are not in active_upload_count, but deleteProject REMOVES them, so a client offering that control has to be able to say so before the tap.\nIt counts ROWS, not recordings, and the difference is deliberate: a failed upload\'s walkthrough is held for a bounded time and a bounded number of bytes, so a counted row may have had its footage reclaimed already. A client must not promise a recording still exists, only that anything still stored goes with the jobsite.')
 })
 export const ListProjectsResponse = zod.array(ListProjectsResponseItem)
 
@@ -127,7 +128,8 @@ export const RenameProjectResponse = zod.object({
   "name": zod.string().describe('Not unique. Several distinct jobsites share a name (there are multiple locations called \"Perry\'s\"), so PMs disambiguate manually, e.g. \"Perry\'s - Cypress Wood\". Clients must key on id, never name.'),
   "created_at": zod.string(),
   "report_count": zod.number().describe('How many reports are filed under this jobsite. A client needs it to know whether deleteProject can be offered at all, and to say why not when it cannot. Counting client-side would mean listing every report from a phone on a jobsite connection.'),
-  "active_upload_count": zod.number().describe('Uploads still queued or running for this jobsite. Counted separately from report_count because it blocks deletion for a different reason and needs a different sentence: an upload in flight will become a report, and telling a PM that reports are in the way when the real blocker is a stuck upload sends them looking for something that does not exist. Uploads that FAILED are deliberately NOT counted here: deleteProject removes them, so they never block.')
+  "active_upload_count": zod.number().describe('Uploads still queued or running for this jobsite. Counted separately from report_count because it blocks deletion for a different reason and needs a different sentence: an upload in flight will become a report, and telling a PM that reports are in the way when the real blocker is a stuck upload sends them looking for something that does not exist. Uploads that FAILED are deliberately NOT counted here: deleteProject removes them, so they never block. They are counted by failed_upload_count instead.'),
+  "failed_upload_count": zod.number().describe('Uploads that FAILED against this jobsite. They do not block deletion, which is why they are not in active_upload_count, but deleteProject REMOVES them, so a client offering that control has to be able to say so before the tap.\nIt counts ROWS, not recordings, and the difference is deliberate: a failed upload\'s walkthrough is held for a bounded time and a bounded number of bytes, so a counted row may have had its footage reclaimed already. A client must not promise a recording still exists, only that anything still stored goes with the jobsite.')
 })
 
 
@@ -143,6 +145,14 @@ ANY signed-in user may delete ANY empty jobsite. Same reasoning as deleteReport,
  */
 export const DeleteProjectParams = zod.object({
   "projectId": zod.coerce.number()
+})
+
+export const deleteProjectQueryFailedUploadsSeenMin = 0;
+
+
+
+export const DeleteProjectQueryParams = zod.object({
+  "failed_uploads_seen": zod.coerce.number().min(deleteProjectQueryFailedUploadsSeenMin).optional().describe('How many failed uploads the confirmation the user agreed to actually named. Send the number that was on screen, not a fresh one: a count re-read at the moment of the tap agrees with the server by construction and fences nothing.\nThe list this control is drawn from is fetched earlier, and an upload can fail between that fetch and the tap. The sentence the user agreed to would then have understated what the removal destroys, because the sweep is derived from these rows and so is the retention hold on their walkthroughs. Given this number, the operation refuses with 409 when it finds MORE than it, leaving everything in place so the user can read the question again.\nOnly an INCREASE refuses. Fewer means a row was dismissed in the meantime, and the user already agreed to lose more than that.\nOptional, and absent means no fence at all rather than a fence against zero. The API and the static site are separate deploys with the API going first, so for a few minutes the page doing the asking predates this parameter.\n')
 })
 
 

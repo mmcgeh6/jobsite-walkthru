@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.30.0
+ * OpenAPI spec version: 0.31.0
  */
 
 export type ListReportsSort = typeof ListReportsSort[keyof typeof ListReportsSort];

@@ -210,7 +210,18 @@ function ProjectRow({
   onShowProject: (projectId: number) => void;
   onRemoved: (name: string) => void;
 }) {
-  const [confirming, setConfirming] = useState(false);
+  // Holds the failed-upload count the confirmation was WRITTEN from, not a
+  // boolean, and `null` rather than 0 is what means "not confirming": a jobsite
+  // with nothing failed under it confirms at zero, and a falsy sentinel would
+  // close the panel the moment it opened.
+  //
+  // Frozen at the tap that opens it, not read at the tap that confirms. The
+  // list refetches on window focus with no staleTime, so an upload failing
+  // while the PM is in another app can change this number underneath an open
+  // question. Freezing keeps the sentence and the number sent identical to the
+  // one that was read, and lets the server refuse rather than this component
+  // quietly widening what was agreed to.
+  const [confirming, setConfirming] = useState<number | null>(null);
   const removeRef = useRef<HTMLButtonElement>(null);
   /**
    * Where focus goes when the confirmation appears.
@@ -230,7 +241,7 @@ function ProjectRow({
    */
   const confirmRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (confirming) confirmRef.current?.focus();
+    if (confirming !== null) confirmRef.current?.focus();
   }, [confirming]);
 
   /**
@@ -337,7 +348,7 @@ function ProjectRow({
             </p>
           )}
         </div>
-        {!confirming && (
+        {confirming === null && (
           <Button
             type="button"
             ref={removeRef}
@@ -363,7 +374,7 @@ function ProjectRow({
                 return;
               }
               reset();
-              setConfirming(true);
+              setConfirming(project.failed_upload_count);
             }}
             // The utility that disables pointer events is deliberately absent
             // (named in prose because Tailwind scans comments as source and
@@ -451,20 +462,36 @@ function ProjectRow({
         </p>
       )}
 
-      {confirming && (
+      {confirming !== null && (
         <div className="space-y-2">
           <p
             id={reasonId}
             className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 break-words"
           >
-            Remove {named}? Nothing is filed under it. This cannot be undone.
+            {confirming === 0
+              ? `Remove ${named}? Nothing is filed under it. This cannot be undone.`
+              : // Says what goes, and stops short of promising the footage is
+                // there. The count is of ROWS: a failed upload's walkthrough
+                // is held for a bounded time and a bounded number of bytes, so
+                // some of these may already have been reclaimed. "any
+                // walkthrough still stored" is true either way, where "its
+                // walkthrough" would be a claim this component cannot check.
+                //
+                // The zero branch is unchanged, deliberately. It is correct
+                // when it is reached, and this card is about it being reached
+                // when something IS filed.
+                `Remove ${named}? Its ${confirming} failed upload${
+                  confirming === 1 ? "" : "s"
+                } and any walkthrough${
+                  confirming === 1 ? "" : "s"
+                } still stored go with it. This cannot be undone.`}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"
               variant="outline"
               onClick={() => {
-                setConfirming(false);
+                setConfirming(null);
                 reset();
                 requestAnimationFrame(() => removeRef.current?.focus());
               }}
@@ -484,8 +511,15 @@ function ProjectRow({
                 // surviving a failure turns the retry tap into a removal the PM
                 // never confirmed. Same ordering as the other two destructive
                 // controls, and it was measured on card 86bb0vkb3.
-                setConfirming(false);
-                mutate({ projectId: project.id });
+                setConfirming(null);
+                mutate({
+                  projectId: project.id,
+                  // The number the sentence above was written from, so the
+                  // server can refuse if more have arrived since. Reading it
+                  // fresh here would agree with the server by construction and
+                  // fence nothing.
+                  params: { failed_uploads_seen: confirming },
+                });
               }}
               className={
                 "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +

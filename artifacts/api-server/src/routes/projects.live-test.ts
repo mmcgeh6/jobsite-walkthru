@@ -8,7 +8,7 @@ import {
   reportJobsTable,
   usersTable,
 } from "@workspace/db";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import router from "./projects";
 
 // Runs against PGlite over the WIRE PROTOCOL, so `pg` under drizzle is on the
@@ -113,6 +113,72 @@ describe("the counts, against a real database", () => {
     const res = await request(app).get("/");
 
     expect(res.body[0].active_upload_count).toBe(0);
+  });
+
+  it("counts the FAILED uploads separately, which is what the confirmation reads", async () => {
+    const id = await seedProject("Perry's");
+    await seedJob(id, "failed", 1);
+    await seedJob(id, "failed", null);
+    await seedJob(id, "queued", 1);
+    await seedReport(id);
+
+    const res = await request(app).get("/");
+
+    // TWO failed rows against one report and one queued row, deliberately: a
+    // count that multiplies, or one correlated to the wrong table, lands on a
+    // different number for each of these.
+    expect(res.body[0].failed_upload_count).toBe(2);
+    expect(res.body[0].active_upload_count).toBe(1);
+    expect(res.body[0].report_count).toBe(1);
+    // bigint out of count() arrives as a string without the cast, and the
+    // confirmation would then read "Its 2 failed uploads" off a value that
+    // compares wrong against zero.
+    expect(typeof res.body[0].failed_upload_count).toBe("number");
+  });
+
+  it("counts EXACTLY the rows the delete sweeps, which is the pair that must agree", async () => {
+    // The count and the delete read one constant, so this is what proves the
+    // constant is the right one: whatever the count reports is what the
+    // removal actually takes, measured against a real database rather than
+    // against the symbol.
+    const id = await seedProject("Perry's");
+    await seedJob(id, "failed", 1);
+    await seedJob(id, "failed", null);
+
+    const before = await request(app).get("/");
+    expect(before.body[0].failed_upload_count).toBe(2);
+
+    const del = await request(app).delete(`/${id}`);
+    expect(del.status).toBe(204);
+
+    const rows = await db
+      .select({ id: reportJobsTable.id })
+      .from(reportJobsTable)
+      .where(eq(reportJobsTable.projectId, id));
+    expect(rows).toHaveLength(0);
+  });
+
+  it("refuses the removal when a failed upload arrives after the confirmation", async () => {
+    // The race the fence exists for. The panel read one; a second failed while
+    // the PM was looking at the question. Sweeping it would take a walkthrough
+    // still inside its retention hold, and the PM was never told.
+    const id = await seedProject("Perry's");
+    await seedJob(id, "failed", 1);
+    await seedJob(id, "failed", 1);
+
+    const res = await request(app).delete(`/${id}?failed_uploads_seen=1`);
+
+    expect(res.status).toBe(409);
+
+    // Nothing was taken. A refusal that still swept the rows would destroy the
+    // footage it refused over.
+    const rows = await db
+      .select({ id: reportJobsTable.id })
+      .from(reportJobsTable)
+      .where(eq(reportJobsTable.projectId, id));
+    expect(rows).toHaveLength(2);
+    const projects = await request(app).get("/");
+    expect(projects.body).toHaveLength(1);
   });
 });
 
