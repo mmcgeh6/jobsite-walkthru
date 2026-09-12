@@ -1,6 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { z } from "zod";
-import { ListReportsQueryParams } from "@workspace/api-zod";
+import {
+  ListReportsQueryParams,
+  DeleteProjectQueryParams,
+} from "@workspace/api-zod";
 import { readValidatedQuery, validateQuery } from "./validate-query";
 import type { Request } from "express";
 
@@ -45,7 +48,10 @@ describe("the canonical-integer guard itself", () => {
     n: z.coerce.number().min(1).optional(),
   });
 
-  const runGuard = (query: Record<string, string>) => {
+  const runGuard = (
+    query: Record<string, string>,
+    against: z.ZodType = schema,
+  ) => {
     let status = 200;
     const req = { query } as unknown as Request;
     const res = {
@@ -58,7 +64,7 @@ describe("the canonical-integer guard itself", () => {
       },
     } as unknown as Parameters<ReturnType<typeof validateQuery>>[1];
 
-    validateQuery(schema, { integerParams: ["n"] })(req, res, () => {});
+    validateQuery(against, { integerParams: ["n"] })(req, res, () => {});
     return status;
   };
 
@@ -80,6 +86,21 @@ describe("the canonical-integer guard itself", () => {
     expect(runGuard({ n: "42" })).toBe(200);
   });
 
+  it("rejects an EMPTY value instead of letting it coerce to zero", () => {
+    // `?n=` is not the same request as `?n` absent, and the difference is a
+    // number nobody sent: z.coerce.number() reads "" as 0. Skipping the empty
+    // string was safe only while every guarded parameter declared
+    // `minimum: 1`, where the coerced 0 failed the schema and answered 400 on
+    // the way past. The first parameter with a minimum of 0 turns that skip
+    // from a reject into an accept, and the value it accepts is the strictest
+    // one the caller could have sent.
+    const acceptsZero = z.object({ n: z.coerce.number().min(0).optional() });
+
+    expect(runGuard({ n: "" }, acceptsZero)).toBe(400);
+    // And the parameter is still genuinely optional: absent is not empty.
+    expect(runGuard({}, acceptsZero)).toBe(200);
+  });
+
   it("leaves a non-numeric string to the schema", () => {
     // owner accepts the literal "none", so the guard must not claim every
     // guarded key is a number. Number("none") is NaN, which is the escape.
@@ -96,20 +117,35 @@ describe("the integerParams list stays in step with the schema", () => {
   // this list, and ?new_id=0x10 silently becomes 16 again with no error
   // anywhere. This asserts the inverse against the LIVE generated schema, so
   // the drift fails here instead of shipping.
-  const GUARDED = ["project_id", "owner"];
+  // EVERY query schema the server validates is listed, not just the first one.
+  // The guard is passed per route, so a schema nobody lists here is a schema
+  // nobody checks: deleteProject was the second one, and adding it is what
+  // makes this assertion about the middleware rather than about /reports.
+  const SCHEMAS = [
+    {
+      name: "ListReportsQueryParams",
+      schema: ListReportsQueryParams,
+      guarded: ["project_id", "owner"],
+    },
+    {
+      name: "DeleteProjectQueryParams",
+      schema: DeleteProjectQueryParams,
+      guarded: ["failed_uploads_seen"],
+    },
+  ];
 
-  it("guards every parameter the generated schema would coerce from 0x10", () => {
-    const shape = (
-      ListReportsQueryParams as unknown as z.ZodObject<z.ZodRawShape>
-    ).shape;
+  for (const { name, schema, guarded } of SCHEMAS) {
+    it(`guards every parameter ${name} would coerce from 0x10`, () => {
+      const shape = (schema as unknown as z.ZodObject<z.ZodRawShape>).shape;
 
-    const coercible = Object.keys(shape).filter((key) => {
-      const result = shape[key].safeParse("0x10");
-      // A key is dangerous when the schema accepts "0x10" as something other
-      // than the string itself, i.e. it coerced a hex literal into a number.
-      return result.success && result.data !== "0x10";
+      const coercible = Object.keys(shape).filter((key) => {
+        const result = shape[key].safeParse("0x10");
+        // A key is dangerous when the schema accepts "0x10" as something other
+        // than the string itself, i.e. it coerced a hex literal into a number.
+        return result.success && result.data !== "0x10";
+      });
+
+      expect(coercible.sort()).toEqual([...guarded].sort());
     });
-
-    expect(coercible.sort()).toEqual([...GUARDED].sort());
-  });
+  }
 });

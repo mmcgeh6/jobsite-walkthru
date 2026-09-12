@@ -41,6 +41,14 @@ beforeEach(async () => {
   } as never);
 });
 
+/** The list rows this endpoint answers with, as the assertions below read them. */
+type ProjectResponse = {
+  name: string;
+  report_count: number;
+  active_upload_count: number;
+  failed_upload_count: number;
+};
+
 async function seedProject(name: string) {
   const [p] = await db.insert(projectsTable).values({ name }).returning();
   return p.id;
@@ -116,24 +124,35 @@ describe("the counts, against a real database", () => {
   });
 
   it("counts the FAILED uploads separately, which is what the confirmation reads", async () => {
+    // TWO jobsites, carrying DIFFERENT numbers of failed rows. One jobsite
+    // cannot tell a correlated count from a global one: both answer 2, and
+    // this gate is the only layer that renders real SQL against a real
+    // driver. A second row is what makes the wrong statement land on a wrong
+    // number instead of the right one by luck.
     const id = await seedProject("Perry's");
     await seedJob(id, "failed", 1);
     await seedJob(id, "failed", null);
     await seedJob(id, "queued", 1);
     await seedReport(id);
 
-    const res = await request(app).get("/");
+    const other = await seedProject("Zephyr Yard");
+    await seedJob(other, "failed", 1);
 
-    // TWO failed rows against one report and one queued row, deliberately: a
-    // count that multiplies, or one correlated to the wrong table, lands on a
-    // different number for each of these.
-    expect(res.body[0].failed_upload_count).toBe(2);
-    expect(res.body[0].active_upload_count).toBe(1);
-    expect(res.body[0].report_count).toBe(1);
+    const res = await request(app).get("/");
+    const byName: Record<string, ProjectResponse> = Object.fromEntries(
+      (res.body as ProjectResponse[]).map((p) => [p.name, p]),
+    );
+
+    // Three failed rows in the table, two under one jobsite and one under the
+    // other. An uncorrelated count answers 3 for both.
+    expect(byName["Perry's"].failed_upload_count).toBe(2);
+    expect(byName["Zephyr Yard"].failed_upload_count).toBe(1);
+    expect(byName["Perry's"].active_upload_count).toBe(1);
+    expect(byName["Perry's"].report_count).toBe(1);
     // bigint out of count() arrives as a string without the cast, and the
     // confirmation would then read "Its 2 failed uploads" off a value that
     // compares wrong against zero.
-    expect(typeof res.body[0].failed_upload_count).toBe("number");
+    expect(typeof byName["Perry's"].failed_upload_count).toBe("number");
   });
 
   it("counts EXACTLY the rows the delete sweeps, which is the pair that must agree", async () => {

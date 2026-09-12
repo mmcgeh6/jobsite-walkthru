@@ -2,11 +2,13 @@ import { describe, it, expect } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { asc, eq, sql } from "drizzle-orm";
-import { projectsTable, reportsTable } from "@workspace/db";
+import { projectsTable, reportsTable, reportJobsTable } from "@workspace/db";
 import { projectColumns } from "./projects";
 
+const { activeUploadCount } = projectColumns;
+
 /**
- * The rendered SQL behind GET /projects' two counts.
+ * The rendered SQL behind GET /projects' three counts.
  *
  * This exists because the bug it guards is invisible everywhere else. drizzle
  * renders a column reference inside a raw `sql` template UNQUALIFIED, so a
@@ -24,7 +26,7 @@ import { projectColumns } from "./projects";
  * comparison, which is the entire defect.
  *
  * The columns are IMPORTED from the route rather than rebuilt here. An earlier
- * version of this file declared its own copy of the same three expressions,
+ * version of this file declared its own copy of the same select,
  * which meant every guarantee below was about the copy: the route could have
  * gone back to a raw template, or dropped a correlation, and this file would
  * still have rendered the good version and passed.
@@ -36,6 +38,32 @@ function render(query: {
 }
 
 const db = drizzle({ client: {} as never });
+
+/**
+ * The ONE subquery that carries `marker`, cut out of the statement.
+ *
+ * Without this, every assertion about the failed count was answered by the
+ * ACTIVE count instead: both read `report_jobs`, so
+ * `toContain('"report_jobs"."project_id" = "projects"."id"')` is satisfied by
+ * either, and the obvious slice (from the marker to the end) starts AFTER the
+ * correlation and so cannot hold one at all. Both halves of the first version
+ * of this guard passed with the failed count's correlation removed entirely.
+ */
+function subqueryCarrying(text: string, marker: string) {
+  const markerAt = text.indexOf(marker);
+  expect(markerAt).toBeGreaterThan(-1);
+  const start = text.lastIndexOf("(select count(*)", markerAt);
+  expect(start).toBeGreaterThan(-1);
+  // Balanced, not a literal `))`: the shipped form closes an `and(...)` group
+  // and a hand-written template need not, so matching a doubled paren would
+  // make this helper answer only for the shape it was written against.
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")" && --depth === 0) return text.slice(start, i + 1);
+  }
+  throw new Error("unbalanced subquery in the rendered statement");
+}
 
 const listQuery = db
   .select(projectColumns)
@@ -77,9 +105,16 @@ describe("the project counts, as SQL", () => {
     // most exposed to the unqualified-render trap: both counts read
     // report_jobs, and a broken correlation on either produces a number that
     // still looks like a plausible count.
-    const failedCount = text.slice(text.indexOf('"status" = $3'));
-    expect(text).toContain('"report_jobs"."project_id" = "projects"."id"');
-    expect(failedCount).not.toContain('"project_id" = "id"');
+    //
+    // Asserted INSIDE the failed subquery alone. Asserted over the whole
+    // statement, the active count answers for it and the assertion holds with
+    // this correlation deleted.
+    const failedCount = subqueryCarrying(text, '"status" = $3');
+
+    expect(failedCount).toContain(
+      '"report_jobs"."project_id" = "projects"."id"',
+    );
+    expect(failedCount).not.toMatch(/"[a-z_]+" = "id"(?!\w)/);
   });
 
   it("counts the failed rows the delete sweeps, pinned to the literal status", () => {
@@ -109,5 +144,26 @@ describe("the project counts, as SQL", () => {
     expect(render(inSelect).sql).toContain('where "project_id" = "id"');
     // And the shipped form, through the same lens, does not.
     expect(render(listQuery).sql).not.toContain('where "project_id" = "id"');
+  });
+
+  it("proves the FAILED count's guard is live, through the same isolation", () => {
+    // The demonstration above covers the reports count. This one covers the
+    // third count specifically, because that is the one whose first guard was
+    // vacuous: it is the only subquery that shares a TABLE with another, so a
+    // statement-wide assertion about `report_jobs` is answered by the active
+    // count no matter what the failed one does.
+    const broken = sql`(select count(*) from ${reportJobsTable} where ${reportJobsTable.projectId} = ${projectsTable.id} and ${reportJobsTable.status} = 'failed')`;
+    const inSelect = db
+      .select({ id: projectsTable.id, activeUploadCount, broken })
+      .from(projectsTable);
+
+    const brokenFailed = subqueryCarrying(render(inSelect).sql, "'failed'");
+
+    // The isolation is what makes this fail: the statement as a whole still
+    // contains a qualified correlation, from the active count beside it.
+    expect(brokenFailed).not.toContain(
+      '"report_jobs"."project_id" = "projects"."id"',
+    );
+    expect(brokenFailed).toContain('where "project_id" = "id"');
   });
 });

@@ -1429,7 +1429,9 @@ await page.route("**/api/**", (route) => {
     // failed_upload_count joins them, and jobsite 3 carries a non-zero one on
     // purpose: it is the only fixture that reaches the confirmation's longer
     // sentence, which names a count and pluralises around it and is therefore
-    // the variant that can push a 390px column sideways.
+    // the variant that can push a 390px column sideways. The Manage Projects
+    // pass OPENS that confirmation on this row and measures it; a value here
+    // with nothing tapping it would be a fixture pretending to be coverage.
     //
     // report_count and active_upload_count became REQUIRED on Project in
     // PR #75 and were missing here. manage-projects reads `report_count > 0`,
@@ -2468,6 +2470,104 @@ await page
       () => document.documentElement.scrollWidth > window.innerWidth,
     )),
   );
+
+  // THE CONFIRMATION ITSELF, at 390px, which nothing else can measure.
+  //
+  // The panel's destructive question renders one of two sentences, and the
+  // longer one names a count and pluralises around it. jsdom pins the words;
+  // only a real browser can say whether the resulting block wraps inside a
+  // phone column or pushes the row sideways, and whether the two controls
+  // underneath it are still reachable with a thumb. Jobsite 3 is the fixture
+  // that carries a non-zero failed count AND the one Remove that is enabled,
+  // so it is the only row that can open this.
+  const enabledAt = states.findIndex((s) => s.ariaDisabled !== "true");
+  check(
+    "the panel offers exactly one jobsite whose confirmation can be opened",
+    enabledAt !== -1,
+    `(index ${enabledAt})`,
+  );
+  if (enabledAt !== -1) {
+    await removes.nth(enabledAt).click();
+    const question = page.locator("p", { hasText: /go with it/i }).first();
+    await question.waitFor({ state: "visible", timeout: 5000 });
+
+    const questionText = (await question.textContent()) ?? "";
+    check(
+      "the question names how many failed uploads go with the jobsite",
+      /\b2 failed uploads\b/.test(questionText),
+      `(${questionText.trim().slice(0, 80)})`,
+    );
+
+    check(
+      "the destructive question wraps inside the phone column",
+      !(await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      )),
+    );
+
+    const questionBox = await question.boundingBox();
+    check(
+      "the question stays inside the viewport rather than clipping",
+      Boolean(
+        questionBox &&
+        questionBox.x >= 0 &&
+        questionBox.x + questionBox.width <= VIEWPORT.width,
+      ),
+      questionBox
+        ? `(${questionBox.width.toFixed(0)}x${questionBox.height.toFixed(0)} at x=${questionBox.x.toFixed(0)})`
+        : "(not found)",
+    );
+
+    // Both answers to the question, measured. These are the controls the whole
+    // panel exists to offer, and they are the two the closed-panel pass above
+    // structurally cannot see.
+    // Located through the question, never by name. The two blocked rows keep
+    // rendering their own Remove, so a page-wide match answers with row 1's
+    // control and every measurement below passes while the destructive button
+    // is undersized or off screen.
+    const questionId = await question.getAttribute("id");
+    const panel = page.locator(`div:has(> p[id="${questionId}"])`);
+    const answers = [
+      ["cancel", panel.getByRole("button", { name: /^cancel$/i })],
+      ["confirm", page.locator(`button[aria-describedby="${questionId}"]`)],
+    ];
+    check(
+      "the measured confirm control is the one the question describes",
+      (await answers[1][1].getAttribute("aria-describedby")) === questionId,
+      `(describedby ${(await answers[1][1].getAttribute("aria-describedby")) ?? "none"}, question ${questionId ?? "none"})`,
+    );
+    const answerBoxes = [];
+    for (const [name, locator] of answers) {
+      answerBoxes.push([name, await locator.boundingBox()]);
+    }
+    check(
+      "both answers to the question are real touch targets",
+      answerBoxes.length === 2 &&
+        answerBoxes.every(
+          ([, box]) =>
+            box &&
+            box.height >= MIN_TOUCH_TARGET_PX &&
+            box.width >= MIN_TOUCH_TARGET_PX &&
+            box.x >= 0 &&
+            box.x + box.width <= VIEWPORT.width,
+        ),
+      `(${answerBoxes.map(([n, b]) => (b ? `${n} ${b.width.toFixed(0)}x${b.height.toFixed(0)}` : `${n} none`)).join(", ")})`,
+    );
+
+    await page.screenshot({ path: `${OUT}/12-remove-confirm.png` });
+
+    // Back out, so the closing check below still measures what it always did.
+    await page
+      .getByRole("button", { name: /^cancel$/i })
+      .first()
+      .click();
+    await page.waitForTimeout(200);
+    check(
+      "cancelling the question returns the row to its Remove control",
+      (await removes.count()) === 3,
+      `(${await removes.count()})`,
+    );
+  }
 
   await page.getByRole("button", { name: /^done$/i }).click();
   await page.waitForTimeout(200);

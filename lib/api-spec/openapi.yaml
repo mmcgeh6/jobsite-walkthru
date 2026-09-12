@@ -20,8 +20,12 @@ info:
   # and sends nothing; absent has to mean no fence rather than a fence against
   # zero, which would refuse every removal of a jobsite with any failed upload.
   # An old bundle against a new API therefore behaves exactly as it does today.
-  # A new bundle against an old API sends a parameter that is ignored, which
-  # loses the fence and nothing else.
+  # The other direction is not symmetric and is worth stating plainly rather
+  # than waving at: a new bundle against an OLD API loses the fence, and it
+  # also reads a required field that API does not send, so the confirmation
+  # names an undefined count. What keeps that off screen is the deploy order,
+  # the API goes first, not anything in the contract. It is reachable only by
+  # rolling the API back under a shipped site.
   #
   # 0.30.0 is additive on the wire, and the condition it names moves from 502
   # to 409. DropboxFolderLinkUnavailable.reason gains folder_missing: Dropbox
@@ -922,8 +926,11 @@ paths:
             operation refuses with 409 when it finds MORE than it, leaving
             everything in place so the user can read the question again.
 
-            Only an INCREASE refuses. Fewer means a row was dismissed in the
-            meantime, and the user already agreed to lose more than that.
+            Only an INCREASE refuses. What lowers the count is a retry, which
+            replaces the failed row with a queued one; a dismissal does not,
+            because it leaves the row's status alone. Fewer is therefore safe
+            for a reason worth keeping: the queued row a retry left behind
+            refuses this operation on its own.
 
             Optional, and absent means no fence at all rather than a fence
             against zero. The API and the static site are separate deploys with
@@ -939,7 +946,11 @@ paths:
             it. No body: there is nothing left to describe. The client should
             drop it from the picker and from any filter that offers it.
         "400":
-          description: A project id that is not a plain integer.
+          description: >
+            A project id that is not a plain integer, or a failed_uploads_seen
+            that is not one. The second includes an EMPTY value: it is refused
+            rather than read as absent, because it would otherwise coerce to
+            zero and arm the strictest fence the caller could have asked for.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":

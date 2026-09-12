@@ -898,7 +898,7 @@ export type DeleteProjectParams = {
 /**
  * How many failed uploads the confirmation the user agreed to actually named. Send the number that was on screen, not a fresh one: a count re-read at the moment of the tap agrees with the server by construction and fences nothing.
 The list this control is drawn from is fetched earlier, and an upload can fail between that fetch and the tap. The sentence the user agreed to would then have understated what the removal destroys, because the sweep is derived from these rows and so is the retention hold on their walkthroughs. Given this number, the operation refuses with 409 when it finds MORE than it, leaving everything in place so the user can read the question again.
-Only an INCREASE refuses. Fewer means a row was dismissed in the meantime, and the user already agreed to lose more than that.
+Only an INCREASE refuses. What lowers the count is a retry, which replaces the failed row with a queued one; a dismissal does not, because it leaves the row's status alone. Fewer is therefore safe for a reason worth keeping: the queued row a retry left behind refuses this operation on its own.
 Optional, and absent means no fence at all rather than a fence against zero. The API and the static site are separate deploys with the API going first, so for a few minutes the page doing the asking predates this parameter.
 
  * @minimum 0

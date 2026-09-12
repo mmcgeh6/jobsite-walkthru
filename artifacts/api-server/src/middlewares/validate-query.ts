@@ -51,9 +51,11 @@ export interface ValidateQueryOptions {
    * reopens the hole. `validate-query.test.ts` asserts the inverse against the
    * live schema, so the drift fails a test rather than shipping.
    *
-   * The check is `/^\d+$/`, so it is non-negative only. Both parameters using
-   * it declare `minimum: 1`, but a future signed parameter would be rejected
-   * here before its schema ever ran.
+   * The check is `/^\d+$/`, so it is non-negative only, and a future SIGNED
+   * parameter would be rejected here before its schema ever ran. Do not read
+   * that as a statement about the minimums the schemas declare: they differ,
+   * and `failed_uploads_seen` declares 0 where the two report filters declare
+   * 1. The empty string is handled below rather than here for that reason.
    */
   integerParams?: readonly string[];
 }
@@ -98,7 +100,20 @@ export function validateQuery(
       // has already rejected every non-string, but req.query is typed as
       // string | string[] | ParsedQs and TypeScript cannot carry that across.
       // Do not "simplify" it away.
-      if (typeof value !== "string" || value === "") continue;
+      if (typeof value !== "string") continue;
+      // AN EMPTY VALUE IS NOT AN ABSENT ONE, and it used to be skipped here.
+      // `z.coerce.number()` reads "" as 0, so `?x=` reaches the handler as a
+      // number nobody typed. That was invisible while every parameter using
+      // this list declared `minimum: 1`: the coerced 0 failed the schema and
+      // answered 400 on the way past, so the skip and the reject looked alike.
+      // The first parameter with a minimum of 0 tells them apart, and the
+      // value it lets through is the strictest one the caller could have
+      // meant: on deleteProject a fence of zero refuses every removal of a
+      // jobsite that has anything to sweep.
+      if (value === "") {
+        res.status(400).json({ error: "Invalid query parameters" });
+        return;
+      }
       // NaN, not Infinity, is the right escape hatch. Number("none") is NaN, so
       // the union's enum branch still gets its literal through. Number(
       // "Infinity") is a number, just not a finite one, and the first version

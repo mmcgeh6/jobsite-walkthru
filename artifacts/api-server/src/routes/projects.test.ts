@@ -616,6 +616,16 @@ describe("DELETE /api/projects/:projectId", () => {
     // And it must not blame reports: that sends the PM hunting for something
     // that is not there, the same failure the two constraint branches avoid.
     expect(JSON.stringify(res.body)).not.toContain("reports");
+    // The SENTENCE, not just the status. Deleting this branch drops the
+    // outcome through to the generic 409, which still answers 409 and still
+    // says nothing about reports, so a status-only assertion survives it. What
+    // the PM would read there is "try again once it finishes", and waiting is
+    // the one thing that will not clear this.
+    expect(res.body).toEqual({
+      error:
+        "An upload was filed under this project while you were looking. Refresh to see it.",
+    });
+    expect(JSON.stringify(res.body)).not.toContain("still processing");
   });
 
   it("removes when the count matches what the confirmation showed", async () => {
@@ -628,7 +638,10 @@ describe("DELETE /api/projects/:projectId", () => {
   });
 
   it("removes when FEWER remain than the confirmation showed", async () => {
-    // A dismissal landed in between. The PM agreed to lose two and loses one.
+    // A RETRY landed in between: it deletes the failed row and inserts a
+    // queued one, and it is the only thing that lowers this count. A dismissal
+    // does not, because it is a soft delete that leaves `status` alone.
+    // The PM agreed to lose two and loses one.
     queryResults = [[{ id: 11 }], [{ id: 4 }]];
 
     const res = await request(app).delete("/4?failed_uploads_seen=2");
@@ -646,6 +659,66 @@ describe("DELETE /api/projects/:projectId", () => {
     const res = await request(app).delete("/4");
 
     expect(res.status).toBe(204);
+  });
+
+  it("refuses when a failure arrives under a jobsite the panel called empty", async () => {
+    // ZERO is the number the panel sends for the commonest jobsite there is:
+    // the one whose confirmation reads "Nothing is filed under it". A fence
+    // written as a truthiness check treats that as no fence at all, which
+    // leaves the card's own headline scenario unguarded while every other test
+    // here stays green.
+    queryResults = [[{ id: 11 }], [{ id: 4 }]];
+
+    const res = await request(app).delete("/4?failed_uploads_seen=0");
+
+    expect(res.status).toBe(409);
+    expect(builderCalls).toContain("ROLLBACK");
+    expect(builderCalls).not.toContain("COMMIT");
+  });
+
+  it("does not let an EMPTY count arm a fence against zero", async () => {
+    // `?failed_uploads_seen=` is not the parameter being absent, and the
+    // difference is the strictest fence there is: z.coerce.number() reads ""
+    // as 0, so a value that names nothing would refuse every removal of a
+    // jobsite with anything to sweep. Malformed is the honest reading.
+    queryResults = [[{ id: 11 }], [{ id: 4 }]];
+
+    const res = await request(app).delete("/4?failed_uploads_seen=");
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).not.toContain("BEGIN");
+  });
+
+  it("records the refusal, so the race it guards can be counted", async () => {
+    // The success path writes an audit line and this one wrote nothing, which
+    // makes the fence unfalsifiable in production: there is no way to learn
+    // whether the race it exists for ever happens, or whether it is misfiring
+    // on a client that serialises the parameter oddly. A guard with no signal
+    // cannot be tuned or retired, and its first misfire looks to the PM like a
+    // jobsite that simply will not delete.
+    queryResults = [[{ id: 11 }, { id: 12 }], [{ id: 4 }]];
+
+    const res = await request(app).delete("/4?failed_uploads_seen=1");
+
+    expect(res.status).toBe(409);
+    const refusal = logCalls.find((c) => /refused/i.test(c.message ?? "")) as
+      | { payload: Record<string, unknown> }
+      | undefined;
+    expect(refusal).toBeDefined();
+    // BOTH numbers. One of them alone cannot tell a real race from a fence
+    // armed against a value nobody showed.
+    expect(refusal?.payload).toMatchObject({
+      projectId: 4,
+      acknowledged: 1,
+      found: 2,
+    });
+  });
+
+  it("refuses a negative count before any statement", async () => {
+    const res = await request(app).delete("/4?failed_uploads_seen=-1");
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).not.toContain("BEGIN");
   });
 
   it("refuses a count that is not a plain integer, before any statement", async () => {

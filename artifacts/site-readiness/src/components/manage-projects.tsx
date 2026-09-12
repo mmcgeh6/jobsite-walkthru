@@ -260,6 +260,15 @@ function ProjectRow({
     ? `${project.name} (added ${addedLabel})`
     : project.name;
   const reasonId = useId();
+  // The CONFIRMATION's own id, separate from the two blocked reasons above.
+  // All three used to share `reasonId`, and the confirmation is not mutually
+  // exclusive with either of the others: the list refetches with no staleTime,
+  // so a report landing while the question is open puts two elements with the
+  // same id in the document. `aria-describedby` resolves to the FIRST, which
+  // is the blocked reason, so the control that cannot be undone would be
+  // described as "3 reports." and the sentence naming what the removal
+  // destroys would never be read out.
+  const confirmId = useId();
   // The refusal has to ANSWER a tap. Focus is what answers it: no press tint
   // can fire on this control, because both elevate utilities in index.css
   // exclude [aria-disabled="true"] and that is set on the same condition.
@@ -306,6 +315,24 @@ function ProjectRow({
       },
     },
   });
+
+  /**
+   * Where focus goes when the confirmation is ANSWERED.
+   *
+   * The confirm handler clears `confirming` before it calls `mutate`, so the
+   * button being pressed unmounts in the same commit the request starts and
+   * focus falls to <body>. The effect above cannot catch it: `confirming` is
+   * already null by then. Both sibling destructive controls carry this same
+   * third effect for the same reason.
+   *
+   * The row's own Remove control is mounted at that point, and
+   * `pointer-events-none` does not block programmatic focus, so it is a real
+   * target. It also puts the keyboard back beside the refusal sentence on the
+   * path where nothing happened, which is the one that has something to read.
+   */
+  useEffect(() => {
+    if (isPending) removeRef.current?.focus();
+  }, [isPending]);
 
   // Both blockers, not just reports. `report_jobs.project_id` is RESTRICT too,
   // so deciding on the report count alone would show an ENABLED Remove on a
@@ -465,7 +492,7 @@ function ProjectRow({
       {confirming !== null && (
         <div className="space-y-2">
           <p
-            id={reasonId}
+            id={confirmId}
             className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 break-words"
           >
             {confirming === 0
@@ -503,7 +530,7 @@ function ProjectRow({
               type="button"
               ref={confirmRef}
               variant="destructive"
-              aria-describedby={reasonId}
+              aria-describedby={confirmId}
               aria-disabled={isPending}
               onClick={() => {
                 if (isPending) return;
@@ -548,7 +575,16 @@ function ProjectRow({
             ? // The server counted at the moment it refused, which is later
               // than the count this row is showing. Say what it said rather
               // than repeating a number that has just been proven stale.
-              "Something was filed under this project while you were looking. Refresh to see it."
+              //
+              // "Refresh to see it" was true while every 409 meant a report or
+              // an active upload, because the row then renders both and
+              // disables Remove, so the refetch this error already triggers
+              // shows the PM something new. The stale-count refusal changes
+              // nothing the row displays: the count lives in the confirmation,
+              // so the only way to see what moved is to open the question
+              // again. One sentence has to be true for all three, and the
+              // refresh has already happened by the time this is read.
+              "Something was filed under this project while you were looking. Check the jobsite again before removing it."
             : isNotFound(error)
               ? "This project was already removed."
               : // Deleting is not idempotent, so this cannot say "try again"

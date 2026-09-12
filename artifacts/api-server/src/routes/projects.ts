@@ -319,7 +319,11 @@ type DeleteOutcome =
   | "stale-failed-count";
 
 class RollbackWith extends Error {
-  constructor(readonly outcome: DeleteOutcome) {
+  constructor(
+    readonly outcome: DeleteOutcome,
+    /** What the refusal counted, for the log. The transaction is gone by then. */
+    readonly found?: number,
+  ) {
     super(outcome);
   }
 }
@@ -391,6 +395,10 @@ router.delete(
     const { failed_uploads_seen: acknowledgedFailedUploads } =
       readValidatedQuery(req, DeleteProjectQueryParams);
 
+    // Carried out of the transaction for the log line below: the callback's
+    // own scope is gone by the time the outcome is answered.
+    let staleFound: number | undefined;
+
     try {
       const outcome = await db
         .transaction(async (tx) => {
@@ -428,17 +436,27 @@ router.delete(
           // the retention keep set is derived from: sweeping one takes a
           // walkthrough that is still inside its hold, and nobody said so.
           //
-          // Only an INCREASE refuses. Fewer means a row was dismissed in the
-          // meantime and the PM already agreed to lose more than that. Absent
-          // means no fence, because the API deploys ahead of the static site and
-          // for a few minutes the page asking predates this parameter; a fence
-          // against zero there would refuse every removal that has anything to
-          // sweep, which is the case this whole route exists for.
+          // Only an INCREASE refuses, and what lowers the count is a RETRY:
+          // it deletes the failed row and inserts a queued one. A dismissal
+          // does NOT, because it is a soft delete that stamps `dismissed_at`
+          // and leaves `status` alone. The difference matters, because fewer
+          // failed rows means live work now exists, and what makes that safe
+          // is the FK: the queued row the retry left behind refuses the
+          // project delete below. It is not safe because the PM "agreed to
+          // lose more than that".
+          //
+          // Absent means no fence, because the API deploys ahead of the static
+          // site and for a few minutes the page asking predates this
+          // parameter; a fence against zero there would refuse every removal
+          // that has anything to sweep, which is the case this route exists
+          // for. An EMPTY value is not absent and never reaches here: the
+          // query guard rejects it, because `z.coerce.number()` would read it
+          // as the strictest fence there is.
           if (
             acknowledgedFailedUploads !== undefined &&
             droppedJobs.length > acknowledgedFailedUploads
           ) {
-            throw new RollbackWith("stale-failed-count");
+            throw new RollbackWith("stale-failed-count", droppedJobs.length);
           }
 
           // TWO. The delete, with its refusal caught HERE rather than outside.
@@ -475,7 +493,10 @@ router.delete(
           return { droppedJobs: droppedJobs.length };
         })
         .catch((err: unknown) => {
-          if (err instanceof RollbackWith) return err.outcome;
+          if (err instanceof RollbackWith) {
+            staleFound = err.found;
+            return err.outcome;
+          }
           throw err;
         });
 
@@ -485,6 +506,19 @@ router.delete(
           return;
         }
         if (outcome === "stale-failed-count") {
+          // The success path writes an audit line and this one used to write
+          // nothing, so the race this fence exists for was uncountable: no way
+          // to tell a real one from a fence armed by a malformed value, and no
+          // way to know whether it ever fires at all.
+          req.log.warn(
+            {
+              projectId,
+              acknowledged: acknowledgedFailedUploads,
+              found: staleFound,
+              refusedFor: req.user?.id ?? null,
+            },
+            "refused a jobsite removal: more failed uploads than the confirmation named",
+          );
           res.status(409).json({
             error:
               "An upload was filed under this project while you were looking. Refresh to see it.",

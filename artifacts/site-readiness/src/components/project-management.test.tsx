@@ -11,6 +11,7 @@ import {
 import { RenameProjectSection } from "./rename-project";
 import { ManageProjectsSection } from "./manage-projects";
 import type { Project, Report } from "@workspace/api-client-react";
+import { getListProjectsQueryKey } from "@workspace/api-client-react";
 
 // The two surfaces of card 86bb4p7af, tested against a stubbed fetch rather
 // than a mocked client, per the harness rule in CLAUDE.md: a real second
@@ -488,10 +489,157 @@ describe("managing the project list from the dashboard", () => {
     });
   });
 
-  it("says the world moved when the server refuses a stale confirmation", async () => {
+  it("sends the number the panel SHOWED, not one re-read at the tap", async () => {
+    // The ONE state in which a frozen count and a fresh one differ, and the
+    // whole reason the panel holds a number instead of a boolean. Without the
+    // refetch in the middle, reading `project.failed_upload_count` at the tap
+    // passes every other test here while fencing nothing: a count re-read at
+    // the moment of the tap agrees with the server by construction.
+    let failed = 1;
+    fetchStub = stubFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "DELETE") return new Response(null, { status: 204 });
+      return jsonResponse([
+        project({
+          report_count: 0,
+          active_upload_count: 0,
+          failed_upload_count: failed,
+        }),
+      ]);
+    });
+    const user = userEvent.setup();
+    const { queryClient } = renderWithClient(
+      <ManageProjectsSection onShowProject={noop} />,
+    );
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+    expect(
+      await screen.findByText(/Its 1 failed upload and any walkthrough still/i),
+    ).toBeInTheDocument();
+
+    // The world moves under the open question.
+    failed = 3;
+    const getsBefore = fetchStub.calls.filter(
+      (c) => (c.method ?? "GET") === "GET",
+    ).length;
+    void queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() });
+    // Asserted on the CALLS, not on the promise: refetchQueries resolves
+    // without fetching in several states, so awaiting it proves nothing.
+    await waitFor(() => {
+      expect(
+        fetchStub.calls.filter((c) => (c.method ?? "GET") === "GET").length,
+      ).toBeGreaterThan(getsBefore);
+    });
+
+    // The sentence the PM is still reading has not changed under them,
+    expect(
+      screen.getByText(/Its 1 failed upload and any walkthrough still/i),
+    ).toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: /^remove$/i }));
+
+    // and neither has the number sent, so the server can still refuse.
+    await waitFor(() => {
+      const del = fetchStub.calls.find((c) => c.method === "DELETE");
+      expect(del?.url).toContain("failed_uploads_seen=1");
+    });
+  });
+
+  it("keeps focus on the row's own control when a removal is refused", async () => {
+    // The confirm button unmounts in the same commit the request starts, so
+    // without a catch focus falls to <body>. Asserted on the REFUSAL path
+    // because that is where it costs something: the sentence explaining why
+    // nothing happened is at the bottom of a row a keyboard user can no longer
+    // reach by pressing Tab once, and this change makes that path reachable on
+    // any removal rather than only when a report was filed.
+    //
+    // NOT inside waitFor. An "is not body" assertion is satisfied at t=0, on
+    // the first check, before React has committed the unmount that would make
+    // it false, so a waitFor around it passes against the broken component.
     fetchStub = stubFetch((url, init) => {
       const method = init?.method ?? "GET";
       if (method === "DELETE") return errorResponse(409);
+      return jsonResponse([
+        project({
+          report_count: 0,
+          active_upload_count: 0,
+          failed_upload_count: 1,
+        }),
+      ]);
+    });
+    const user = userEvent.setup();
+    renderWithClient(<ManageProjectsSection onShowProject={noop} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+    await user.click(await screen.findByRole("button", { name: /^remove$/i }));
+
+    // The refusal has landed and the panel is closed: the DOM is settled.
+    await screen.findByText(
+      /was filed under this project while you were looking/i,
+    );
+
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: /remove/i }),
+    );
+  });
+
+  it("describes the destructive control with the question, not a blocked reason", async () => {
+    // Two paragraphs can hold the same id at once: the confirmation is open
+    // while a report lands on the same jobsite, and the blocked reason mounts
+    // ahead of it in document order. aria-describedby resolves to the FIRST
+    // match, so the control that cannot be undone would be described as
+    // "3 reports." and the sentence naming what the removal destroys would
+    // never be announced.
+    let live = project({
+      report_count: 0,
+      active_upload_count: 0,
+      failed_upload_count: 2,
+    });
+    fetchStub = stubFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "DELETE") return new Response(null, { status: 204 });
+      return jsonResponse([live]);
+    });
+    const user = userEvent.setup();
+    const { queryClient } = renderWithClient(
+      <ManageProjectsSection onShowProject={noop} />,
+    );
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+
+    live = { ...live, report_count: 3 };
+    const getsBefore = fetchStub.calls.filter(
+      (c) => (c.method ?? "GET") === "GET",
+    ).length;
+    void queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() });
+    await waitFor(() => {
+      expect(
+        fetchStub.calls.filter((c) => (c.method ?? "GET") === "GET").length,
+      ).toBeGreaterThan(getsBefore);
+    });
+    await screen.findByText(/3 reports\./i);
+
+    const confirm = screen.getByRole("button", { name: /^remove$/i });
+    const describedBy = confirm.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const description = document.getElementById(describedBy as string);
+    expect(description?.textContent).toMatch(/This cannot be undone/i);
+  });
+
+  it("says the world moved when the server refuses a stale confirmation", async () => {
+    fetchStub = stubFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "DELETE") {
+        // Refused only for a STALE count, so reverting the parameter on either
+        // end turns this red. `errorResponse(409)` regardless of the request
+        // passes with the whole fence removed, and the name would still claim
+        // otherwise.
+        const seen = new URL(url, "http://localhost").searchParams.get(
+          "failed_uploads_seen",
+        );
+        return seen !== null && Number(seen) < 2
+          ? errorResponse(409)
+          : new Response(null, { status: 204 });
+      }
       return jsonResponse([
         project({
           report_count: 0,
@@ -510,6 +658,13 @@ describe("managing the project list from the dashboard", () => {
       await screen.findByText(
         /was filed under this project while you were looking/i,
       ),
+    ).toBeInTheDocument();
+    // And the recovery it names has to be one that exists. "Refresh to see it"
+    // was true while a 409 always meant a report or an upload the row then
+    // rendered; the stale-count refusal changes nothing the row shows, so the
+    // only way to see what moved is to open the question again.
+    expect(
+      screen.getByText(/check the jobsite again before removing it/i),
     ).toBeInTheDocument();
   });
 
