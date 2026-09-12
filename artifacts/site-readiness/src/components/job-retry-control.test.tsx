@@ -6,8 +6,10 @@ import { Toaster } from "@/components/ui/toaster";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
 
 /**
- * The per-row Retry on a failed upload, which is the recovery that saves a
- * project manager a second drive to the jobsite.
+ * The two per-row controls on a failed upload, Retry and Dismiss, which share
+ * this file because they share a row, a mutation shape and these fixtures.
+ * Retry is the recovery that saves a project manager a second drive to the
+ * jobsite; Dismiss is how they clear a failure they have dealt with.
  *
  * NOT `getByRole("button", {name: /retry/i})`, ANYWHERE IN THIS FILE. This
  * panel already has a Retry: the one on its query-error state, asserted in
@@ -411,7 +413,9 @@ describe("the Dismiss on a failed upload", () => {
       await screen.findByText("Could not dismiss this upload"),
     ).toBeInTheDocument();
     expect(
-      await screen.findByText("Your uploads list was out of date."),
+      await screen.findByText(
+        "Your uploads list was out of date. Refreshing it now.",
+      ),
     ).toBeInTheDocument();
     // Exact, because "Could not dismiss" is a strict prefix of the title above
     // and a substring matcher cannot tell the two branches apart.
@@ -510,8 +514,22 @@ describe("the Dismiss on a failed upload", () => {
     expect(
       screen.getByRole("button", { name: DISMISS_PERRY }),
     ).toBeInTheDocument();
+    // The whole-panel failure state is what must NOT appear: it replaces the
+    // rows asserted above.
     expect(
       screen.queryByText(/Could not check on your uploads/),
     ).not.toBeInTheDocument();
+
+    // AND THE PM IS STILL TOLD, which is the other half. Keeping the rows and
+    // saying nothing leaves a list that has stopped updating looking current,
+    // and takes away the only control that re-checks it.
+    expect(
+      screen.getByText(
+        "Could not refresh your uploads. These may be out of date.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Check again" }),
+    ).toBeInTheDocument();
   });
 });

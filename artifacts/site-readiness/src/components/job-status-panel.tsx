@@ -116,12 +116,18 @@ export function JobStatusPanel() {
   // Retry with it, the instant that Retry is pressed.
   // Named showFailure rather than failed: a `failed` already exists further
   // down for a job whose UPLOAD failed, which is a different thing entirely.
-  // AND NOTHING TO SHOW. A failure that arrives on a refetch leaves every row
-  // in hand, and replacing them with the red box costs the PM their whole
-  // uploads list for a request they did not make. The panel reaches that now
-  // that a failed dismiss refetches: offline, both fail, one after the other.
+  // TWO SHAPES FOR ONE FAILURE, split by whether there is anything to show.
+  // The red box REPLACES the list, so reaching it with rows in hand costs the
+  // PM their whole uploads list for a request they did not make, and the panel
+  // reaches that now that a failed dismiss refetches: offline, the dismiss
+  // fails and the refetch behind it fails too. With rows in hand it is a notice
+  // above them instead, because saying nothing leaves a list that has stopped
+  // updating looking current and takes away the only control that re-checks it.
+  // The `jobs.length` test belongs to `isError` alone: the helper next door
+  // needs `isPending`, which this query only reaches with no data at all.
   const showFailure =
-    (isError || isRetryingAfterFailure(jobsQuery)) && jobs.length === 0;
+    (isError && jobs.length === 0) || isRetryingAfterFailure(jobsQuery);
+  const showStaleNotice = isError && jobs.length > 0;
   const isLoading = jobsQuery.isLoading && !showFailure;
 
   const dismissMutation = useDismissReportJob();
@@ -264,31 +270,27 @@ export function JobStatusPanel() {
         /**
          * INVALIDATED ON FAILURE TOO, and the 404 named without naming a cause.
          *
-         * The removal predicate asks for the caller's own failed row that is
-         * not already dismissed, so a 404 has four ways to happen: a Retry
-         * replaced the row, a jobsite removal swept it, it belongs to somebody
-         * else, or this bundle is older than the list it read. Any sentence
-         * naming one of those is wrong for the other three, so the copy says
-         * only that the list this tap came from was behind. The refetch is
-         * what makes it true a moment later.
+         * The removal matches only the caller's own failed row that is not
+         * already dismissed, so several different states answer 404: a second
+         * press, a Retry that replaced the row, a jobsite removal that swept
+         * it, a row belonging to somebody else, a bundle older than the list it
+         * read. A sentence naming any one of them is wrong for the rest, so the
+         * copy says only that the list this tap came from was behind, and the
+         * refetch is what stops that being true a moment later.
          */
         onError: (err) => {
           queryClient.invalidateQueries({
             queryKey: getListReportJobsQueryKey(),
           });
-          toast(
-            isNotFound(err)
-              ? {
-                  title: "Could not dismiss this upload",
-                  description: "Your uploads list was out of date.",
-                  variant: "destructive",
-                }
-              : {
-                  title: "Could not dismiss",
-                  description: "Check your signal and try again.",
-                  variant: "destructive",
-                },
-          );
+          toast({
+            title: isNotFound(err)
+              ? "Could not dismiss this upload"
+              : "Could not dismiss",
+            description: isNotFound(err)
+              ? "Your uploads list was out of date. Refreshing it now."
+              : "Check your signal and try again.",
+            variant: "destructive",
+          });
         },
       },
     );
@@ -319,7 +321,9 @@ export function JobStatusPanel() {
           // working", and a query that already had data never returns to
           // pending, so a busy flag built on the helper says nothing on the
           // surface a PM is most likely to be looking at: a list that was
-          // working a minute ago. Swapping to the helper here to save
+          // working a minute ago and came back empty. A list that came back
+          // with rows reaches the notice below instead, which carries the same
+          // control for the same reason. Swapping to the helper here to save
           // re-renders was a correctness regression, caught by the review
           // bot and pinned by "says so even when the list had already
           // loaded once".
@@ -348,6 +352,32 @@ export function JobStatusPanel() {
       >
         Uploads
       </h2>
+
+      {showStaleNotice && (
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b-2 border-destructive/50 bg-destructive/5">
+          <p className="text-xs font-mono text-destructive flex items-start gap-1.5 min-w-0 flex-1">
+            <AlertCircle
+              className="w-3 h-3 shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <span className="min-w-0">
+              Could not refresh your uploads. These may be out of date.
+            </span>
+          </p>
+          {/* The same control the red box above carries, and `isFetching` for
+              the same reason its comment gives: this is the surface where the
+              list already had data, so a busy flag built on the helper would
+              never say anything here. */}
+          <RetryButton
+            variant="outline"
+            size="sm"
+            isRetrying={isFetching}
+            label="Check again"
+            onRetry={() => void refetch()}
+            className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"
+          />
+        </div>
+      )}
 
       {/* polite, not assertive: stage changes every couple of minutes should be
           announced without interrupting whatever the PM is reading. */}
