@@ -210,7 +210,18 @@ function ProjectRow({
   onShowProject: (projectId: number) => void;
   onRemoved: (name: string) => void;
 }) {
-  const [confirming, setConfirming] = useState(false);
+  // Holds the failed-upload count the confirmation was WRITTEN from, not a
+  // boolean, and `null` rather than 0 is what means "not confirming": a jobsite
+  // with nothing failed under it confirms at zero, and a falsy sentinel would
+  // close the panel the moment it opened.
+  //
+  // Frozen at the tap that opens it, not read at the tap that confirms. The
+  // list refetches on window focus with no staleTime, so an upload failing
+  // while the PM is in another app can change this number underneath an open
+  // question. Freezing keeps the sentence and the number sent identical to the
+  // one that was read, and lets the server refuse rather than this component
+  // quietly widening what was agreed to.
+  const [confirming, setConfirming] = useState<number | null>(null);
   const removeRef = useRef<HTMLButtonElement>(null);
   /**
    * Where focus goes when the confirmation appears.
@@ -230,7 +241,7 @@ function ProjectRow({
    */
   const confirmRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (confirming) confirmRef.current?.focus();
+    if (confirming !== null) confirmRef.current?.focus();
   }, [confirming]);
 
   /**
@@ -249,6 +260,15 @@ function ProjectRow({
     ? `${project.name} (added ${addedLabel})`
     : project.name;
   const reasonId = useId();
+  // The CONFIRMATION's own id, separate from the two blocked reasons above.
+  // All three used to share `reasonId`, and the confirmation is not mutually
+  // exclusive with either of the others: the list refetches with no staleTime,
+  // so a report landing while the question is open puts two elements with the
+  // same id in the document. `aria-describedby` resolves to the FIRST, which
+  // is the blocked reason, so the control that cannot be undone would be
+  // described as "3 reports." and the sentence naming what the removal
+  // destroys would never be read out.
+  const confirmId = useId();
   // The refusal has to ANSWER a tap. Focus is what answers it: no press tint
   // can fire on this control, because both elevate utilities in index.css
   // exclude [aria-disabled="true"] and that is set on the same condition.
@@ -296,6 +316,24 @@ function ProjectRow({
     },
   });
 
+  /**
+   * Where focus goes when the confirmation is ANSWERED.
+   *
+   * The confirm handler clears `confirming` before it calls `mutate`, so the
+   * button being pressed unmounts in the same commit the request starts and
+   * focus falls to <body>. The effect above cannot catch it: `confirming` is
+   * already null by then. Both sibling destructive controls carry this same
+   * third effect for the same reason.
+   *
+   * The row's own Remove control is mounted at that point, and
+   * `pointer-events-none` does not block programmatic focus, so it is a real
+   * target. It also puts the keyboard back beside the refusal sentence on the
+   * path where nothing happened, which is the one that has something to read.
+   */
+  useEffect(() => {
+    if (isPending) removeRef.current?.focus();
+  }, [isPending]);
+
   // Both blockers, not just reports. `report_jobs.project_id` is RESTRICT too,
   // so deciding on the report count alone would show an ENABLED Remove on a
   // jobsite whose only blocker is an upload still running, and the server would
@@ -337,7 +375,7 @@ function ProjectRow({
             </p>
           )}
         </div>
-        {!confirming && (
+        {confirming === null && (
           <Button
             type="button"
             ref={removeRef}
@@ -363,7 +401,7 @@ function ProjectRow({
                 return;
               }
               reset();
-              setConfirming(true);
+              setConfirming(project.failed_upload_count);
             }}
             // The utility that disables pointer events is deliberately absent
             // (named in prose because Tailwind scans comments as source and
@@ -451,20 +489,36 @@ function ProjectRow({
         </p>
       )}
 
-      {confirming && (
+      {confirming !== null && (
         <div className="space-y-2">
           <p
-            id={reasonId}
+            id={confirmId}
             className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 break-words"
           >
-            Remove {named}? Nothing is filed under it. This cannot be undone.
+            {confirming === 0
+              ? `Remove ${named}? Nothing is filed under it. This cannot be undone.`
+              : // Says what goes, and stops short of promising the footage is
+                // there. The count is of ROWS: a failed upload's walkthrough
+                // is held for a bounded time and a bounded number of bytes, so
+                // some of these may already have been reclaimed. "any
+                // walkthrough still stored" is true either way, where "its
+                // walkthrough" would be a claim this component cannot check.
+                //
+                // The zero branch is unchanged, deliberately. It is correct
+                // when it is reached, and this card is about it being reached
+                // when something IS filed.
+                `Remove ${named}? Its ${confirming} failed upload${
+                  confirming === 1 ? "" : "s"
+                } and any walkthrough${
+                  confirming === 1 ? "" : "s"
+                } still stored go with it. This cannot be undone.`}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"
               variant="outline"
               onClick={() => {
-                setConfirming(false);
+                setConfirming(null);
                 reset();
                 requestAnimationFrame(() => removeRef.current?.focus());
               }}
@@ -476,7 +530,7 @@ function ProjectRow({
               type="button"
               ref={confirmRef}
               variant="destructive"
-              aria-describedby={reasonId}
+              aria-describedby={confirmId}
               aria-disabled={isPending}
               onClick={() => {
                 if (isPending) return;
@@ -484,8 +538,15 @@ function ProjectRow({
                 // surviving a failure turns the retry tap into a removal the PM
                 // never confirmed. Same ordering as the other two destructive
                 // controls, and it was measured on card 86bb0vkb3.
-                setConfirming(false);
-                mutate({ projectId: project.id });
+                setConfirming(null);
+                mutate({
+                  projectId: project.id,
+                  // The number the sentence above was written from, so the
+                  // server can refuse if more have arrived since. Reading it
+                  // fresh here would agree with the server by construction and
+                  // fence nothing.
+                  params: { failed_uploads_seen: confirming },
+                });
               }}
               className={
                 "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +
@@ -514,7 +575,16 @@ function ProjectRow({
             ? // The server counted at the moment it refused, which is later
               // than the count this row is showing. Say what it said rather
               // than repeating a number that has just been proven stale.
-              "Something was filed under this project while you were looking. Refresh to see it."
+              //
+              // "Refresh to see it" was true while every 409 meant a report or
+              // an active upload, because the row then renders both and
+              // disables Remove, so the refetch this error already triggers
+              // shows the PM something new. The stale-count refusal changes
+              // nothing the row displays: the count lives in the confirmation,
+              // so the only way to see what moved is to open the question
+              // again. One sentence has to be true for all three, and the
+              // refresh has already happened by the time this is read.
+              "Something was filed under this project while you were looking. Check the jobsite again before removing it."
             : isNotFound(error)
               ? "This project was already removed."
               : // Deleting is not idempotent, so this cannot say "try again"

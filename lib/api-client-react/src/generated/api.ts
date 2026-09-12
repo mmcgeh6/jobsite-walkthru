@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.30.0
+ * OpenAPI spec version: 0.31.0
  */
 import {
   useMutation,
@@ -22,6 +22,7 @@ import type {
 import type {
   AuthUserResponse,
   BuildInfo,
+  DeleteProjectParams,
   DropboxFolderLink,
   DropboxFolderLinkUnavailable,
   DropboxSync,
@@ -749,12 +750,20 @@ export const useRenameProject = <TError = ErrorType<void | UnauthorizedResponse 
       return useMutation(getRenameProjectMutationOptions(options));
     }
 
-export const getDeleteProjectUrl = (projectId: number,) => {
+export const getDeleteProjectUrl = (projectId: number,
+    params?: DeleteProjectParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : value.toString())
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/projects/${projectId}`
+  return stringifiedParams.length > 0 ? `/api/projects/${projectId}?${stringifiedParams}` : `/api/projects/${projectId}`
 }
 
 /**
@@ -767,9 +776,10 @@ ANY signed-in user may delete ANY empty jobsite. Same reasoning as deleteReport,
 
  * @summary Remove a jobsite that has nothing filed under it
  */
-export const deleteProject = async (projectId: number, options?: RequestInit): Promise<void> => {
+export const deleteProject = async (projectId: number,
+    params?: DeleteProjectParams, options?: RequestInit): Promise<void> => {
 
-  return customFetch<void>(getDeleteProjectUrl(projectId),
+  return customFetch<void>(getDeleteProjectUrl(projectId,params),
   {
     ...options,
     method: 'DELETE'
@@ -782,8 +792,8 @@ export const deleteProject = async (projectId: number, options?: RequestInit): P
 
 
 export const getDeleteProjectMutationOptions = <TError = ErrorType<void | UnauthorizedResponse | ErrorResponse>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number}, TContext> => {
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number;params?: DeleteProjectParams}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number;params?: DeleteProjectParams}, TContext> => {
 
 const mutationKey = ['deleteProject'];
 const {mutation: mutationOptions, request: requestOptions} = options ?
@@ -795,10 +805,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
 
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteProject>>, {projectId: number}> = (props) => {
-          const {projectId} = props ?? {};
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteProject>>, {projectId: number;params?: DeleteProjectParams}> = (props) => {
+          const {projectId,params} = props ?? {};
 
-          return  deleteProject(projectId,requestOptions)
+          return  deleteProject(projectId,params,requestOptions)
         }
 
 
@@ -816,11 +826,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
  * @summary Remove a jobsite that has nothing filed under it
  */
 export const useDeleteProject = <TError = ErrorType<void | UnauthorizedResponse | ErrorResponse>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number;params?: DeleteProjectParams}, TContext>, request?: SecondParameter<typeof customFetch>}
  ): UseMutationResult<
         Awaited<ReturnType<typeof deleteProject>>,
         TError,
-        {projectId: number},
+        {projectId: number;params?: DeleteProjectParams},
         TContext
       > => {
       return useMutation(getDeleteProjectMutationOptions(options));

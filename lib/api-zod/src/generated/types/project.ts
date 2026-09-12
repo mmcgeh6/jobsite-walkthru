@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.30.0
+ * OpenAPI spec version: 0.31.0
  */
 
 export interface Project {
@@ -13,6 +13,9 @@ export interface Project {
   created_at: string;
   /** How many reports are filed under this jobsite. A client needs it to know whether deleteProject can be offered at all, and to say why not when it cannot. Counting client-side would mean listing every report from a phone on a jobsite connection. */
   report_count: number;
-  /** Uploads still queued or running for this jobsite. Counted separately from report_count because it blocks deletion for a different reason and needs a different sentence: an upload in flight will become a report, and telling a PM that reports are in the way when the real blocker is a stuck upload sends them looking for something that does not exist. Uploads that FAILED are deliberately NOT counted here: deleteProject removes them, so they never block. */
+  /** Uploads still queued or running for this jobsite. Counted separately from report_count because it blocks deletion for a different reason and needs a different sentence: an upload in flight will become a report, and telling a PM that reports are in the way when the real blocker is a stuck upload sends them looking for something that does not exist. Uploads that FAILED are deliberately NOT counted here: deleteProject removes them, so they never block. They are counted by failed_upload_count instead. */
   active_upload_count: number;
+  /** Uploads that FAILED against this jobsite. They do not block deletion, which is why they are not in active_upload_count, but deleteProject REMOVES them, so a client offering that control has to be able to say so before the tap.
+  It counts ROWS, not recordings, and the difference is deliberate: a failed upload's walkthrough is held for a bounded time and a bounded number of bytes, so a counted row may have had its footage reclaimed already. A client must not promise a recording still exists, only that anything still stored goes with the jobsite. */
+  failed_upload_count: number;
 }
