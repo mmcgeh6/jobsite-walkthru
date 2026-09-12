@@ -814,6 +814,39 @@ export class DropboxSyncError extends Error {
 }
 
 /**
+ * The jobsite folder this report was delivered into is no longer in Dropbox.
+ *
+ * A SIBLING OF `DropboxSyncError`, NOT A SUBCLASS, and that is the whole
+ * decision. A subclass would have to carry a `kind`, `permanent` is the only
+ * honest one for a folder that is provably gone, and `syncOne`'s catch
+ * dead-letters anything permanent it is handed. The sweeper and the link
+ * lookup are not as far apart as they read either: `registerLinker` casts the
+ * sweeper's own uploader into the linker map, so the object raising this is the
+ * object the sweeper holds. One future line wiring this type into the delivery
+ * path would then destroy a client deliverable that only SQL brings back. As a
+ * sibling the same mistake costs one retry.
+ *
+ * `DropboxRowError` in `dropbox-client.ts` is the precedent, same feature and
+ * the same reason: a failure that belongs to one object rather than to the
+ * account cannot be expressed by a type whose every branch is about the
+ * account.
+ *
+ * Raised by `folderLink` only, and only once `assertParentExists` has proven
+ * the configured root IS there, within its ten minute proof window rather than
+ * on this request necessarily. Dropbox answers the same `path/not_found` for
+ * both, and without that second question one wrong character in
+ * `DROPBOX_ROOT_FOLDER` would tell every project manager on every jobsite that
+ * their folder had been deleted. What the window costs, and why paying it is
+ * cheaper than the round trip, is argued at `assertFolderIsTheMissingHalf`.
+ */
+export class DropboxFolderMissingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DropboxFolderMissingError";
+  }
+}
+
+/**
  * Implemented by `dropbox-client.ts`, which is the only file in the sweeper that
  * knows about HTTP. Nothing here does.
  *

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.29.0
+ * OpenAPI spec version: 0.30.0
  */
 import type { ProofreadEditField } from './proofreadEditField';
 

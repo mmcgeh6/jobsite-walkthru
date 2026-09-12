@@ -167,7 +167,8 @@ vi.mock("../lib/dropbox-sync-runner", async (importOriginal) => ({
 // resolver, because the malformed-path refusal is its validation rather than the
 // route's, and mocking it everywhere would move that guarantee out of reach.
 const { folderLinkResolver } = await import("../lib/dropbox-folder-link");
-const { DropboxSyncError } = await import("../lib/dropbox-sync-runner");
+const { DropboxSyncError, DropboxFolderMissingError } =
+  await import("../lib/dropbox-sync-runner");
 
 let app: express.Express;
 let tempDataDir: string;
@@ -340,6 +341,11 @@ describe("POST /reports/:reportId/dropbox-folder-link", () => {
     const res = await post();
     expect(res.status).toBe(409);
     expect(res.body.reason).toBe("folder_unknown");
+    // The sentence on THIS side of the same condition, so the pair cannot be
+    // swapped without a test saying so.
+    expect(res.body.error).toBe(
+      "The folder for this report cannot be worked out.",
+    );
     // Refused BEFORE Dropbox was asked, so nothing was shared.
     expect(folderLink).not.toHaveBeenCalled();
     // The OTHER diagnosis. Same answer to the PM, different sentence for
@@ -383,6 +389,43 @@ describe("POST /reports/:reportId/dropbox-folder-link", () => {
     withLinker();
     const res = await request(app).post("/0x10/dropbox-folder-link");
     expect(res.status).toBe(400);
+  });
+
+  it("refuses with folder_missing when the jobsite folder is gone from Dropbox", async () => {
+    // The third party's own sentence, which names the client's folder and the
+    // fact it was deleted. It is useful in a log and it is not this API's to
+    // put in a browser.
+    const LEAK = "/TME - Houston Sales Folder/_Site Visits/willow-bend-4";
+    withLinker(async () => {
+      throw new DropboxFolderMissingError(`Dropbox has no folder at ${LEAK}`);
+    });
+    queryResults = [
+      [{ reportId: 12, syncedAt: new Date(), dropboxPath: RELATIVE }],
+    ];
+
+    const res = await post();
+    // 409, NOT 502. A 502 says the third party failed and the answer may
+    // differ next time, and the panel offers a Retry on exactly that reading.
+    // Nothing about this one changes until somebody restores the folder.
+    expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("folder_missing");
+    // THE SENTENCE TOO, because the arm now picks three values off one
+    // condition. With only the reason and the log line asserted, swapping the
+    // two `error` strings passes every test in this file.
+    expect(res.body.error).toBe(
+      "This jobsite's folder was moved, renamed or deleted in Dropbox.",
+    );
+    expect(JSON.stringify(res.body)).not.toContain(LEAK);
+    expect(JSON.stringify(res.body)).not.toContain("Dropbox has no folder");
+    // Its OWN sentence in the log. The arm it shares answers for a stored path
+    // that is malformed, and reading "not the shape the sweeper writes" about a
+    // folder somebody deleted would send the next reader to the database.
+    expect(logged).toEqual([
+      {
+        level: "warn",
+        msg: "the Dropbox folder a delivered report was filed into is no longer there",
+      },
+    ]);
   });
 
   it("answers 502 with no Dropbox prose in the body when Dropbox fails", async () => {

@@ -3062,12 +3062,17 @@ check(
     `(link=${resolved.link ? "yes" : "NO"}, push=${resolved.push ? "yes" : "NO"}, anchor=${resolved.anchor ? "yes" : "NO"}, row=${resolved.row ? "yes" : "NO"})`,
   );
 
-  // THREE SHAPES, because the arm has three and only one of them was measured.
-  // The generic sentence is the shortest and fits one line; `no_folder_yet` is
-  // longer and wraps, which is the case the component's argument against a
-  // reserved height rests on and which nothing exercised; `folder_unknown`
-  // renders NO Retry at all, so the arm is text only and the recovery control
-  // should not move by a single pixel.
+  // FOUR SHAPES, because the arm has four and only one of them was measured.
+  // Measured lengths of the sentences the component can render: generic 44,
+  // `no_folder_yet` 49, `folder_unknown` 49, `folder_missing` 62. The generic
+  // one fits a line; the others wrap to two, which is the case the component's
+  // argument against a reserved height rests on and which nothing exercised.
+  // `folder_missing` is the longest and therefore the one that says how far
+  // this row can grow: at 97 characters an earlier draft of it took a THIRD
+  // line and moved the recovery control 1078 to 1082, which is what the pair of
+  // position checks below exists to refuse. `folder_unknown` and
+  // `folder_missing` render NO Retry at all, so those arms are text only and
+  // the recovery control should not move by a single pixel.
   const SHAPES = [
     {
       label: "the generic failure",
@@ -3088,6 +3093,27 @@ check(
       body: { error: "cannot work out the folder", reason: "folder_unknown" },
       status: 409,
       sentence: /folder link is not available/i,
+      expectRetry: false,
+    },
+    {
+      // The jobsite folder is gone from Dropbox. Same no-Retry arm as the one
+      // above and a DIFFERENT sentence, which is why it is measured rather
+      // than assumed covered: at 97 characters it is twice the length of any
+      // other and it is the one that decides how many lines this row can grow
+      // to at 390px.
+      label: "the folder that is gone from Dropbox",
+      body: {
+        error:
+          "This jobsite's folder was moved, renamed or deleted in Dropbox.",
+        reason: "folder_missing",
+      },
+      status: 409,
+      // THE WHOLE SENTENCE, second clause included. Matching the first clause
+      // alone would stay green if the clause naming the delivered copy were
+      // deleted, and that clause is what stops this row contradicting the
+      // delivery date two rows above it.
+      sentence:
+        /this jobsite's folder was moved, renamed or deleted in dropbox/i,
       expectRetry: false,
     },
   ];

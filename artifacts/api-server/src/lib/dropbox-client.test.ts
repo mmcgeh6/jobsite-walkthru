@@ -10,7 +10,11 @@ import {
   proofKey,
   toApiArgHeader,
 } from "./dropbox-client";
-import { DropboxSyncError, MAX_SYNC_PDF_BYTES } from "./dropbox-sync-runner";
+import {
+  DropboxFolderMissingError,
+  DropboxSyncError,
+  MAX_SYNC_PDF_BYTES,
+} from "./dropbox-sync-runner";
 import { DropboxRowError } from "./dropbox-client";
 
 // ASSERT THE ARGUMENTS, NOT JUST THE CALL.
@@ -333,6 +337,23 @@ describe("classifyDropboxFailure", () => {
     );
     expect(err.message).toContain("409");
     expect(err.message).toContain("path/conflict/file");
+  });
+
+  it("still calls a missing path transient, which is what delivery needs", () => {
+    // THE DELIVERY GUARD. `folderLink` now reads `path/not_found` as a jobsite
+    // folder that is gone, which is right for a READ on one report. This
+    // function is the SWEEPER's judge, where the same tag means the upload
+    // could not land, and a permanent verdict there dead-letters a client
+    // deliverable that only SQL brings back. The two paths must keep
+    // disagreeing, so the disagreement is pinned from this side too.
+    expect(
+      classifyDropboxFailure(
+        409,
+        { error_summary: "path/not_found/" },
+        "",
+        null,
+      ).kind,
+    ).toBe("transient");
   });
 });
 
@@ -2068,14 +2089,148 @@ describe("folderLink", () => {
     ]);
     await c.folderLink(FOLDER, AbortSignal.timeout(5_000));
     // `ensureFolder` and `uploadPdf` both run that guard because they CREATE
-    // something. This reads an existing delivered folder, so a metadata probe
-    // would be a round trip that buys nothing: Dropbox answers `path/not_found`
-    // for a missing folder anyway.
+    // something. This reads an existing delivered folder, so on the path where
+    // Dropbox answers there is nothing to probe: the guard runs only once
+    // `path/not_found` has come back, to say which segment of the path is the
+    // one that is missing.
     expect(calls.map((c) => c.url)).toEqual([
       "https://api.dropboxapi.com/oauth2/token",
       "https://api.dropboxapi.com/2/users/get_current_account",
       "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings",
     ]);
+  });
+
+  /**
+   * A JOBSITE FOLDER THAT IS NO LONGER THERE, told apart from a root that is no
+   * longer there.
+   *
+   * Both arrive as the same tag. Measured against the real account on
+   * 2026-09-11 with a path that has never existed: the create answers
+   * `409 path/not_found/`, and so does `list_shared_links`, which is the call
+   * every folder after its first link takes. Dropbox does not say WHICH segment
+   * of the path is missing, and the two answers want opposite handling: one
+   * jobsite folder gone is a property of this report, while the configured root
+   * gone is one bad character in a dashboard setting failing every report at
+   * once. `assertParentExists` is what separates them, and it already memos a
+   * proven parent for ten minutes, so the extra probe is paid at most once per
+   * root per window and only on a path that has already failed.
+   */
+  const pathNotFound = () => ({
+    status: 409,
+    body: JSON.stringify({
+      error: { ".tag": "path", path: { ".tag": "not_found" } },
+      error_summary: "path/not_found/",
+    }),
+  });
+
+  it("names the jobsite folder as gone when the create cannot find it and the root is there", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      pathNotFound(),
+      folderFound(),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxFolderMissingError);
+
+    // The probe asks about the PARENT, never about the folder that just failed:
+    // asking Dropbox the same question twice would answer the same way and
+    // prove nothing.
+    const probe = calls.at(-1)!;
+    expect(probe.url).toBe("https://api.dropboxapi.com/2/files/get_metadata");
+    expect(JSON.parse(String(probe.body))).toEqual({
+      path: "/TME - Houston Sales Folder/_Site Visits",
+    });
+  });
+
+  it("keeps a missing ROOT transient when the create cannot find the folder", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      pathNotFound(),
+      pathNotFound(),
+    ]);
+
+    // NOT the new type, and this is the half that protects the population. A
+    // root named wrongly in the dashboard fails every report equally, so a
+    // permanent verdict here would tell every PM on every jobsite that their
+    // folder had been deleted.
+    const err = await c.folderLink(FOLDER, AbortSignal.timeout(5_000)).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).not.toBeInstanceOf(DropboxFolderMissingError);
+    expect(err).toMatchObject({ kind: "transient" });
+  });
+
+  it("names the jobsite folder as gone when the LIST cannot find it and the root is there", async () => {
+    // The path every folder that has ever had a link takes: the create answers
+    // the conflict, and the lookup that follows is the one that meets the
+    // missing folder. A fix on the create alone would never fire for them.
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      pathNotFound(),
+      folderFound(),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxFolderMissingError);
+  });
+
+  it("keeps a missing ROOT transient when the LIST cannot find the folder", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      pathNotFound(),
+      pathNotFound(),
+    ]);
+
+    const err = await c.folderLink(FOLDER, AbortSignal.timeout(5_000)).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).not.toBeInstanceOf(DropboxFolderMissingError);
+    expect(err).toMatchObject({ kind: "transient" });
+  });
+
+  /**
+   * THE VERDICT CAN REST ON A PROOF UP TO TEN MINUTES OLD, and this pins that
+   * rather than leaving it to be discovered.
+   *
+   * `registerLinker` casts the sweeper's own uploader into the linker map, so
+   * in production the object answering this lookup is the object that has been
+   * creating folders all morning, and every `ensureFolder` proves the shared
+   * root for `PARENT_PROOF_TTL_MS`. The probe then costs nothing and asks
+   * nothing, which is the point of the memo and is also the whole of the ten
+   * minute window argued at `assertFolderIsTheMissingHalf`.
+   *
+   * A guard, so it could not be red before the code existed. Mutation-checked
+   * instead: deleting the memo hit in `assertParentExists` makes the probe fire
+   * and the fixture run out, and this test goes red.
+   */
+  it("trusts a root proven minutes ago rather than probing again", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      folderFound(),
+      { status: 200 },
+      pathNotFound(),
+      // NOTHING QUEUED FOR A PROBE, deliberately: `fakeFetch` throws when it
+      // runs out, so a client that asked again fails here rather than passing.
+    ]);
+    await c.ensureFolder(FOLDER, AbortSignal.timeout(5_000));
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxFolderMissingError);
+
+    // THE ROUND TRIP THAT DID NOT HAPPEN, asserted by count rather than left
+    // to the absence of a crash: the one `get_metadata` on the wire is
+    // `ensureFolder`'s own, and the verdict above was reached on its memo.
+    expect(calls.filter((k) => k.url.endsWith("/get_metadata"))).toHaveLength(
+      1,
+    );
   });
 });
 

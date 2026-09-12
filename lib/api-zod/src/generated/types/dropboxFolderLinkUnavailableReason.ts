@@ -3,11 +3,11 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.29.0
+ * OpenAPI spec version: 0.30.0
  */
 
 /**
- * `delivery_off` means this server is not sending reports to Dropbox at all, so no folder exists yet and the panel already says so. `no_folder_yet` means this report has never been delivered. `folder_unknown` means it HAS been delivered but the recorded path cannot be read, which is why the two are not one value: the panel must not tell a PM nothing has been delivered while a delivery date is on screen two lines above.
+ * `delivery_off` means this server is not sending reports to Dropbox at all, so no folder exists yet and the panel already says so. `no_folder_yet` means this report has never been delivered. `folder_unknown` means it HAS been delivered but the recorded path cannot be read, which is why the two are not one value: the panel must not tell a PM nothing has been delivered while a delivery date is on screen two lines above. `folder_missing` means the path is readable and Dropbox no longer has a folder there, so the folder was moved, renamed or deleted after delivery. A separate value from `folder_unknown` because it is the one the reader can act on, and because no retry changes it: a client offering a retry on this answer offers a control that cannot work.
  */
 export type DropboxFolderLinkUnavailableReason = typeof DropboxFolderLinkUnavailableReason[keyof typeof DropboxFolderLinkUnavailableReason];
 
@@ -16,4 +16,5 @@ export const DropboxFolderLinkUnavailableReason = {
   delivery_off: 'delivery_off',
   no_folder_yet: 'no_folder_yet',
   folder_unknown: 'folder_unknown',
+  folder_missing: 'folder_missing',
 } as const;
