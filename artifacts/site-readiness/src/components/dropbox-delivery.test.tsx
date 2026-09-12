@@ -833,6 +833,79 @@ describe("DropboxDelivery, the folder link", () => {
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 
+  it("says the jobsite folder is gone, with no Retry, when Dropbox no longer has it", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse(
+            {
+              error: "This report's folder is no longer in Dropbox.",
+              reason: "folder_missing",
+            },
+            { status: 409 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    expect(
+      await screen.findByText(
+        /this jobsite's folder was moved, renamed or deleted in dropbox/i,
+        VISIBLE_REASON,
+      ),
+    ).toBeInTheDocument();
+    // NO RETRY. Somebody has to put the folder back in Dropbox; a second
+    // lookup answers the same thing for as long as it is gone, and this panel
+    // already refuses a control that cannot change its own answer.
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+    // AND NEITHER SIBLING SENTENCE. Both are reachable from this same arm and
+    // both would be wrong here: one says the path cannot be read, which is
+    // exactly what this one proves it can, and the other denies a delivery the
+    // panel is reporting two rows above.
+    expect(screen.queryByText(/folder link is not available/i)).toBeNull();
+    expect(screen.queryByText(/nothing has reached dropbox/i)).toBeNull();
+    expect(screen.getByText("Delivered")).toBeInTheDocument();
+  });
+
+  /**
+   * THE DEFAULT FOR A REASON THIS BUNDLE HAS NEVER HEARD OF, which is a real
+   * state rather than a hypothetical one: the API deploys before the static
+   * site, so for one deploy window a newer server's vocabulary meets an older
+   * bundle, and this product's own deploy order guarantees that ordering.
+   *
+   * Every other test reaching the generic sentence gets there through a 502
+   * carrying NO reason at all, so the branch that decides what an unrecognised
+   * reason does was never driven. Flipping the `?? true` in
+   * `folderLinkRetryable` to `?? false` measured green before this existed,
+   * and what it would ship is a refusal silently losing its Retry.
+   *
+   * The Retry is asserted POSITIVELY. An absence assertion here would pass on
+   * the pending state, before the arm is on screen at all.
+   */
+  it("still offers Retry for a refusal reason this bundle has never heard of", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse(
+            { error: "the folder is frozen", reason: "folder_frozen" },
+            { status: 409 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    expect(
+      await screen.findByText(
+        /could not get a link to the folder/i,
+        VISIBLE_REASON,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /retry/i }),
+    ).toBeInTheDocument();
+    // AND NOT THE SERVER'S OWN PROSE. An unknown reason must not become a
+    // licence to render whatever sentence the body happened to carry.
+    expect(screen.queryByText(/the folder is frozen/i)).toBeNull();
+  });
+
   it("offers Retry when the lookup fails, without blaming delivery", async () => {
     const fetchStub = stubFetch((url) =>
       url.includes("dropbox-folder-link")
@@ -1166,6 +1239,51 @@ describe("DropboxDelivery, the folder link", () => {
       name: /open the jobsite folder/i,
     });
     await waitFor(() => expect(document.activeElement).toBe(link));
+  });
+
+  /**
+   * A RETRY THAT ANSWERS "NEVER" MUST LAND ITS FOCUS SOMEWHERE TOO.
+   *
+   * Reachable without anything odd happening: the first lookup fails with a
+   * 502, which paints the Retry, and the second answers `folder_missing`
+   * because the folder went in between, or because the first failure was the
+   * timeout ahead of the same answer. The Retry is then removed under the
+   * finger that just pressed it, and the successor it was written for, the
+   * folder link, is not on the page in this arm. Measured before the fix:
+   * `document.activeElement` came back as `body`.
+   *
+   * ASSERTED ON THE PARAGRAPH, not on "not body", for the reason the success
+   * case states: ruling out body passes on the wrong one of the two states it
+   * conflates. The paragraph is the right successor because it is the thing
+   * that replaced the button, and it carries the sentence explaining why the
+   * button went away.
+   */
+  it("lands the focus on the reason when the retry answers with a failure that has no Retry", async () => {
+    let calls = 0;
+    stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      calls += 1;
+      return calls === 1
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : jsonResponse(
+            {
+              error: "This report's folder is no longer in Dropbox.",
+              reason: "folder_missing",
+            },
+            { status: 409 },
+          );
+    });
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    retry.focus();
+    await userEvent.click(retry);
+
+    const reason = await screen.findByText(
+      /this jobsite's folder was moved, renamed or deleted in dropbox/i,
+      VISIBLE_REASON,
+    );
+    await waitFor(() => expect(document.activeElement).toBe(reason));
   });
 
   /**

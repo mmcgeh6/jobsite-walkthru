@@ -70,6 +70,7 @@ import {
   activeDropboxSyncEpoch,
   isDropboxDeliveryRunning,
   activeDropboxFolderLink,
+  DropboxFolderMissingError,
   DropboxSyncError,
   activeDropboxLeaseSeconds,
 } from "../lib/dropbox-sync-runner";
@@ -4042,7 +4043,14 @@ router.post(
         err,
         deadline,
         (e) => e instanceof DropboxSyncError,
-        (e) => e instanceof DropboxSyncError && e.kind === "permanent",
+        // BOTH TYPES, and the second is a sibling of the first rather than a
+        // subclass for a reason written where it is declared: a `permanent`
+        // kind is what the sweeper dead-letters on, and the object raising it
+        // is the object the sweeper holds. Here the two mean the same thing,
+        // which is that no retry changes this answer.
+        (e) =>
+          (e instanceof DropboxSyncError && e.kind === "permanent") ||
+          e instanceof DropboxFolderMissingError,
       );
 
       if (verdict === "abandoned") {
@@ -4073,15 +4081,34 @@ router.post(
       }
 
       if (verdict === "unusable") {
-        // A stored path that is not the shape the sweeper writes. The row is
-        // wrong and no retry helps, so it is the same answer as a missing path.
+        // TWO DIAGNOSES SHARE THIS ARM, and they are told apart here because
+        // the reader they each need is different. A stored path that is not
+        // the shape the sweeper writes sends somebody to the database; a
+        // folder deleted in Dropbox sends somebody to Dropbox. Answering both
+        // with "not the shape the sweeper writes" would have sent every reader
+        // to the wrong one.
+        const missing = err instanceof DropboxFolderMissingError;
         req.log.warn(
           { err, reportId },
-          "refusing to name a Dropbox folder from a stored path that is not the shape the sweeper writes",
+          missing
+            ? "the Dropbox folder a delivered report was filed into is no longer there"
+            : "refusing to name a Dropbox folder from a stored path that is not the shape the sweeper writes",
         );
+        // A FIXED STRING EITHER WAY. `DropboxFolderMissingError` builds the
+        // folder's full path into its message so the log names it, and that
+        // path is a third party's prose about the client's own storage. The
+        // panel says what this means from the `reason` alone.
+        //
+        // JOBSITE rather than report, matching the panel: one Dropbox folder
+        // holds every report for the site. Nothing renders this string, but it
+        // is the one `buildErrorMessage` folds into `ApiError.message`, so it
+        // is what reaches a log or an error report, and two nouns for one
+        // folder is how the next reader learns the wrong model.
         res.status(409).json({
-          error: "The folder for this report cannot be worked out.",
-          reason: "folder_unknown",
+          error: missing
+            ? "This jobsite's folder was moved, renamed or deleted in Dropbox."
+            : "The folder for this report cannot be worked out.",
+          reason: missing ? "folder_missing" : "folder_unknown",
         });
         return;
       }

@@ -9,6 +9,7 @@ import { openRegularFile } from "./open-regular-file";
 import type { WalkthroughUploader } from "./walkthrough-archive";
 import type { WalkthroughPurger } from "./walkthrough-purge";
 import {
+  DropboxFolderMissingError,
   DropboxSyncError,
   MAX_SYNC_PDF_BYTES,
   type DropboxUploader,
@@ -1827,6 +1828,10 @@ class DropboxRestUploader implements DropboxUploader {
       );
     }
 
+    if (summary.startsWith("path/not_found")) {
+      await this.assertFolderIsTheMissingHalf(folderPath, signal);
+    }
+
     if (summary.startsWith("shared_link_already_exists")) {
       return this.existingFolderLink(raw, folderPath, pathRoot, signal);
     }
@@ -1836,6 +1841,48 @@ class DropboxRestUploader implements DropboxUploader {
       parsed,
       raw,
       res.headers.get("retry-after"),
+    );
+  }
+
+  /**
+   * Dropbox said something on this path is not there. Say WHICH half.
+   *
+   * `path/not_found` names no segment, and the two segments want opposite
+   * answers: the jobsite folder gone is a property of this one report, while
+   * the configured root gone fails every report at once. `assertParentExists`
+   * already answers exactly that question, throws transient when the parent is
+   * missing, and memos a proven parent for ten minutes, so the probe costs at
+   * most one round trip per root per window and only on a lookup that has
+   * already failed.
+   *
+   * THE PROOF MAY BE UP TO `PARENT_PROOF_TTL_MS` OLD, and that is accepted
+   * rather than overlooked. The sweeper's uploader IS this object, so its own
+   * `ensureFolder` warms the root's proof for every jobsite at once; inside
+   * that window a root deleted in Dropbox is reported to a PM as their jobsite
+   * folder being gone. Three things bound it and together they make the
+   * cheaper answer the right one. It is self-healing, because the memo expires
+   * and nothing can rewrite it while the root is gone. It is only reachable
+   * for a root that was proven PRESENT minutes earlier, so the failure this
+   * discrimination exists for, a misconfigured `DROPBOX_ROOT_FOLDER`, is never
+   * proven and never takes this path. And the wrong sentence still sends the
+   * reader to Dropbox, which is where the problem is. Bypassing the memo here
+   * would buy a ten minute window at the cost of a round trip on a shared rate
+   * limit that report delivery spends.
+   *
+   * Returns nothing on purpose: it always ends by throwing, either the
+   * transient the parent check raises or the missing-folder error below. The
+   * callers still read as `await this...; throw ...` so that a future edit
+   * deleting the throw leaves dead code rather than a silent fall-through.
+   */
+  private async assertFolderIsTheMissingHalf(
+    folderPath: string,
+    signal: AbortSignal,
+  ): Promise<never> {
+    await this.assertParentExists(folderPath, signal);
+    throw new DropboxFolderMissingError(
+      `Dropbox has no folder at ${folderPath}, and the folder above it is ` +
+        `there, so the jobsite folder itself has been moved, renamed or ` +
+        `deleted in Dropbox. No retry brings it back.`,
     );
   }
 
@@ -1946,6 +1993,14 @@ class DropboxRestUploader implements DropboxUploader {
         failure = JSON.parse(raw) as DropboxErrorBody;
       } catch {
         /* text/plain, as rate limits are; raw is still the useful part */
+      }
+      // THE SAME QUESTION AS THE CREATE, AND THIS IS THE COPY THAT RUNS. Only
+      // the first call for a folder can reach the create's own not_found;
+      // every folder that has ever had a link comes through the conflict and
+      // meets the missing folder here instead. Classifying on the create alone
+      // would leave the common ordering answering 502 with a Retry.
+      if ((failure?.error_summary ?? "").startsWith("path/not_found")) {
+        await this.assertFolderIsTheMissingHalf(folderPath, signal);
       }
       throw classifyDropboxFailure(
         res.status,

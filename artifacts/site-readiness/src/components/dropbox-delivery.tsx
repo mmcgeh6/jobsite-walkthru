@@ -6,9 +6,14 @@ import {
   requestDropboxFolderLink,
 } from "@workspace/api-client-react";
 import { RetryButton } from "@/components/retry-button";
+import { reasonOf } from "@/lib/api-errors";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { ExternalLink } from "lucide-react";
-import type { DropboxSync, Report } from "@workspace/api-client-react";
+import type {
+  DropboxFolderLinkUnavailableReason,
+  DropboxSync,
+  Report,
+} from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
 import {
   AlertTriangle,
@@ -225,46 +230,133 @@ function isDropboxUrl(url: unknown): url is string {
 }
 
 /**
+ * WHAT EACH REFUSAL MEANS ON SCREEN, in one table keyed by the server's reason.
+ *
+ * ONE RECORD RATHER THAN TWO FUNCTIONS, and the typing is the point rather
+ * than the tidiness. `Record<DropboxFolderLinkUnavailableReason, ...>` is keyed
+ * by the generated union, so the day the API grows another reason this file
+ * fails to COMPILE until somebody decides what it says and whether a Retry can
+ * help.
+ *
+ * WHAT THAT ADDS IS THE COMPILE FAILURE, not a runtime change: both fallbacks
+ * below survive deliberately, because a value this bundle has never heard of
+ * really is best served by the generic sentence and a Retry. What the two
+ * functions this replaces could not do was make anyone NOTICE. They defaulted
+ * in opposite directions and silently, so a reason added to the contract paints
+ * a sentence about a third party failing next to a control that cannot work,
+ * which is precisely the pair this card is fixing, and nothing would have
+ * failed to say so.
+ *
+ * Keyed off the server's `reason`, never off its prose: matching an English
+ * sentence would couple this component to wording the API is free to reword,
+ * and the reason enum exists on that operation precisely so it does not have
+ * to.
+ *
+ * The three sentences are DIFFERENT on purpose and collapsing any two is the
+ * trap. `folder_unknown` and `folder_missing` are both only reachable once a
+ * report HAS been delivered, so the panel is already showing a delivery date
+ * two rows above; saying nothing has reached Dropbox in either would deny a
+ * delivery this panel is itself reporting.
+ *
+ * `retryable: false` on `folder_missing` is the whole of this arm. Nothing
+ * changes until somebody puts the folder back in Dropbox, so a Retry there is
+ * a control whose only effect is another identical failure, and it is the one
+ * a PM presses hardest. Same argument as `folder_unknown`, whose own server
+ * side raises it as permanent for exactly that reason.
+ */
+const FOLDER_LINK_REFUSALS: Record<
+  DropboxFolderLinkUnavailableReason,
+  { sentence: string | null; retryable: boolean }
+> = {
+  // `null` because this one has no sentence of its own and never needed one:
+  // the panel does not ask for a link at all while delivery is switched off,
+  // so this row exists to keep the table exhaustive rather than to be read.
+  // Spelled out rather than given the generic sentence, which would quietly
+  // take the offline wording away from a state that can reach it.
+  delivery_off: { sentence: null, retryable: true },
+  no_folder_yet: {
+    sentence: "Nothing has reached Dropbox for this jobsite yet.",
+    retryable: true,
+  },
+  folder_unknown: {
+    sentence: "The folder link is not available for this report.",
+    retryable: false,
+  },
+  folder_missing: {
+    // PER JOBSITE, not per report, because that is what a Dropbox folder holds:
+    // every report for the site plus its walkthroughs.
+    //
+    // THE SECOND CLAUSE IS LOAD-BEARING, and it is there because of what sits
+    // two rows above it. This arm is only reachable once a report HAS been
+    // delivered, so the status line is reading "Dropbox has this version, sent
+    // three days ago" in the present tense while this line says the folder is
+    // gone. Both are true, one about a past delivery and one about the storage
+    // now, and a panel that states them as two bare facts asks a PM to
+    // reconcile them on a phone. Naming the delivered copy joins them into one
+    // story.
+    //
+    // THE THREE CAUSES, not the consequence, and two earlier drafts got this
+    // wrong in the same way. The server proves exactly one thing: nothing is at
+    // the path this report was filed under. "No longer in Dropbox" and "Dropbox
+    // no longer has it" both read as deletion, and both are simply FALSE for a
+    // folder somebody renamed, where every file is still there under a name
+    // nothing here can guess. Naming the three causes claims only what was
+    // proven, and it is the sentence that tells a PM where to look, which
+    // matters on an arm that deliberately offers no control.
+    //
+    // It also stops contradicting the status line two rows above. This arm is
+    // only reachable on a delivered report, so the panel is reading "Dropbox
+    // has this version, sent three days ago" at the same time; a sentence
+    // asserting the copy is gone puts two conflicting facts in one viewport,
+    // while a sentence about the FOLDER moving explains the missing link and
+    // leaves the delivery standing.
+    //
+    // AND IT IS THIS SHORT BECAUSE THE ROW CANNOT GROW. The reason sits inside
+    // a row that floors at 44px, so two lines fit and a third pushes the
+    // recovery control down the screen. The browser gate measures exactly that
+    // and refused a 97 character draft at 390px: the push control moved 1078 to
+    // 1082. A longer, clearer sentence is not available here; it costs a
+    // control moving under a thumb.
+    sentence: "This jobsite's folder was moved, renamed or deleted in Dropbox.",
+    retryable: false,
+  },
+};
+
+/**
+ * `Object.hasOwn` rather than a bare index, because the key is a string this
+ * server chose and `constructor` or `toString` would otherwise resolve to
+ * something inherited and truthy. Nothing reads it that way today, both
+ * consumers below pull a field off it, but the guard is what keeps the
+ * compile-time exhaustiveness above from quietly stopping at the boundary where
+ * a runtime string meets the table.
+ */
+function folderLinkRefusal(
+  error: unknown,
+): { sentence: string | null; retryable: boolean } | undefined {
+  const reason = reasonOf(error);
+  return reason !== undefined && Object.hasOwn(FOLDER_LINK_REFUSALS, reason)
+    ? FOLDER_LINK_REFUSALS[reason as DropboxFolderLinkUnavailableReason]
+    : undefined;
+}
+
+/**
  * Whether pressing Retry could ever change the answer.
  *
- * `folder_unknown` comes from a stored path that is not the shape the sweeper
- * writes. The server raises it as permanent precisely because no retry helps, so
- * a Retry button there is a control whose only effect is another request that
- * fails identically, for ever. That contradicts this panel's own rule about
- * controls carrying a visible reason, and it is the human half of the
- * rate-limit problem the server now caches failures to bound: the one failure a
- * PM is most likely to press repeatedly is the one that can never clear.
+ * An unrecognised failure stays retryable, and that default is right rather
+ * than lazy: everything that is NOT one of the reasons above is a 502, a
+ * timeout or a dropped connection, and every one of those can come out
+ * differently on the next attempt.
  */
 function folderLinkRetryable(error: unknown): boolean {
-  const reason = (error as { data?: { reason?: unknown } } | null | undefined)
-    ?.data?.reason;
-  return reason !== "folder_unknown";
+  return folderLinkRefusal(error)?.retryable ?? true;
 }
 
 /**
  * What to say when the folder link cannot be fetched.
- *
- * Keyed off the server's `reason`, never off its prose: matching an English
- * sentence would couple this component to wording the API is free to reword, and
- * the reason enum exists on that operation precisely so it does not have to.
- *
- * `folder_unknown` and `no_folder_yet` are DIFFERENT sentences, and collapsing
- * them is the trap. `folder_unknown` is only reachable once a report HAS been
- * delivered, so the panel is already showing a delivery date two rows above;
- * saying nothing has reached Dropbox there contradicts it, on the panel that
- * exists because a report the sweeper gave up on used to look identical to one
- * just delivered.
  */
 function folderLinkMessage(error: unknown): string {
-  const reason = (error as { data?: { reason?: unknown } } | null | undefined)
-    ?.data?.reason;
-
-  if (reason === "folder_unknown") {
-    return "The folder link is not available for this report.";
-  }
-  if (reason === "no_folder_yet") {
-    return "Nothing has reached Dropbox for this jobsite yet.";
-  }
+  const refusal = folderLinkRefusal(error);
+  if (refusal?.sentence) return refusal.sentence;
   // Offline included. React Query is configured with networkMode "always" here
   // so a lost connection arrives as a real failure rather than a paused query
   // that spins for ever, and this is the sentence it lands on. Lifted verbatim
@@ -552,11 +644,14 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * already use, and the visible sentence has stopped claiming to be a live
    * region so the same words are not announced twice.
    *
-   * THE ARM THAT MATTERS MOST IS `folder_unknown`. It offers no Retry at all,
-   * so it has no `aria-describedby` either, and until this region existed the
-   * reason that folder cannot be shown reached a screen reader through NOTHING,
+   * THE ARMS THAT MATTER MOST ARE THE ONES THAT OFFER NO RETRY, today
+   * `folder_unknown` and `folder_missing`. With no control there is no
+   * `aria-describedby` either, and until this region existed the reason that
+   * folder cannot be shown reached a screen reader through NOTHING,
    * permanently, with no control to discover. Everywhere else this is the belt
-   * to the description's braces; there it is the only channel.
+   * to the description's braces; there it is the only channel. Phrased by the
+   * property rather than by a list of names, because the list is
+   * `FOLDER_LINK_REFUSALS` and it grows.
    *
    * `linkEnabled` IS THE FIRST BRANCH, not a decoration. This region sits
    * outside the row, so when delivery is switched off after a failure the
@@ -627,6 +722,27 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * is still true at the moment the arm disappears from under it.
    */
   const folderLinkRef = useRef<HTMLAnchorElement>(null);
+  /**
+   * THE OTHER SUCCESSOR, for the retry that ends without a link.
+   *
+   * A repeat lookup can answer with a refusal that carries no Retry of its
+   * own, which is reachable with nothing odd happening: the first attempt
+   * times out or 502s, the second says the jobsite folder is gone. The arm
+   * stays, the button under the finger does not, and the anchor the effect was
+   * written for is not on the page in this state, so `focus()` on a null ref
+   * was a no-op and `document.activeElement` came back as `body`.
+   *
+   * The paragraph is the right successor because it is what replaced the
+   * button and it carries the sentence saying why the button went away. It
+   * takes `tabIndex={-1}` to be focusable at all, which is programmatic focus
+   * only: it stays out of the tab order.
+   *
+   * A screen reader may then hear the sentence twice, once from the region
+   * above and once from the newly focused paragraph, and that trade is
+   * deliberate. The alternative is every keyboard user losing their place on a
+   * panel that took their focus and gave it to nothing.
+   */
+  const folderReasonRef = useRef<HTMLParagraphElement>(null);
   const retryHadFocus = useRef(false);
   /**
    * Whether the Retry is on screen AT ALL, mirroring the conditions the markup
@@ -660,7 +776,11 @@ export function DropboxDelivery({ report }: { report: Report }) {
     // was written for. `focus()` on a null ref is a no-op, so the paths with no
     // successor cost nothing and still clear the flag.
     retryHadFocus.current = false;
-    folderLinkRef.current?.focus();
+    // THE LINK FIRST, because when it is there it is the thing the PM was
+    // reaching for. The reason paragraph is the successor on the paths that
+    // end without one, and the paths with neither still cost nothing: `focus()`
+    // on a null ref is a no-op and the flag is already cleared.
+    (folderLinkRef.current ?? folderReasonRef.current)?.focus();
     // BOTH DEPENDENCIES, and the second is what makes the guard above
     // falsifiable rather than decorative. Keyed on `retryRendered` alone the
     // effect fires once at mount, while the query is still pending and there is
@@ -1120,9 +1240,25 @@ export function DropboxDelivery({ report }: { report: Report }) {
                   a row that may still be resolving. The handle is what keeps
                   both instruments pointed at the visible half. */}
               <p
+                ref={folderReasonRef}
                 id={folderReasonId}
                 data-folder-reason=""
-                className="text-muted-foreground font-normal text-xs"
+                // Programmatic focus only, never in the tab order. See
+                // `folderReasonRef` for the state that lands focus here.
+                //
+                // `focus-visible:` for the ring, MEASURED rather than assumed,
+                // because the assumption ran the other way and was wrong. In
+                // Chromium 151, `focus()` on this paragraph after the Retry was
+                // activated by keyboard matches `:focus-visible`; after a click
+                // or a tap it does not, and neither does a stray tap on the
+                // paragraph itself. So `focus:` would paint a 2px ring under
+                // the thumb of a PM who touched the sentence, on the phone this
+                // product is used on, while `focus-visible:` paints for exactly
+                // the keyboard user the ring exists for. `rename-project.tsx`
+                // uses `focus:` on its own refusal line and predates this
+                // measurement.
+                tabIndex={-1}
+                className="text-muted-foreground font-normal text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
               >
                 {folderFailureSentence}
               </p>

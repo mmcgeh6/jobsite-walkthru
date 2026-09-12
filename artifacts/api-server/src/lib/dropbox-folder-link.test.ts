@@ -9,6 +9,7 @@ import {
 import { FOLDER_LINK_DEADLINE_MS } from "../routes/reports";
 import {
   dropboxRelativePdfPath,
+  DropboxFolderMissingError,
   DropboxSyncError,
 } from "./dropbox-sync-runner";
 import type { DropboxFolderLinkClient } from "./dropbox-sync-runner";
@@ -401,6 +402,31 @@ describe("createFolderLinkResolver", () => {
     await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow(
       /dropbox said no/,
     );
+    expect(folderLink).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands back a missing folder as the same TYPE from the cache", async () => {
+    // The route reads this failure with `instanceof`, and the second caller
+    // gets it from the cache rather than from Dropbox. Anything that wrapped or
+    // re-created the error on the way out of the cache would answer 502 with a
+    // Retry on the second mount and 409 on the first, for one folder, with
+    // nothing on screen connecting the two.
+    let clock = 0;
+    const { linker, folderLink } = linkerWith(async () => {
+      throw new DropboxFolderMissingError("gone from Dropbox");
+    });
+    const r = createFolderLinkResolver({
+      now: () => clock,
+      failureTtlMs: 30_000,
+    });
+
+    await expect(
+      r.folderLinkFor(linker, RELATIVE, live()),
+    ).rejects.toBeInstanceOf(DropboxFolderMissingError);
+    clock = 29_999;
+    await expect(
+      r.folderLinkFor(linker, RELATIVE, live()),
+    ).rejects.toBeInstanceOf(DropboxFolderMissingError);
     expect(folderLink).toHaveBeenCalledTimes(1);
   });
 
