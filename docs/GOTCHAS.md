@@ -46,9 +46,9 @@ turns that off, this gate quietly goes back to being advisory.
 
 <a id="every-test-file-is-typechecked"></a>
 
-## Every test file is typechecked now, in all three packages, and one guard keeps it that way.
+## Every test file is typechecked now, in both packages, and one guard keeps it that way.
 
-**Every test file is typechecked now, in all three packages, and one guard
+**Every test file is typechecked now, in both packages, and one guard
 keeps it that way.** This entry used to say the opposite, at length, and the
 reason it is written out again rather than deleted is that the hole was
 reopenable from two different directions and neither is obvious.

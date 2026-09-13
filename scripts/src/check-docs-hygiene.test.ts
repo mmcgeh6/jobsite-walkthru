@@ -90,7 +90,10 @@ describe("the committed repository", () => {
   // the real function left a hand-copied version of this test green.
   const trackedFiles = (): string[] => listTracked(repoRoot);
 
-  it("passes its own check", () => {
+  // Scans every tracked file in-process. Alone it takes about 1s; under the
+  // concurrent root `pnpm run test` it loses the CPU race and passes the 5s
+  // default, the same way the two process tests further down do.
+  it("passes its own check", { timeout: 20_000 }, () => {
     const files = trackedFiles();
     const result = scan(files, (file) =>
       readFileSync(path.join(repoRoot, file), "utf8"),
@@ -1010,7 +1013,15 @@ describe("the gate as a process", () => {
   };
 
   const run = (root?: string, entry = script) =>
-    spawnSync(tsx, [entry], { encoding: "utf8", env: envFor(root) });
+    spawnSync(tsx, [entry], {
+      encoding: "utf8",
+      env: envFor(root),
+      // Below the vitest budget on purpose: spawnSync blocks the worker, so
+      // vitest cannot interrupt it, and a wedged child would be reported as
+      // the budget rather than as the child. Killing it first says which.
+      timeout: 15_000,
+      killSignal: "SIGKILL",
+    });
 
   // `withRepo` moved to `test-support.ts` when a third suite needed it. The
   // shared version also scrubs GIT_DIR and its siblings, which override `cwd`:
@@ -1021,14 +1032,24 @@ describe("the gate as a process", () => {
     fn: (root: string) => T,
   ) => withFixtureRepo("docs-hygiene", files, fn);
 
-  it("runs main at all, and exits 0 on the committed repository", () => {
-    const result = run();
-    // The stdout assertion is the load-bearing half. A broken invocation guard
-    // skips main() entirely, prints nothing and exits 0, so a status-only
-    // assertion is a dead instrument for exactly the failure it should catch.
-    expect(result.stdout).toContain("check-docs-hygiene: clean");
-    expect(result.status).toBe(0);
-  });
+  // Both process tests below spawn the gate over every tracked file. Alone
+  // they take under 2s; under the concurrent root `pnpm run test` they lose
+  // the CPU race and pass the 5s default, so they carry their own budget.
+  const PROCESS_TEST_TIMEOUT_MS = 20_000;
+
+  it(
+    "runs main at all, and exits 0 on the committed repository",
+    () => {
+      const result = run();
+      // The stdout assertion is the load-bearing half. A broken invocation
+      // guard skips main() entirely, prints nothing and exits 0, so a
+      // status-only assertion is a dead instrument for exactly the failure it
+      // should catch.
+      expect(result.stdout).toContain("check-docs-hygiene: clean");
+      expect(result.status).toBe(0);
+    },
+    PROCESS_TEST_TIMEOUT_MS,
+  );
 
   it("exits 1 and names the file and line on a real violation", () => {
     withRepo({ "a.md": "see /home/alice/notes/x.md\n" }, (root) => {
@@ -1075,35 +1096,39 @@ describe("the gate as a process", () => {
     }
   });
 
-  it("still runs when it is reached through a symlinked path", () => {
-    // The worst failure this gate can have, and it had it. Node resolves
-    // symlinks deriving `import.meta.url` and leaves `process.argv[1]` as
-    // typed, so an unresolved comparison made the entry-point guard FALSE and
-    // the process printed nothing and exited 0, having scanned no files. The
-    // exit-2 guard cannot save that: `scan` is never called, so there is no
-    // result to report. `/tmp` is a symlink on macOS, so this is ordinary use.
-    const dir = mkdtempSync(path.join(tmpdir(), "docs-hygiene-link-"));
-    try {
-      const link = path.join(dir, "repo");
-      symlinkSync(repoRoot, link, "dir");
-      const result = run(
-        undefined,
-        path.join(link, "scripts/src/check-docs-hygiene.ts"),
-      );
-      // The BANNER, over both streams, rather than the clean verdict. What is
-      // under test is whether main() ran; asserting "clean" couples that to
-      // whether the repository currently passes, so a real violation in any
-      // tracked file would fail this test under a heading about symlinks and
-      // send the next reader after the wrong thing. Exit 2 is still rejected:
-      // that is "nothing was checked", which is this defect in another form.
-      expect(`${result.stdout}${result.stderr}`).toContain(
-        "check-docs-hygiene:",
-      );
-      expect([0, 1]).toContain(result.status);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it(
+    "still runs when it is reached through a symlinked path",
+    () => {
+      // The worst failure this gate can have, and it had it. Node resolves
+      // symlinks deriving `import.meta.url` and leaves `process.argv[1]` as
+      // typed, so an unresolved comparison made the entry-point guard FALSE and
+      // the process printed nothing and exited 0, having scanned no files. The
+      // exit-2 guard cannot save that: `scan` is never called, so there is no
+      // result to report. `/tmp` is a symlink on macOS, so this is ordinary use.
+      const dir = mkdtempSync(path.join(tmpdir(), "docs-hygiene-link-"));
+      try {
+        const link = path.join(dir, "repo");
+        symlinkSync(repoRoot, link, "dir");
+        const result = run(
+          undefined,
+          path.join(link, "scripts/src/check-docs-hygiene.ts"),
+        );
+        // The BANNER, over both streams, rather than the clean verdict. What is
+        // under test is whether main() ran; asserting "clean" couples that to
+        // whether the repository currently passes, so a real violation in any
+        // tracked file would fail this test under a heading about symlinks and
+        // send the next reader after the wrong thing. Exit 2 is still rejected:
+        // that is "nothing was checked", which is this defect in another form.
+        expect(`${result.stdout}${result.stderr}`).toContain(
+          "check-docs-hygiene:",
+        );
+        expect([0, 1]).toContain(result.status);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    PROCESS_TEST_TIMEOUT_MS,
+  );
 
   it("does nothing at all when the module is merely imported", () => {
     // The other half of the entry-point guard. If importing ran main(), this

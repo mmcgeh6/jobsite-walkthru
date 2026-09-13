@@ -7,17 +7,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * No test file in the two front-end packages is outside its package's
- * typecheck program, and none of them is opted out of checking once inside.
+ * No test file in the front-end package is outside its typecheck program, and
+ * none of them is opted out of checking once inside.
  *
  * This exists because the first half was false, silently, for a long time.
- * Both packages excluded a pattern matching `.test.ts` that does not match
+ * The package excluded a pattern matching `.test.ts` that does not match
  * `.test.tsx`, so component tests were checked and library tests were not, and
  * nothing announced the split. What it cost is measurable: a fixture annotated
  * as the generated `Finding` type sat three required fields short across at
  * least seven tagged releases, because no compiler ever read the annotation.
- * One package reached the same state a second way, through an `include` that
- * covered `src` alone while two test files sat in a sibling directory.
+ * A since-removed scratch package reached the same state a second way, through
+ * an `include` that covered `src` alone while two test files sat in a sibling
+ * directory.
  *
  * MEMBERSHIP AND CHECKING ARE DIFFERENT QUESTIONS, and an earlier version of
  * this file asked only the first while its name promised both. `--showConfig`
@@ -32,19 +33,15 @@ import { fileURLToPath } from "node:url";
  * defect: a narrowed `include`, a new pattern, a moved directory or a renamed
  * extension all reopen this with the old text still in place.
  *
- * WHY ONE PACKAGE GETS PROBE FILES AND THE OTHER DOES NOT. The control needs a
- * file the historical exclusion would drop. `site-readiness` has forty of its
- * own, so it is measured entirely against real files and nothing is written
- * into it. That is not tidiness: its vitest `include` is
- * `src/**\/*.test.{ts,tsx}`, the root script runs packages concurrently, and a
- * probe written there is collected by that suite as a test file containing no
- * tests. Measured on a real root run with a filesystem watcher, an earlier
- * version of this file left probes in that tree for 470ms, 370ms and 680ms,
- * and running the suite while they existed failed with "No test suite found in
- * file" on both. `mockup-sandbox` has no tests of its own, so it needs probes,
- * and it can have them safely for one reason only: it declares no `test`
- * script, so no runner ever scans it. That precondition is asserted below
- * rather than assumed, because it is the whole safety argument.
+ * WHY NO PROBE FILE IS EVER WRITTEN INTO THE PACKAGE. The control needs a file
+ * the historical exclusion would drop, and `site-readiness` has forty of its
+ * own, so it is measured entirely against real files. That is not tidiness:
+ * its vitest `include` is `src/**\/*.test.{ts,tsx}`, the root script runs
+ * packages concurrently, and a probe written there is collected by that suite
+ * as a test file containing no tests. Measured on a real root run with a
+ * filesystem watcher, an earlier version of this file left probes in that
+ * tree for 470ms, 370ms and 680ms, and running the suite while they existed
+ * failed with "No test suite found in file" on both.
  */
 
 const repoRoot = path.resolve(
@@ -215,7 +212,6 @@ function droppedByHistoricalExclusion(pkgDir: string): string[] {
 }
 
 const SITE = path.join(repoRoot, "artifacts/site-readiness");
-const SANDBOX = path.join(repoRoot, "artifacts/mockup-sandbox");
 
 describe("no front-end test file is outside its typecheck program", () => {
   describe("site-readiness, measured against its own test files", () => {
@@ -268,70 +264,6 @@ describe("no front-end test file is outside its typecheck program", () => {
   });
 
   /**
-   * `mockup-sandbox` carries no tests, so its control needs files that do not
-   * exist. Writing them is safe here and nowhere else, for the reason asserted
-   * first.
-   */
-  describe("mockup-sandbox, measured against probes", () => {
-    it("declares no test script, which is what makes the probes below safe", () => {
-      const manifest = JSON.parse(
-        fs.readFileSync(path.join(SANDBOX, "package.json"), "utf8"),
-      ) as { scripts?: Record<string, string> };
-
-      expect(
-        manifest.scripts?.test,
-        "this package has gained a test runner, so writing probe files into " +
-          "its source tree can now race that runner the way it already did " +
-          "in site-readiness. Measure this package against its own real test " +
-          "files instead, the way site-readiness is measured above.",
-      ).toBeUndefined();
-    });
-
-    it("covers a test file of either extension, and drops only the .ts one under the historical exclusion", () => {
-      // THE TWO BASENAMES MUST DIFFER. A wildcard `include` keeps only the
-      // highest-priority extension when one basename has several, so a pair
-      // named `probe.test.ts` and `probe.test.tsx` resolves to the `.ts`
-      // alone, and the `.tsx` half then reports a hole that is not there.
-      const library = path.join(
-        SANDBOX,
-        "src",
-        "__coverage-probe-library.test.ts",
-      );
-      const component = path.join(
-        SANDBOX,
-        "src",
-        "__coverage-probe-component.test.tsx",
-      );
-      // Named as tests and containing none, deliberately: only the NAME is
-      // what an exclusion pattern keys on, and a body importing a test runner
-      // would tie this to one this package does not have.
-      for (const probe of [library, component]) {
-        claimScratchPath(probe);
-        fs.writeFileSync(probe, "export const probe: number = 1;\n");
-      }
-      try {
-        // The walk and the program are compared against the SAME two files,
-        // so a walk that found nothing fails here rather than passing quietly.
-        const found = new Set(testFilesOnDisk(SANDBOX));
-        expect([library, component].filter((p) => !found.has(p))).toEqual([]);
-
-        const inProgram = new Set(
-          programFiles(path.join(SANDBOX, "tsconfig.json")),
-        );
-        expect([library, component].filter((p) => !inProgram.has(p))).toEqual(
-          [],
-        );
-
-        expect(droppedByHistoricalExclusion(SANDBOX)).toEqual([library]);
-      } finally {
-        for (const probe of [library, component]) {
-          fs.rmSync(probe, { force: true });
-        }
-      }
-    });
-  });
-
-  /**
    * Being in the program is not being checked. This is the half an earlier
    * version of this file claimed in its title and never asserted.
    */
@@ -378,24 +310,19 @@ describe("no front-end test file is outside its typecheck program", () => {
       }
     });
 
-    for (const [name, pkgDir] of [
-      ["site-readiness", SITE],
-      ["mockup-sandbox", SANDBOX],
-    ] as const) {
-      it(`${name}: no test file opts out with @ts-nocheck`, () => {
-        const optedOut = testFilesOnDisk(pkgDir).filter(optsOutOfChecking);
-        expect(
-          optedOut.map((f) => path.relative(repoRoot, f)),
-          "these test files are inside the typecheck program and exempt " +
-            "themselves from it, which is the same outcome as being excluded " +
-            "and is harder to see.",
-        ).toEqual([]);
-      });
+    it("site-readiness: no test file opts out with @ts-nocheck", () => {
+      const optedOut = testFilesOnDisk(SITE).filter(optsOutOfChecking);
+      expect(
+        optedOut.map((f) => path.relative(repoRoot, f)),
+        "these test files are inside the typecheck program and exempt " +
+          "themselves from it, which is the same outcome as being excluded " +
+          "and is harder to see.",
+      ).toEqual([]);
+    });
 
-      it(`${name}: the project does not disable checking wholesale`, () => {
-        const { options } = resolveProject(path.join(pkgDir, "tsconfig.json"));
-        expect(options.noCheck ?? false).toBe(false);
-      });
-    }
+    it("site-readiness: the project does not disable checking wholesale", () => {
+      const { options } = resolveProject(path.join(SITE, "tsconfig.json"));
+      expect(options.noCheck ?? false).toBe(false);
+    });
   });
 });

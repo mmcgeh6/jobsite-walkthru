@@ -59,19 +59,11 @@
  *
  * OUT: anything whose basename starts with `vitest.` (which covers
  * `vitest.live.config.ts`), `*.test.*`, `*.spec.*`, the frontend's `src/test`
- * harness, and generated output including the sandbox's dot-prefixed directory.
+ * harness, and generated output, whether or not its directory is dot-prefixed.
  * Those read knobs like `PGLITE_PATH` and `PLAYWRIGHT_PACKAGE_ROOT` that belong
  * to gates a developer runs by hand, are documented in CLAUDE.md where the gates
  * are described, and would be misleading in a file whose first line says to copy
  * it to `.env`.
- *
- * ALSO OUT: `artifacts/mockup-sandbox`, which CLAUDE.md calls no part of the
- * product. Keeping it in was tried and rejected: a scratch knob added there
- * would make this required check demand a line in the product's example file,
- * and a required check that fails on a non-defect is a check somebody deletes.
- * The cost is real and stated rather than hidden: the root `build` script builds
- * the sandbox, so a variable only IT needs can still stop a newcomer's build.
- * The two it reads today are the two site-readiness reads anyway.
  *
  * There is NO exclusion for `scripts/` directories, deliberately: the inclusion
  * rules are an allowlist that no such path can match, so an exclusion would be a
@@ -161,10 +153,8 @@ export function isInScope(file: string): boolean {
   if (base.startsWith("vitest.")) return false;
   if (/\.(test|spec)\.[cm]?[jt]sx?$/.test(base)) return false;
   if (/(^|\/)src\/test\//.test(file)) return false;
-  // Generated output, including the sandbox's dot-prefixed directory.
+  // Generated output, whether or not its directory is dot-prefixed.
   if (/(^|\/)\.?generated\//.test(file)) return false;
-  // Not the product. See the header for what this costs.
-  if (file.startsWith("artifacts/mockup-sandbox/")) return false;
 
   const CODE = /\.[cm]?[jt]sx?$/;
   if (/^(artifacts|lib)\/[^/]+\/src\//.test(file) && CODE.test(base))

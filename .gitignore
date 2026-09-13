@@ -90,11 +90,9 @@ artifacts/api-server/src/lib/__fixtures__/*.heic
 # Never commit: it holds generated fixtures and, if pointed at real media, client data.
 .local-stack/
 
-# Scratch files that scripts/src/frontend-typecheck-coverage.test.ts creates
-# beside the configs it resolves. They are deleted in a `finally`, and named
-# here because a `finally` does not run on SIGKILL or a cancelled CI job: an
-# ignored name cannot be staged by a `git add -A`, and cannot be mistaken for
-# a real file by the test that reuses the name.
+# Scratch file that scripts/src/frontend-typecheck-coverage.test.ts creates
+# beside the config it resolves. It is deleted in a `finally`, and named here
+# because a `finally` does not run on SIGKILL or a cancelled CI job: an ignored
+# name cannot be staged by a `git add -A`, and cannot be mistaken for a real
+# file by the test that reuses the name.
 tsconfig.coverage-control.json
-__coverage-probe-*.test.ts
-__coverage-probe-*.test.tsx
