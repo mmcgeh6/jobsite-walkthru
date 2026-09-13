@@ -67,9 +67,12 @@ import {
 } from "@workspace/api-client-react";
 import {
   acceptedJobFailedRowListed,
+  acceptedJobNeedsNewRecording,
   shouldKeepProbing,
   acceptedReportState,
-  nextFailedJobIds,
+  nextFailedJobs,
+  selectProbedJob,
+  type FailedJobs,
 } from "@/lib/accepted-banner";
 import {
   ACTIVE_POLL_MS as JOB_POLL_MS,
@@ -102,6 +105,25 @@ const NO_JOBS: readonly ReportJob[] = [];
 /** Matches the session probe's budget: long enough for a cold API, short
  * enough that a stall is one wasted tick rather than the end of the asking. */
 const ACCEPTED_JOB_PROBE_TIMEOUT_MS = 6_000;
+
+/**
+ * What a project manager can do about a failure once no row is left to say
+ * it. The recovery differs by refusal, and unknown names the gap instead of
+ * guessing: "send it again" is the one instruction certain to fail for a
+ * recording the provider could not read.
+ */
+function recoveryAfterFailure(needsNewRecording: boolean | undefined) {
+  return needsNewRecording === true
+    ? "Film the walkthrough again and upload the new recording."
+    : needsNewRecording === false
+      ? "Upload the walkthrough again to try."
+      : "Its row under Uploads is gone, so the app cannot say which. Upload it again, and if the same failure comes back, film the walkthrough again.";
+}
+
+/** A failure sentence with its recovery, or without one while none is safe. */
+function withRecovery(base: string, recovery: string | null) {
+  return recovery ? `${base} ${recovery}` : base;
+}
 
 export function Home() {
   const { toast, dismiss } = useToast();
@@ -210,21 +232,20 @@ export function Home() {
    * `isFetching` flip re-renders this whole page and its unmemoised children,
    * twice a tick, for the minutes a report takes to build, on a phone.
    */
-  const { data: jobs = NO_JOBS } = useListReportJobs({
+  const { data: jobsData } = useListReportJobs({
     query: {
       queryKey: reportJobsQueryKey(viewer),
       notifyOnChangeProps: ["data"],
     },
   });
+  const jobs = jobsData ?? NO_JOBS;
   // STATE rather than a ref, because the render depends on it. A ref written in
   // a passive effect and read while rendering is only correct while passive
   // effects always flush before the next update is processed, which React does
   // not promise.
-  const [failedJobIds, setFailedJobIds] = useState<ReadonlySet<number>>(
-    () => new Set(),
-  );
+  const [failedJobs, setFailedJobs] = useState<FailedJobs>(() => new Map());
   useEffect(() => {
-    setFailedJobIds((previous) => nextFailedJobIds(previous, jobs));
+    setFailedJobs((previous) => nextFailedJobs(previous, jobs));
   }, [jobs]);
   // The key that makes a resend safe. It lives in sessionStorage rather than in
   // this component, because the event that produces the failure it fences, a
@@ -609,10 +630,10 @@ export function Home() {
    * re-render of this whole page per failed attempt and nothing else. Nothing
    * wider belongs in it either: `isFetching` and friends flip on every poll.
    *
-   * `select` narrows the subscription to the one field any sentence reads. The
+   * `select` narrows the subscription to the two fields a sentence reads. The
    * endpoint also returns `stage` and `updated_at`, so subscribing to the whole
    * object re-renders this page every time a stage advances for a banner that
-   * did not change. An unchanged string does not notify.
+   * did not change. Structural sharing keeps an unchanged pair from notifying.
    *
    * `shouldKeepProbing` is what ends it: a server that ANSWERED about this job
    * is the whole of the stop condition, so a deleted id is asked about once
@@ -621,15 +642,18 @@ export function Home() {
    * could revise it. Retries are already declined for settled client errors by
    * `shouldRetryQuery`, so the 404 does not burn attempts on its way there.
    */
-  const { data: probedJobStatus } = useGetReportJob(acceptedJobId ?? 0, {
+  const { data: probedJob } = useGetReportJob(acceptedJobId ?? 0, {
     query: {
       queryKey: getGetReportJobQueryKey(acceptedJobId ?? 0),
-      // NOTHING LEFT TO LEARN once the 202 itself was terminal: a replay of a
-      // finished walkthrough is answered `succeeded` in the same breath, and a
-      // failed job cannot become succeeded, because retry mints a new id.
-      enabled: acceptedJobId !== null && settleWouldBeNews,
+      // NOTHING LEFT TO LEARN once the 202 itself said `succeeded`: a replay of
+      // a finished walkthrough is answered in the same breath. A 202 that said
+      // `failed` carries no reason, so the one thing left to learn is whether
+      // the recovery is a new recording, and the probe stops on that answer.
+      enabled:
+        acceptedJobId !== null &&
+        (settleWouldBeNews || acceptedJob?.seed === "failed"),
       notifyOnChangeProps: ["data"],
-      select: (job) => job.status,
+      select: selectProbedJob,
       // `JobStatusPanel`'s own cadence. Two intervals of the same period are
       // not one train, their phase is arbitrary, so this is consistency rather
       // than coalescing: the panel and this probe ask at the same rate about
@@ -657,10 +681,22 @@ export function Home() {
   const acceptedState = acceptedReportState(
     acceptedJobId,
     acceptedJob ? acceptedJob.seed : null,
-    probedJobStatus,
+    probedJob?.status,
     jobs,
-    failedJobIds,
+    failedJobs,
   );
+  const acceptedNeedsNewRecording = acceptedJobNeedsNewRecording(
+    acceptedJobId,
+    probedJob?.needsNewRecording,
+    jobs,
+    failedJobs,
+  );
+  // "The row is gone" is a claim about a list somebody has read. Until the
+  // first answer, a failure known only from its 202 carries no recovery.
+  const failureRecovery =
+    acceptedNeedsNewRecording === undefined && jobsData === undefined
+      ? null
+      : recoveryAfterFailure(acceptedNeedsNewRecording);
   /**
    * The one sentence a project manager using VoiceOver gets about the OUTCOME.
    *
@@ -699,7 +735,11 @@ export function Home() {
       : acceptedState === "succeeded"
         ? "The report is ready. It is in Recent Inspections."
         : acceptedState === "failed"
-          ? "The report failed."
+          ? // A refusal has no retry, so the row this id names cannot vanish
+            // under the announcement; the recovery can be spoken with it.
+            acceptedNeedsNewRecording === true
+            ? "The report failed. Film the walkthrough again and upload the new recording."
+            : "The report failed."
           : null;
   // Otherwise every sentence below that names Recent Inspections points at a
   // list that has not asked the server since before the report existed:
@@ -1316,7 +1356,10 @@ export function Home() {
                         : acceptedState === "failed"
                           ? acceptedFailedRowListed
                             ? "The report failed. The row under Uploads below says what happened and what to do next."
-                            : "The report failed, so nothing was made. Upload the walkthrough again to try."
+                            : withRecovery(
+                                "The report failed, so nothing was made.",
+                                failureRecovery,
+                              )
                           : detachedOutcome.outcome.duplicate
                             ? "The same walkthrough, so there is no second report."
                             : "The report is building. See Uploads below."
@@ -2016,7 +2059,10 @@ export function Home() {
                                     : // Remembered or answered by id, either of
                                       // which outlives the row, so this
                                       // sentence names no row.
-                                      "The earlier attempt failed, so no report was made."
+                                      withRecovery(
+                                        "The earlier attempt failed, so no report was made.",
+                                        failureRecovery,
+                                      )
                                   : "This is the same walkthrough, so there is no second report. It is building, see Uploads below."}
                             </p>
                           </div>
@@ -2043,7 +2089,10 @@ export function Home() {
                                   // Removing the sentence there leaves them
                                   // looking at the upload prompt, which reads
                                   // as the walkthrough never having been sent.
-                                  "The report failed, so nothing was made. Upload the walkthrough again to try."
+                                  withRecovery(
+                                    "The report failed, so nothing was made.",
+                                    failureRecovery,
+                                  )
                                 : acceptedState === "succeeded"
                                   ? // Uploads has already dropped this job, so
                                     // pointing there would be pointing at blank

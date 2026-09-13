@@ -15,7 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { RetryButton } from "@/components/retry-button";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
-import { isConflict, isNotFound } from "@/lib/api-errors";
+import { isConflict, isNotFound, reasonOf } from "@/lib/api-errors";
 import { useViewerId } from "@/lib/auth";
 import { reportJobsQueryKey } from "@/lib/report-jobs";
 import { useToast } from "@/hooks/use-toast";
@@ -302,13 +302,21 @@ export function JobStatusPanel() {
           queryClient.invalidateQueries({
             queryKey: getListReportJobsQueryKey(),
           });
+          // Only a poll older than the refusal can press this on a refused
+          // row; the one thing it must not hear is "upload it again".
+          const refused =
+            isConflict(err) && reasonOf(err) === "recording_refused";
           toast({
-            title: isConflict(err)
-              ? "The video is no longer stored"
-              : "Could not start it again",
-            description: isConflict(err)
-              ? "Upload the walkthrough again to process it."
-              : "Check your signal and try again.",
+            title: refused
+              ? "That recording could not be read"
+              : isConflict(err)
+                ? "The video is no longer stored"
+                : "Could not start it again",
+            description: refused
+              ? "Film the walkthrough again and upload the new recording."
+              : isConflict(err)
+                ? "Upload the walkthrough again to process it."
+                : "Check your signal and try again.",
             variant: "destructive",
           });
         },

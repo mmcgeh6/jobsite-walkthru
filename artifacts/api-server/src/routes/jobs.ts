@@ -304,30 +304,13 @@ class RetryRaceLost extends Error {}
 // THE ORDER OF THE FOUR STEPS IS THE WHOLE DESIGN. Read them before changing
 // any of them, because each one is load-bearing against a different writer.
 //
-// IT DELIBERATELY DOES NOT REFUSE A WALKTHROUGH THE PROVIDER REFUSED, even
-// though `can_retry` now answers false for one. A current bundle cannot reach
-// this path, since it renders no control and a terminal row cannot change
-// under it; the only caller left is a bundle cached before the deploy, and
-// this route's 409 is rendered by exactly one fixed pair of sentences saying
-// the video is no longer stored, so the refusal would buy a new false
-// explanation in the only window it can fire. Without it that press behaves as
-// it did before this field existed. It does not preserve the runner's
-// sentence: a successful retry replaces the row and the new one carries no
-// error, which is what a retry has always meant here.
-//
-// THE WINDOW IS A WEEK WIDE FOR A REFUSAL NOW, and the paragraph above was
-// written when it was not. It used to close on its own: the terminal write ran
-// retention inline, the file went in that step, and this route's own read then
-// found nothing to run over and answered the 409 it always did. Retention
-// holds a refusal for `REFUSED_WALKTHROUGH_HOLD_MS` instead, inside a byte
-// budget of its own, so while that budget is keeping the file the press finds
-// it, runs the same bytes past the provider, and lands on the same refusal
-// rather than on the 409. A disk tight enough to leave the hold nothing to
-// spend purges the refusal in its terminal pass as before, and this route
-// answers the 409 straight away. Nothing is lost either way and the current
-// bundle still renders no control, so it costs one run; refusing it here needs
-// a sentence of its own, since the 409's fixed pair says the video is no
-// longer stored, which is exactly what it no longer is.
+// A walkthrough the provider refused is answered 409 straight after the read,
+// before anything touches the inode. The current bundle renders no control for
+// one (`can_retry` is false), so the only caller is a page loaded before that
+// shipped; its press used to queue a run over the same bytes, which landed on
+// the same refusal five seconds and one provider call later, for as long as
+// retention held the file. The `reason` is what tells that 409 apart from the
+// walkthrough being gone, and the two recoveries are opposite.
 router.post("/:jobId/retry", async (req: Request, res: Response) => {
   const jobId = Number(req.params.jobId);
   if (!Number.isInteger(jobId) || jobId <= 0) {
@@ -363,6 +346,15 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
 
   if (!existing) {
     res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  if (isRefusedWalkthroughMessage(existing.job.error)) {
+    res.status(409).json({
+      error:
+        "That walkthrough could not be read as a video, so it cannot be processed again. Upload a new recording.",
+      reason: "recording_refused",
+    });
     return;
   }
 
@@ -417,6 +409,7 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
     res.status(409).json({
       error:
         "That walkthrough is no longer stored, so it cannot be processed again. Please upload the video again.",
+      reason: "video_gone",
     });
     return;
   }
@@ -444,6 +437,7 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
       res.status(409).json({
         error:
           "That walkthrough is no longer stored, so it cannot be processed again. Please upload the video again.",
+        reason: "video_gone",
       });
       return;
     }

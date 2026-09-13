@@ -4,11 +4,17 @@ import {
   acceptedJobFailed,
   acceptedReportState,
   acceptedJobFailedRowListed,
-  nextFailedJobIds,
+  acceptedJobNeedsNewRecording,
+  nextFailedJobs,
+  selectProbedJob,
   shouldKeepProbing,
 } from "./accepted-banner";
 
-function job(id: number, status: ReportJob["status"]): ReportJob {
+function job(
+  id: number,
+  status: ReportJob["status"],
+  needsNewRecording = false,
+): ReportJob {
   return {
     id,
     status,
@@ -19,61 +25,167 @@ function job(id: number, status: ReportJob["status"]): ReportJob {
     created_at: "2026-09-09T12:00:00",
     updated_at: "2026-09-09T12:00:00",
     can_retry: status === "failed",
-    needs_new_recording: false,
+    needs_new_recording: needsNewRecording,
   };
 }
 
 describe("what this screen remembers about failed jobs", () => {
   it("remembers a failure the list is still showing", () => {
-    const remembered = nextFailedJobIds(new Set(), [job(7, "failed")]);
-    expect([...remembered]).toEqual([7]);
+    const remembered = nextFailedJobs(new Map(), [job(7, "failed")]);
+    expect([...remembered.keys()]).toEqual([7]);
   });
 
   it("keeps a failure the list has stopped showing", () => {
     // Dismissal is the whole case: the row goes, and with it the only other
     // evidence this screen has.
-    const remembered = nextFailedJobIds(new Set([7]), []);
-    expect([...remembered]).toEqual([7]);
+    const remembered = nextFailedJobs(new Map([[7, false]]), []);
+    expect([...remembered.keys()]).toEqual([7]);
   });
 
   it("forgets a job that came back under another status", () => {
     // A set that only grew would silence the building sentence for ever on a
     // job the server really has put back to work.
-    const remembered = nextFailedJobIds(new Set([7]), [job(7, "queued")]);
-    expect([...remembered]).toEqual([]);
+    const remembered = nextFailedJobs(new Map([[7, false]]), [
+      job(7, "queued"),
+    ]);
+    expect([...remembered.keys()]).toEqual([]);
+  });
+
+  it("keeps whether the failure needs a new recording, past the row's dismissal", () => {
+    // The flag is the only thing that separates "send it again" from "record
+    // a new one", and the row carrying it is gone the moment it is dismissed.
+    const remembered = nextFailedJobs(new Map(), [job(7, "failed", true)]);
+    expect(remembered.get(7)).toBe(true);
+    expect(nextFailedJobs(remembered, []).get(7)).toBe(true);
+  });
+
+  it("moves when a remembered failure changes its answer", () => {
+    // Nothing on the server flips this today, and this helper is the memory's
+    // only writer, so the memory must not be the thing that stops it.
+    const remembered = nextFailedJobs(new Map([[7, false]]), [
+      job(7, "failed", true),
+    ]);
+    expect(remembered.get(7)).toBe(true);
   });
 
   it("returns the very same set when nothing moved", () => {
     // Identity, not equality: a new object here costs a second render pass on
     // every three second poll that changed a stage or a timestamp.
-    const previous = new Set([7]);
-    expect(nextFailedJobIds(previous, [job(7, "failed")])).toBe(previous);
-    expect(nextFailedJobIds(previous, [job(9, "running")])).toBe(previous);
+    const previous = new Map([[7, false]]);
+    expect(nextFailedJobs(previous, [job(7, "failed")])).toBe(previous);
+    expect(nextFailedJobs(previous, [job(9, "running")])).toBe(previous);
   });
 });
 
 describe("whether the accepted walkthrough's job failed", () => {
   it("is false when nothing was accepted", () => {
-    expect(acceptedJobFailed(null, [job(7, "failed")], new Set([7]))).toBe(
-      false,
-    );
+    expect(
+      acceptedJobFailed(null, [job(7, "failed")], new Map([[7, false]])),
+    ).toBe(false);
   });
 
   it("reads the live list before anything has been remembered", () => {
     // The paint between the failed row arriving and the memory catching up.
-    expect(acceptedJobFailed(7, [job(7, "failed")], new Set())).toBe(true);
+    expect(acceptedJobFailed(7, [job(7, "failed")], new Map())).toBe(true);
   });
 
   it("reads the memory once the row has been dismissed", () => {
-    expect(acceptedJobFailed(7, [], new Set([7]))).toBe(true);
+    expect(acceptedJobFailed(7, [], new Map([[7, false]]))).toBe(true);
   });
 
   it("ignores a failure belonging to a different job", () => {
-    expect(acceptedJobFailed(7, [job(9, "failed")], new Set([9]))).toBe(false);
+    expect(
+      acceptedJobFailed(7, [job(9, "failed")], new Map([[9, false]])),
+    ).toBe(false);
   });
 
   it("is false while the accepted job is still working", () => {
-    expect(acceptedJobFailed(7, [job(7, "running")], new Set())).toBe(false);
+    expect(acceptedJobFailed(7, [job(7, "running")], new Map())).toBe(false);
+  });
+});
+
+describe("what the probe keeps from the row it fetched", () => {
+  it("keeps the status and the recovery, and coerces an absent flag to false", () => {
+    expect(selectProbedJob(job(7, "failed", true))).toEqual({
+      status: "failed",
+      needsNewRecording: true,
+    });
+    const oldApi = { ...job(7, "failed") } as Record<string, unknown>;
+    delete oldApi.needs_new_recording;
+    expect(selectProbedJob(oldApi as unknown as ReportJob)).toEqual({
+      status: "failed",
+      needsNewRecording: false,
+    });
+  });
+});
+
+describe("whether the failed walkthrough needs a new recording", () => {
+  const none = new Map<number, boolean>();
+
+  it("is unknown when nothing was accepted", () => {
+    expect(
+      acceptedJobNeedsNewRecording(
+        null,
+        undefined,
+        [job(7, "failed", true)],
+        none,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("reads the listed row first", () => {
+    expect(
+      acceptedJobNeedsNewRecording(
+        7,
+        undefined,
+        [job(7, "failed", true)],
+        none,
+      ),
+    ).toBe(true);
+    expect(
+      acceptedJobNeedsNewRecording(7, undefined, [job(7, "failed")], none),
+    ).toBe(false);
+  });
+
+  it("reads the memory once the row has been dismissed", () => {
+    expect(
+      acceptedJobNeedsNewRecording(7, undefined, [], new Map([[7, true]])),
+    ).toBe(true);
+  });
+
+  it("reads the probe when the row was never listed", () => {
+    // A failure old enough to have aged out of the list, on a screen that was
+    // never mounted to see it: the detail route is the only source left.
+    expect(acceptedJobNeedsNewRecording(7, true, [], none)).toBe(true);
+    expect(acceptedJobNeedsNewRecording(7, false, [], none)).toBe(false);
+  });
+
+  it("is unknown, never false, when no source has answered", () => {
+    // Unknown must not read as "safe to send again": the probe may still be
+    // loading, or another tab dismissed the row and the probe answers 404.
+    expect(
+      acceptedJobNeedsNewRecording(7, undefined, [], none),
+    ).toBeUndefined();
+  });
+
+  it("prefers the remembered row over the probe when both have answered", () => {
+    expect(
+      acceptedJobNeedsNewRecording(7, true, [], new Map([[7, false]])),
+    ).toBe(false);
+    expect(
+      acceptedJobNeedsNewRecording(7, false, [], new Map([[7, true]])),
+    ).toBe(true);
+  });
+
+  it("ignores a different job's row and memory", () => {
+    expect(
+      acceptedJobNeedsNewRecording(
+        7,
+        undefined,
+        [job(9, "failed", true)],
+        new Map([[9, true]]),
+      ),
+    ).toBeUndefined();
   });
 });
 
@@ -90,7 +202,7 @@ describe("whether that failure is still listed under Uploads", () => {
     // The whole point of the split: `acceptedJobFailed` is TRUE here, off the
     // remembered half, and the replay panel may not send anyone to a row that
     // has left the list.
-    expect(acceptedJobFailed(7, [], new Set([7]))).toBe(true);
+    expect(acceptedJobFailed(7, [], new Map([[7, false]]))).toBe(true);
     expect(acceptedJobFailedRowListed(7, [])).toBe(false);
   });
 
@@ -100,7 +212,7 @@ describe("whether that failure is still listed under Uploads", () => {
 });
 
 describe("what this screen may truthfully say about the job it accepted", () => {
-  const none = new Set<number>();
+  const none = new Map<number, boolean>();
 
   it("says building on the server's own word, before anything else answers", () => {
     expect(acceptedReportState(7, "queued", undefined, [], none)).toBe(
@@ -139,9 +251,9 @@ describe("what this screen may truthfully say about the job it accepted", () => 
   it("remembers a failure the list has stopped showing", () => {
     // Dismissal is the case: the row goes and the probe answers 404, so the
     // memory is the only thing left that knows.
-    expect(acceptedReportState(7, "queued", undefined, [], new Set([7]))).toBe(
-      "failed",
-    );
+    expect(
+      acceptedReportState(7, "queued", undefined, [], new Map([[7, false]])),
+    ).toBe("failed");
   });
 
   it("treats an unanswered probe as the server's last word, never as failure", () => {

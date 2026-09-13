@@ -35,7 +35,11 @@ let jobs: ReportJob[] = [];
  */
 let jobDetail: ReportJob | null = null;
 
-function job(id: number, status: ReportJob["status"]): ReportJob {
+function job(
+  id: number,
+  status: ReportJob["status"],
+  needsNewRecording = false,
+): ReportJob {
   return {
     id,
     status,
@@ -45,8 +49,8 @@ function job(id: number, status: ReportJob["status"]): ReportJob {
     error: status === "failed" ? "The analysis did not finish." : null,
     created_at: "2026-09-09T12:00:00",
     updated_at: "2026-09-09T12:00:00",
-    can_retry: status === "failed",
-    needs_new_recording: false,
+    can_retry: status === "failed" && !needsNewRecording,
+    needs_new_recording: needsNewRecording,
   };
 }
 
@@ -178,6 +182,42 @@ describe("the building sentence, after the job it names fails", () => {
     );
     expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
       /building/i,
+    );
+  });
+
+  it("asks for a new recording once a refused row is dismissed", async () => {
+    // The row said "upload a new recording" because the provider could not
+    // read the file. The sentence that replaces it must not send the same
+    // bytes back.
+    stubAll();
+    const xhr = stubXhr();
+    const user = userEvent.setup();
+    const { queryClient } = renderSignedIn(<Home />);
+    await startUpload(user);
+    (await firstRequest(xhr)).respond(202, { job_id: 5, status: "queued" });
+    expect(await screen.findByTestId("upload-accepted")).toBeTruthy();
+
+    jobs = [job(5, "failed", true)];
+    await queryClient.invalidateQueries();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /dismiss the failed upload/i,
+      }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-accepted")).toHaveTextContent(
+        "The report failed, so nothing was made. Film the walkthrough again and upload the new recording.",
+      ),
+    );
+    expect(screen.getByTestId("upload-accepted")).not.toHaveTextContent(
+      /upload the walkthrough again/i,
+    );
+    // The one-shot announcement carries the recovery too: a VoiceOver user
+    // must not hear a failure and then hunt for the paragraph that says what
+    // to do about it.
+    expect(liveRegion().textContent).toBe(
+      "The report failed. Film the walkthrough again and upload the new recording.",
     );
   });
 
@@ -486,6 +526,20 @@ describe("the building sentence, after the job it names finishes", () => {
     // defect wearing the other face.
     expect(liveRegion()).toHaveTextContent("The report failed.");
     expect(liveRegion()).not.toHaveTextContent(/uploads/i);
+  });
+
+  it("asks for a new recording when the replayed failure was a refusal", async () => {
+    // The PM just did "upload again" and the 202 replayed `failed` with no
+    // reason. The one place that can say the recovery is a new recording is
+    // the probe, so this block reads it.
+    const { queryClient } = await acceptQueuedJob(true, "failed");
+    jobDetail = job(5, "failed", true);
+    await queryClient.invalidateQueries();
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-duplicate")).toHaveTextContent(
+        "The earlier attempt failed, so no report was made. Film the walkthrough again and upload the new recording.",
+      ),
+    );
   });
 
   it("says the same thing whether or not the row is listed", async () => {
