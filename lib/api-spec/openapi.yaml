@@ -1160,9 +1160,11 @@ paths:
             between reading can_retry and pressing, and the recovery is a fresh
             upload of the same video. `recording_refused`: the analysis provider
             could not read this recording, so a run over the same bytes cannot
-            work, and the recovery is a NEW recording. A current client reaches
-            neither on purpose (can_retry is already false for both), and the
-            two must stay apart because their recoveries are opposite.
+            work, and the recovery is a NEW recording. A current client can
+            meet `video_gone` through that read-then-press race; it reaches
+            `recording_refused` only from a poll older than the refusal, since
+            can_retry is already false for a refused row. The two stay apart
+            because their recoveries are opposite.
           content:
             application/json:
               schema:

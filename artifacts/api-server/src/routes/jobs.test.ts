@@ -1010,6 +1010,7 @@ describe("POST /:jobId/retry", () => {
     const res = await request(app).post("/5/retry");
 
     expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("video_gone");
     expect(inserts).toHaveLength(0);
     expect(fsCalls).not.toContain("link");
     // And the file it refused to judge is untouched.

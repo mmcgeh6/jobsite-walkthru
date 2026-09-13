@@ -299,6 +299,12 @@ router.delete("/:jobId", async (req: Request, res: Response) => {
  */
 class RetryRaceLost extends Error {}
 
+const VIDEO_GONE = {
+  error:
+    "That walkthrough is no longer stored, so it cannot be processed again. Please upload the video again.",
+  reason: "video_gone",
+} as const;
+
 // POST /api/jobs/:jobId/retry — run a failed job again over the same upload.
 //
 // THE ORDER OF THE FOUR STEPS IS THE WHOLE DESIGN. Read them before changing
@@ -349,7 +355,14 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
     return;
   }
 
+  // Decided on the unlocked read, which holds only because `error` never
+  // changes once a row is failed and the refusal vocabulary is append-only.
   if (isRefusedWalkthroughMessage(existing.job.error)) {
+    // The one line that can ever say how often a stale page presses this.
+    req.log.info(
+      { jobId },
+      "refused to retry a walkthrough the provider refused",
+    );
     res.status(409).json({
       error:
         "That walkthrough could not be read as a video, so it cannot be processed again. Upload a new recording.",
@@ -406,11 +419,7 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
       { jobId, containment: contained.kind },
       "refusing to retry a job whose walkthrough is not in the video directory",
     );
-    res.status(409).json({
-      error:
-        "That walkthrough is no longer stored, so it cannot be processed again. Please upload the video again.",
-      reason: "video_gone",
-    });
+    res.status(409).json(VIDEO_GONE);
     return;
   }
 
@@ -434,11 +443,7 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
     await fs.link(existing.job.videoPath, retryVideoPath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      res.status(409).json({
-        error:
-          "That walkthrough is no longer stored, so it cannot be processed again. Please upload the video again.",
-        reason: "video_gone",
-      });
+      res.status(409).json(VIDEO_GONE);
       return;
     }
     // Everything else is a 500 and the log names it. `can_retry` answered a
