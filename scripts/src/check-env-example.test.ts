@@ -68,14 +68,9 @@ describe("the scope boundary", () => {
     ["artifacts/api-server/vitest.live.config.ts", "the live test config"],
     ["lib/api-client-react/src/generated/x.ts", "generated code"],
     [
-      "artifacts/mockup-sandbox/src/.generated/mockup-components.ts",
+      "artifacts/api-server/src/.generated/x.ts",
       "generated code in a dot-prefixed directory",
     ],
-    [
-      "artifacts/mockup-sandbox/src/App.tsx",
-      "the sandbox, which is not the product",
-    ],
-    ["artifacts/mockup-sandbox/vite.config.ts", "the sandbox's own config"],
     ["render.yaml", "a config file this gate does not read"],
     ["docs/adr/0001-deployment-architecture.md", "documentation"],
     ["scripts/src/check-migrations.ts", "a repository check"],
@@ -100,8 +95,7 @@ describe("the scope boundary", () => {
     "artifacts/site-readiness/vitest.config.ts",
     "artifacts/api-server/vitest.live.config.ts",
     "lib/api-client-react/src/generated/x.ts",
-    "artifacts/mockup-sandbox/src/.generated/mockup-components.ts",
-    "artifacts/mockup-sandbox/src/App.tsx",
+    "artifacts/api-server/src/.generated/x.ts",
   ])(
     "%s is excluded by a rule that decides it, not by fall-through",
     (file) => {
@@ -128,9 +122,6 @@ describe("the scope boundary", () => {
     expect(inScope).toContain("lib/db/drizzle.config.ts");
     expect(inScope).toContain("artifacts/api-server/src/scripts/seed-users.ts");
     expect(inScope.some((f) => f.startsWith("scripts/"))).toBe(false);
-    expect(inScope.some((f) => f.startsWith("artifacts/mockup-sandbox/"))).toBe(
-      false,
-    );
     expect(inScope.some((f) => /\.(test|spec)\./.test(f))).toBe(false);
   });
 });

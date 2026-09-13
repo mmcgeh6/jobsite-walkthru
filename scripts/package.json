@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "hello": "tsx ./src/hello.ts",
     "check:deploy-freshness": "tsx ./src/check-deploy-freshness.ts",
     "check:migrations": "tsx ./src/check-migrations.ts",
     "check:render-config": "tsx ./src/check-render-config.ts",

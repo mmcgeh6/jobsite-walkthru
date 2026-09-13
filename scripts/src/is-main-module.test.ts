@@ -144,13 +144,10 @@ describe("isMainModule", () => {
  * is a NEW command written from memory. An unclassified file fails the first
  * test below, which is the moment its author is told the rule exists.
  *
- * The names describe the ASSERTION, not the role. `hello.ts` is a command by
- * any ordinary reading, and package.json runs it as one, but it is a single
- * top-level statement with no `main()` and nothing imports it, so it has no
- * condition that can be wrong. What belongs in the guarded list is any module
- * that is BOTH importable and does work when run, which in this directory means
- * any module defining `main()`. Calling these buckets commands and libraries
- * said something the assertions do not check.
+ * The names describe the ASSERTION, not the role. What belongs in the guarded
+ * list is any module that is BOTH importable and does work when run, which in
+ * this directory means any module defining `main()`. Calling these buckets
+ * commands and libraries said something the assertions do not check.
  */
 const GUARDED_ENTRY_POINTS = [
   "check-deploy-freshness.ts",
@@ -163,7 +160,6 @@ const GUARDED_ENTRY_POINTS = [
 ] as const;
 
 const NO_MAIN_FUNCTION = [
-  "hello.ts",
   "is-main-module.ts",
   // Helpers the test suites share. Nothing imports them at run time.
   "test-support.ts",

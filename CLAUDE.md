@@ -19,7 +19,6 @@ pnpm workspace, Node 22. Packages (import name → what it is):
 ```text
 artifacts/api-server       @workspace/api-server        Express 5 API (report generation, PDF, screenshots)
 artifacts/site-readiness   @workspace/site-readiness    React + Vite frontend
-artifacts/mockup-sandbox   @workspace/mockup-sandbox     scratch UI sandbox — NOT part of the product
 lib/db                     @workspace/db                Drizzle schema + Postgres pool + migrations
 lib/api-spec               @workspace/api-spec          openapi.yaml — the API contract, source of truth
 lib/api-zod                @workspace/api-zod           generated Zod schemas — do NOT hand-edit
@@ -226,7 +225,7 @@ wholesale on every spec change.
   stays green and never tells you. `-w` forces the workspace root.
 - **Do not format what a generator writes.** `.prettierignore` exempts
   `lib/api-zod`/`lib/api-client-react` generated output, `lib/db/drizzle/meta`,
-  `pnpm-workspace.yaml`, the vendored `components/ui`, `mockup-sandbox`,
+  `pnpm-workspace.yaml`, the vendored `components/ui`,
   `CHANGELOG.md`, and the generated diagram viewer HTML under
   `docs/architecture/` (its `.architecture.json` source is NOT exempt).
   Formatting any of those does not stay fixed: the next person to run `db

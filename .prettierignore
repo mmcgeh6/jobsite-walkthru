@@ -61,12 +61,6 @@ pnpm-workspace.yaml
 # Run `pnpm -w run format` afterwards when you do it.
 artifacts/site-readiness/src/components/ui
 
-# Not part of the product (see CLAUDE.md) and untouched since the initial
-# commit. Ignored as a whole package rather than just its .generated directory,
-# because a scratch sandbox is not worth a formatting gate. Note the asymmetry
-# this creates: the root `typecheck` and `build` scripts still cover this
-# package, only formatting is exempt.
-artifacts/mockup-sandbox
 # Generated diagram viewer HTML (docs/architecture): a renderer rewrites it
 # wholesale from the .architecture.json beside it, same reason as the other
 # generator output above. The .json is NOT exempt: it is the hand-edited source.

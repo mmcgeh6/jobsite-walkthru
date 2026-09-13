@@ -31,7 +31,6 @@ copy it as a starting point (`cp .env.example .env`). **Never commit `.env`.**
 artifacts/
   api-server        Express 5 API (report generation, PDF, Gemini)
   site-readiness    React + Vite front end
-  mockup-sandbox    scratch UI artifact — not shipped
 lib/
   api-spec          OpenAPI source of truth (openapi.yaml) + Orval config
   api-client-react  GENERATED from api-spec — do not hand-edit
