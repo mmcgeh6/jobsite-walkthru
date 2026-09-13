@@ -39,9 +39,8 @@ pnpm run format:check      # fix with: pnpm -w run format
 ```
 
 CI (`.github/workflows/ci.yml`) runs those three plus the repository gates
-described under Commands in [CLAUDE.md](./CLAUDE.md). The `verify` check is
-required to merge to `main`, and merging to `main` deploys production unless
-only documentation changed.
+listed under Commands in [CLAUDE.md](./CLAUDE.md). `verify` is required to
+merge to `main`; merging to `main` deploys production unless only docs changed.
 
 ## Layout
 
