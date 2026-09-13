@@ -21,7 +21,7 @@ git clone https://github.com/The-AI-Consulting-Lab/Texas-Metal-Site-Visit.git
 cd Texas-Metal-Site-Visit
 corepack enable && pnpm install
 cp .env.example .env       # fill in DATABASE_URL and GEMINI_API_KEY at minimum
-./scripts/db-migrate.sh    # apply the versioned schema to the database in .env
+./scripts/db-migrate.sh    # apply the schema; an exported DATABASE_URL wins over .env
 ./scripts/seed-users.sh    # create the PM accounts; passwords land in a local file
 ./scripts/dev-api.sh       # API on API_PORT (default 5000)
 ./scripts/dev-web.sh       # web app on WEB_PORT (default 5173)
@@ -38,9 +38,10 @@ pnpm run test
 pnpm run format:check      # fix with: pnpm -w run format
 ```
 
-CI runs those three plus the gates listed under Commands in
-[CLAUDE.md](./CLAUDE.md). The `verify` check is required to merge to `main`,
-and merging to `main` deploys production.
+CI (`.github/workflows/ci.yml`) runs those three plus the repository gates
+described under Commands in [CLAUDE.md](./CLAUDE.md). The `verify` check is
+required to merge to `main`, and merging to `main` deploys production unless
+only documentation changed.
 
 ## Layout
 
