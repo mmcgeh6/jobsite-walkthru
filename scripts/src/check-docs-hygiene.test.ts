@@ -90,7 +90,10 @@ describe("the committed repository", () => {
   // the real function left a hand-copied version of this test green.
   const trackedFiles = (): string[] => listTracked(repoRoot);
 
-  it("passes its own check", () => {
+  // Scans every tracked file in-process. Alone it takes about 1s; under the
+  // concurrent root `pnpm run test` it loses the CPU race and passes the 5s
+  // default, the same way the two process tests further down do.
+  it("passes its own check", { timeout: 20_000 }, () => {
     const files = trackedFiles();
     const result = scan(files, (file) =>
       readFileSync(path.join(repoRoot, file), "utf8"),
@@ -1010,7 +1013,15 @@ describe("the gate as a process", () => {
   };
 
   const run = (root?: string, entry = script) =>
-    spawnSync(tsx, [entry], { encoding: "utf8", env: envFor(root) });
+    spawnSync(tsx, [entry], {
+      encoding: "utf8",
+      env: envFor(root),
+      // Below the vitest budget on purpose: spawnSync blocks the worker, so
+      // vitest cannot interrupt it, and a wedged child would be reported as
+      // the budget rather than as the child. Killing it first says which.
+      timeout: 15_000,
+      killSignal: "SIGKILL",
+    });
 
   // `withRepo` moved to `test-support.ts` when a third suite needed it. The
   // shared version also scrubs GIT_DIR and its siblings, which override `cwd`:

@@ -11,13 +11,14 @@ import { fileURLToPath } from "node:url";
  * none of them is opted out of checking once inside.
  *
  * This exists because the first half was false, silently, for a long time.
- * Both packages excluded a pattern matching `.test.ts` that does not match
+ * The package excluded a pattern matching `.test.ts` that does not match
  * `.test.tsx`, so component tests were checked and library tests were not, and
  * nothing announced the split. What it cost is measurable: a fixture annotated
  * as the generated `Finding` type sat three required fields short across at
  * least seven tagged releases, because no compiler ever read the annotation.
- * One package reached the same state a second way, through an `include` that
- * covered `src` alone while two test files sat in a sibling directory.
+ * A since-removed scratch package reached the same state a second way, through
+ * an `include` that covered `src` alone while two test files sat in a sibling
+ * directory.
  *
  * MEMBERSHIP AND CHECKING ARE DIFFERENT QUESTIONS, and an earlier version of
  * this file asked only the first while its name promised both. `--showConfig`
@@ -309,21 +310,19 @@ describe("no front-end test file is outside its typecheck program", () => {
       }
     });
 
-    for (const [name, pkgDir] of [["site-readiness", SITE]] as const) {
-      it(`${name}: no test file opts out with @ts-nocheck`, () => {
-        const optedOut = testFilesOnDisk(pkgDir).filter(optsOutOfChecking);
-        expect(
-          optedOut.map((f) => path.relative(repoRoot, f)),
-          "these test files are inside the typecheck program and exempt " +
-            "themselves from it, which is the same outcome as being excluded " +
-            "and is harder to see.",
-        ).toEqual([]);
-      });
+    it("site-readiness: no test file opts out with @ts-nocheck", () => {
+      const optedOut = testFilesOnDisk(SITE).filter(optsOutOfChecking);
+      expect(
+        optedOut.map((f) => path.relative(repoRoot, f)),
+        "these test files are inside the typecheck program and exempt " +
+          "themselves from it, which is the same outcome as being excluded " +
+          "and is harder to see.",
+      ).toEqual([]);
+    });
 
-      it(`${name}: the project does not disable checking wholesale`, () => {
-        const { options } = resolveProject(path.join(pkgDir, "tsconfig.json"));
-        expect(options.noCheck ?? false).toBe(false);
-      });
-    }
+    it("site-readiness: the project does not disable checking wholesale", () => {
+      const { options } = resolveProject(path.join(SITE, "tsconfig.json"));
+      expect(options.noCheck ?? false).toBe(false);
+    });
   });
 });

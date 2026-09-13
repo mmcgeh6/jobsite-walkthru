@@ -59,7 +59,7 @@
  *
  * OUT: anything whose basename starts with `vitest.` (which covers
  * `vitest.live.config.ts`), `*.test.*`, `*.spec.*`, the frontend's `src/test`
- * harness, and generated output including dot-prefixed generated directories.
+ * harness, and generated output, whether or not its directory is dot-prefixed.
  * Those read knobs like `PGLITE_PATH` and `PLAYWRIGHT_PACKAGE_ROOT` that belong
  * to gates a developer runs by hand, are documented in CLAUDE.md where the gates
  * are described, and would be misleading in a file whose first line says to copy
@@ -153,7 +153,7 @@ export function isInScope(file: string): boolean {
   if (base.startsWith("vitest.")) return false;
   if (/\.(test|spec)\.[cm]?[jt]sx?$/.test(base)) return false;
   if (/(^|\/)src\/test\//.test(file)) return false;
-  // Generated output, including dot-prefixed generated directories.
+  // Generated output, whether or not its directory is dot-prefixed.
   if (/(^|\/)\.?generated\//.test(file)) return false;
 
   const CODE = /\.[cm]?[jt]sx?$/;

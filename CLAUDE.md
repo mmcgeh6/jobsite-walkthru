@@ -382,7 +382,7 @@ the long entries were 65% of it when the split was made.
   a control, because the first probe of it reported that NEITHER callback fired.
   A callback that only paints the form it lives in is fine on the call.
 
-- **Every test file is typechecked now, in all three packages, and one guard keeps it that way.** [Full entry](docs/GOTCHAS.md#every-test-file-is-typechecked)
+- **Every test file is typechecked now, in both packages, and one guard keeps it that way.** [Full entry](docs/GOTCHAS.md#every-test-file-is-typechecked)
 
 - **jsdom shims live in `src/test/setup.ts`, and only proven ones belong there.**
   Currently four: `ResizeObserver` (Radix Popover throws without it),
@@ -399,9 +399,12 @@ the long entries were 65% of it when the split was made.
   more than a couple of seconds on an idle machine, fix the test rather than the
   number, and note that `scripts` is deliberately left on the defaults, and
   that what justifies it is the PER-TEST figure rather than the total: it now
-  runs over seven hundred tests in twenty to thirty seconds, and the slowest
+  runs over eight hundred tests in twenty to thirty seconds, and the slowest
   single one is still under 2s against the 5s default, because the long ones
-  spawn a subprocess rather than wait on anything. Two fixes were measured and did NOT work, so do
+  spawn a subprocess rather than wait on anything. The exceptions carry their
+  own budget in the file: the docs-hygiene tests that read or spawn the gate
+  over every tracked file, which lose the CPU race under the concurrent root
+  run and were timing out at 5s while taking under 2s alone. Two fixes were measured and did NOT work, so do
   not spend the afternoon on them again: `userEvent.setup({ delay: null })` and
   `pnpm --workspace-concurrency=1`. Three separate budgets are in play and
   raising one moves the failure into the next, which is exactly what happened
