@@ -30,6 +30,10 @@ Constraints and decisions already documented (07/17 call + repo review):
   is fragile on cellular and blocks a single instance.
 - Dropbox archive on **TME's own account**: compressed videos → "site visit videos"
   (auto-purge, default one year, configurable), PDFs → "Site Visits" (kept forever).
+  What shipped differs on compression: nothing on the server compresses video,
+  and the browser-side compression exists only as the `/lab/compression` route
+  (`artifacts/site-readiness/src/pages/compression-lab.tsx`), a measurement
+  page outside the upload flow. Archived walkthroughs are the uploaded bytes.
 - Repo gotchas: change `openapi.yaml` first then run Orval codegen; keep
   `pdfkit`/`fontkit` in esbuild `external[]`; ffmpeg is invoked from PATH.
 

@@ -13,6 +13,170 @@ The six entries under "Other", from May and June 2026, are the prototype this
 application grew out of, before the current work began. They are kept rather than
 trimmed: a record that quietly drops commits is worth less than no record.
 
+## [2026.09.12.4] - 2026-09-12
+
+
+### Fixed
+
+- Say the list was out of date when a dismiss finds the row gone (#198)
+
+## [2026.09.12.3] - 2026-09-12
+
+
+### Fixed
+
+- Say which failed uploads a jobsite removal takes with it (#197)
+
+## [2026.09.12.2] - 2026-09-12
+
+
+### Fixed
+
+- Say a jobsite folder is gone instead of offering a doomed Retry (#196)
+
+## [2026.09.12] - 2026-09-12
+
+
+### Fixed
+
+- Keep a dismissed refusal's walkthrough for the rest of its hold (#195)
+
+## [2026.09.11.6] - 2026-09-11
+
+
+### Fixed
+
+- Keep an in-flight walkthrough and the Uploads list with their owner (#194)
+
+## [2026.09.11.5] - 2026-09-11
+
+
+### Internal
+
+- Derive the refused vocabulary at run time instead of spelling it (#193)
+
+## [2026.09.11.4] - 2026-09-11
+
+
+### Fixed
+
+- Stop one project manager's upload outcome reaching the next (#192)
+
+## [2026.09.11.3] - 2026-09-11
+
+
+### Fixed
+
+- Hold a refused walkthrough for a week before purging it (#191)
+
+## [2026.09.11.2] - 2026-09-11
+
+
+### Fixed
+
+- Keep a retryable walkthrough over one the provider refused (#190)
+
+## [2026.09.11] - 2026-09-11
+
+
+### Fixed
+
+- Stop the upload screen claiming a report is building after it settled (#189)
+
+## [2026.09.09.2] - 2026-09-09
+
+
+### Fixed
+
+- Stop the upload screen reporting a state it cannot know (#188)
+
+## [2026.09.09] - 2026-09-09
+
+
+### Fixed
+
+- Stop offering Retry on a walkthrough the provider refused (#187)
+
+## [2026.09.05] - 2026-09-05
+
+
+### Fixed
+
+- Stop retrying a walkthrough the provider has already refused (#186)
+
+## [2026.09.04.8] - 2026-09-04
+
+
+### Fixed
+
+- Keep the duplicate-report confirmation reachable in one tap only (#185)
+
+## [2026.09.04.7] - 2026-09-04
+
+
+### Added
+
+- Survive leaving the upload screen (#184)
+
+
+### Internal
+
+- Record the production check of the walkthrough body count (#183)
+
+## [2026.09.04.6] - 2026-09-04
+
+
+### Added
+
+- Count an interrupted walkthrough where the server sees it (#182)
+
+## [2026.09.04.5] - 2026-09-04
+
+
+### Fixed
+
+- Say why a walkthrough was refused, and stop sending its filename (#181)
+
+## [2026.09.04.4] - 2026-09-04
+
+
+### Added
+
+- Measure whether a walkthrough upload actually succeeds (#180)
+
+## [2026.09.04.3] - 2026-09-04
+
+
+### Added
+
+- Make a resend return the report it already made (#179)
+
+## [2026.09.04.2] - 2026-09-04
+
+
+### Fixed
+
+- Point an uncertain upload at Uploads, not at finished reports (#178)
+
+## [2026.09.04] - 2026-09-03
+
+
+### Added
+
+- Show the upload, let it be stopped, and make a resend safe (#177)
+
+## [2026.09.03.6] - 2026-09-03
+
+
+### Added
+
+- Refuse an oversized walkthrough before it is sent, and say what to do (#176)
+
+
+### Internal
+
+- Regenerate the change record, and stop it losing its own exemptions (#175)
+
 ## [2026.09.03.5] - 2026-09-03
 
 
