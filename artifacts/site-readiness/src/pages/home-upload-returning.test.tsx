@@ -37,7 +37,11 @@ let jobDetail: ReportJob | null = null;
 /** What `GET /api/jobs` lists. Succeeded jobs are never in it, by design. */
 let jobsList: ReportJob[] = [];
 
-const job = (id: number, status: ReportJob["status"]): ReportJob => ({
+const job = (
+  id: number,
+  status: ReportJob["status"],
+  needsNewRecording = false,
+): ReportJob => ({
   id,
   status,
   stage: "analyzing",
@@ -46,11 +50,11 @@ const job = (id: number, status: ReportJob["status"]): ReportJob => ({
   error: status === "failed" ? "The analysis did not finish." : null,
   created_at: "2026-09-09T12:00:00",
   updated_at: "2026-09-09T12:00:00",
-  can_retry: status === "failed",
-  needs_new_recording: false,
+  can_retry: status === "failed" && !needsNewRecording,
+  needs_new_recording: needsNewRecording,
 });
 
-function stubAll(): FetchStub {
+function stubAll(listGate?: Promise<void>): FetchStub {
   return stubFetch((url) => {
     const byId = /^\/api\/jobs\/(\d+)/.exec(url);
     if (byId) {
@@ -61,7 +65,10 @@ function stubAll(): FetchStub {
         return new Response(null, { status: 404 });
       return jsonResponse(jobDetail);
     }
-    if (url.startsWith("/api/jobs")) return jsonResponse(jobsList);
+    if (url.startsWith("/api/jobs"))
+      return listGate
+        ? listGate.then(() => jsonResponse(jobsList))
+        : jsonResponse(jobsList);
     if (url.startsWith("/api/auth/me"))
       return jsonResponse({ user: TEST_USER });
     if (url.startsWith("/api/projects"))
@@ -752,6 +759,119 @@ describe("coming back to a report that has already settled", () => {
       ),
     );
     expect(panel).not.toHaveTextContent(/uploads below/i);
+  });
+
+  it("asks for a new recording when the provider refused it and no row is there", async () => {
+    stubAll();
+    stubXhr();
+    jobDetail = job(9, "queued");
+    act(() => beginUpload(record()));
+    act(acceptedQueued);
+    const { queryClient } = renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() => expect(panel).toHaveTextContent(/report is building/i));
+
+    jobDetail = job(9, "failed", true);
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report failed, so nothing was made. Film the walkthrough again and upload the new recording.",
+      ),
+    );
+    expect(panel).not.toHaveTextContent(/upload the walkthrough again/i);
+  });
+
+  it("asks the server about a failure the 202 itself reported", async () => {
+    // A resend of a walkthrough whose earlier run failed is answered `failed`
+    // in the 202. That answer carries no reason, so the one thing left to
+    // learn is whether the recovery is a new recording.
+    stubAll();
+    stubXhr();
+    jobDetail = job(9, "failed", true);
+    act(() => beginUpload(record()));
+    act(() =>
+      settleUpload(1, {
+        kind: "accepted",
+        duplicate: true,
+        jobId: 9,
+        status: "failed",
+      }),
+    );
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report failed, so nothing was made. Film the walkthrough again and upload the new recording.",
+      ),
+    );
+  });
+
+  it("names the gap and a safe next step when no source says what the recovery is", async () => {
+    // The row was dismissed from another tab: the list is empty and the probe
+    // answers 404. "Upload the walkthrough again" would be a guess, and for a
+    // refusal the wrong one.
+    stubAll();
+    stubXhr();
+    jobDetail = null;
+    act(() => beginUpload(record()));
+    act(() =>
+      settleUpload(1, {
+        kind: "accepted",
+        duplicate: true,
+        jobId: 9,
+        status: "failed",
+      }),
+    );
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report failed, so nothing was made.",
+      ),
+    );
+    expect(panel).toHaveTextContent(/row under uploads is gone/i);
+    expect(panel).toHaveTextContent(/if the same failure comes back/i);
+    expect(panel).not.toHaveTextContent(/upload the new recording/i);
+  });
+
+  it("does not call the row gone before the list has answered", async () => {
+    // The 202 said failed, so the failure is known on the first paint, but
+    // whether a row is there is not: the list has not been read yet.
+    let releaseList: () => void = () => {};
+    stubAll(
+      new Promise<void>((resolve) => {
+        releaseList = resolve;
+      }),
+    );
+    stubXhr();
+    jobDetail = null;
+    act(() => beginUpload(record()));
+    act(() =>
+      settleUpload(1, {
+        kind: "accepted",
+        duplicate: true,
+        jobId: 9,
+        status: "failed",
+      }),
+    );
+    renderSignedIn(<Home />);
+
+    const panel = await screen.findByTestId("detached-upload-outcome");
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(
+        "The report failed, so nothing was made.",
+      ),
+    );
+    expect(panel).not.toHaveTextContent(/gone|again/i);
+
+    act(() => releaseList());
+    await waitFor(() =>
+      expect(panel).toHaveTextContent(/row under uploads is gone/i),
+    );
   });
 
   it("keeps the server's own word when the probe cannot answer", async () => {

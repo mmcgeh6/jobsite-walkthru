@@ -325,6 +325,40 @@ describe("the Retry on a failed upload", () => {
     ).toBeInTheDocument();
   });
 
+  it("does not tell a PM to resend a recording the provider refused", async () => {
+    stubFetch((url, init) => {
+      if (url.endsWith("/api/jobs/5/retry") && init?.method === "POST") {
+        return jsonResponse(
+          {
+            error: "That walkthrough could not be read.",
+            reason: "recording_refused",
+          },
+          { status: 409 },
+        );
+      }
+      return jsonResponse([FAILED_WITH_VIDEO]);
+    });
+    renderWithClient(
+      <>
+        <JobStatusPanel />
+        <Toaster />
+      </>,
+    );
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Try Perry's - Katy again" }),
+    );
+
+    expect(
+      await screen.findByText("That recording could not be read"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Film the walkthrough again and upload the new recording.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/upload the walkthrough again/i)).toBeNull();
+  });
+
   /**
    * A 500 REFETCHES THE LIST, and this is not tidying.
    *

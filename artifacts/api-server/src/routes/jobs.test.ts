@@ -834,41 +834,55 @@ describe("POST /:jobId/retry", () => {
     expect(kickJobRunner).toHaveBeenCalledTimes(1);
   });
 
-  // THE ROUTE DOES NOT REFUSE WHAT `can_retry` REFUSES, and that asymmetry is a
-  // decision rather than an oversight, so it is pinned here. The edit this
-  // stops reads as a consistency fix: mirroring `isRefusedWalkthroughMessage`
-  // into the route as a 409. It must not land. A current bundle cannot reach
-  // this path at all, since it renders no control; the only caller left is a
-  // bundle cached before the deploy, and that bundle renders every 409 from
-  // this route as one fixed pair of sentences saying the video is no longer
-  // stored, which is a new false explanation in the only window it can fire.
-  // Without it the press behaves as it did before this field. Retention closes
-  // the window on its own by deleting the file, and then this route's own read
-  // answers.
-  it("still retries a walkthrough the provider refused", async () => {
+  // THE ROUTE REFUSES WHAT `can_retry` REFUSES, and it does so before touching
+  // the inode: the route stamps the source's mtime before linking, so a guard
+  // placed after that step would extend the orphan grace on every press.
+  it("refuses a walkthrough the provider refused, touching nothing", async () => {
     const original = walkthrough("refused.mov");
-    const refused = jobRow({
-      id: 5,
-      status: "failed",
-      videoPath: original,
-      error: REFUSED_WALKTHROUGH,
-    });
-    queryResults = [[refused], [{ id: 5 }]];
-    insertReturns = [{ ...refused.job, id: 99, status: "queued", attempts: 3 }];
-    deleteReturns = [{ id: 5 }];
+    const before = fs.statSync(original).mtimeMs;
+    queryResults = [
+      [
+        jobRow({
+          id: 5,
+          status: "failed",
+          videoPath: original,
+          error: REFUSED_WALKTHROUGH,
+        }),
+      ],
+    ];
 
     const res = await request(app).post("/5/retry");
 
-    expect(res.status).toBe(200);
-    expect(res.body.id).toBe(99);
-    expect(inserts).toHaveLength(1);
-    expect(kickJobRunner).toHaveBeenCalledTimes(1);
-    // The replacement carries neither flag, and the fixture still holds the
-    // refusal sentence on purpose: `queued` is what makes both answers false,
-    // which is the status guard doing its job on the one row that reaches this
-    // shape carrying an `error` it did not earn.
-    expect(res.body.needs_new_recording).toBe(false);
-    expect(res.body.can_retry).toBe(false);
+    expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("recording_refused");
+    expect(res.body.error).toMatch(/upload a new recording/i);
+    expect(inserts).toHaveLength(0);
+    expect(lastTransactionCommitted).toBeNull();
+    expect(kickJobRunner).not.toHaveBeenCalled();
+    expect(fs.statSync(original).mtimeMs).toBe(before);
+    expect(videosOnDisk()).toEqual(["refused.mov"]);
+    expect(fsCalls).toEqual([]);
+  });
+
+  it("names the refusal even when the refused file is already gone", async () => {
+    // Retention may have purged it; the recovery is still a new recording,
+    // never "upload the video again".
+    queryResults = [
+      [
+        jobRow({
+          id: 5,
+          status: "failed",
+          videoPath: path.join(VIDEOS_DIR, "purged.mov"),
+          error: REFUSED_WALKTHROUGH,
+        }),
+      ],
+    ];
+
+    const res = await request(app).post("/5/retry");
+
+    expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("recording_refused");
+    expect(inserts).toHaveLength(0);
   });
 
   it("takes a row lock before it writes", async () => {
@@ -996,6 +1010,7 @@ describe("POST /:jobId/retry", () => {
     const res = await request(app).post("/5/retry");
 
     expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("video_gone");
     expect(inserts).toHaveLength(0);
     expect(fsCalls).not.toContain("link");
     // And the file it refused to judge is untouched.
@@ -1074,6 +1089,7 @@ describe("POST /:jobId/retry", () => {
     const res = await request(app).post("/5/retry");
 
     expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("video_gone");
     expect(res.body.error).toMatch(/upload the video again/i);
     expect(inserts).toHaveLength(0);
     expect(lastTransactionCommitted).toBeNull();

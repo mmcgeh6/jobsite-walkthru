@@ -2,6 +2,19 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.32.0 is additive on the wire and changes one answer. retryReportJob's 409
+  # carries a `reason` (ReportJobRetryRefused), and a walkthrough the analysis
+  # provider refused now answers that 409 instead of queueing a run over the
+  # same bytes, which failed the same way five seconds and one provider call
+  # later for as long as retention held the file.
+  #
+  # Skew: the API ships first, and a current bundle renders no Retry on a
+  # refused row (`can_retry` is false), so only a page loaded before 0.28.0
+  # can reach the new 409; it reads every 409 here as "no longer stored". One
+  # wrong sentence on a stale tab, never a wrong control, and no provider run.
+  # A new bundle against an old API does not happen (rollback direction), and
+  # the bundle reads the status, not the body, so the field is inert to it.
+  #
   # 0.31.0 is additive in both directions, and both skews are safe. Project
   # gains failed_upload_count, and deleteProject gains an OPTIONAL
   # failed_uploads_seen query parameter.
@@ -527,7 +540,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.31.0
+  version: 0.32.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1142,18 +1155,20 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: >
-            The walkthrough is no longer stored, so there is nothing to run
-            again. Two callers reach it, and only one of them is current: a
-            retryable failure whose file the retention budget reclaimed between
-            reading can_retry and pressing, and a client holding a can_retry
-            from before a provider refusal became terminal, whose file
-            retention has since dropped. A current client is never the second,
-            because can_retry is already false for a refused recording. The
-            only recovery is a fresh upload, and the message says so.
+            Nothing can be run again, and `reason` says why. `video_gone`: the
+            walkthrough is no longer stored, the file reclaimed by retention
+            between reading can_retry and pressing, and the recovery is a fresh
+            upload of the same video. `recording_refused`: the analysis provider
+            could not read this recording, so a run over the same bytes cannot
+            work, and the recovery is a NEW recording. A current client can
+            meet `video_gone` through that read-then-press race; it reaches
+            `recording_refused` only from a poll older than the refusal, since
+            can_retry is already false for a refused row. The two stay apart
+            because their recoveries are opposite.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/ReportJobRetryRefused"
         "500":
           description: Server error
           content:
@@ -2937,6 +2952,27 @@ components:
             a client offering a retry on this answer offers a control that
             cannot work.
           enum: [delivery_off, no_folder_yet, folder_unknown, folder_missing]
+      required:
+        - error
+        - reason
+
+    ReportJobRetryRefused:
+      type: object
+      description: >-
+        Why a failed job cannot be run again. Its own schema rather than an
+        ErrorResponse `code`, for the reason DropboxFolderLinkUnavailable
+        gives: that field is reserved for one client-reacted failure.
+      properties:
+        error:
+          type: string
+        reason:
+          type: string
+          description: >-
+            `video_gone` means the stored walkthrough was reclaimed, so sending
+            the same video again is the recovery. `recording_refused` means the
+            analysis provider refused these bytes, so only a new recording can
+            work; a client must not offer to send the same one.
+          enum: [video_gone, recording_refused]
       required:
         - error
         - reason

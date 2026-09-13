@@ -110,7 +110,9 @@ describe("the upload screen's observer on the jobs list", () => {
     // it buys a whole-page render per failed attempt and nothing else.
     const probe = acceptedJobProbeCall(sourceWithoutComments(HOME));
     expect(probe).toMatch(/notifyOnChangeProps:\s*\["data"\]/);
-    expect(probe).toMatch(/select:\s*\(job\) => job\.status/);
+    // A named selector, never an inline arrow: the observer re-runs `select`
+    // whenever its identity changes, which an arrow does on every render.
+    expect(probe).toMatch(/select:\s*selectProbedJob/);
   });
 
   it("bounds each request, so a stalled one cannot end the asking", () => {

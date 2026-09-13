@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.31.0
+ * OpenAPI spec version: 0.32.0
  */
 import {
   useMutation,
@@ -47,6 +47,7 @@ import type {
   ReportGenerateInput,
   ReportJob,
   ReportJobAccepted,
+  ReportJobRetryRefused,
   ReportMoveRefused,
   ReportOwners,
   ReportProjectMoveInput,
@@ -1097,7 +1098,7 @@ export const retryReportJob = async (jobId: number, options?: RequestInit): Prom
 
 
 
-export const getRetryReportJobMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+export const getRetryReportJobMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse | ReportJobRetryRefused>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryReportJob>>, TError,{jobId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof retryReportJob>>, TError,{jobId: number}, TContext> => {
 
@@ -1126,12 +1127,12 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type RetryReportJobMutationResult = NonNullable<Awaited<ReturnType<typeof retryReportJob>>>
 
-    export type RetryReportJobMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+    export type RetryReportJobMutationError = ErrorType<ErrorResponse | UnauthorizedResponse | ReportJobRetryRefused>
 
     /**
  * @summary Run a failed job again over the walkthrough already uploaded
  */
-export const useRetryReportJob = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+export const useRetryReportJob = <TError = ErrorType<ErrorResponse | UnauthorizedResponse | ReportJobRetryRefused>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryReportJob>>, TError,{jobId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
  ): UseMutationResult<
         Awaited<ReturnType<typeof retryReportJob>>,
