@@ -21,6 +21,13 @@ rules from the Sentry dashboard on the same day.
 The static site never talks to the API host directly: Render rewrites
 `/api/*` to it (`render.yaml` routes, `deploy.yml` smoke check).
 
+Nothing checks that `app.tmeco.com` resolves or that its certificate is
+current. The deploy smoke check, `check:deploy-freshness` and the browser gate
+all use the `onrender.com` hostname on purpose, so a DNS change at the
+client's registrar cannot fail our deploy. The cost is that the address people
+actually type is the one no gate watches: check it by hand after any DNS or
+certificate work.
+
 ## Secrets: where each one lives and how to replace it
 
 Nothing in the repository holds a value. `render.yaml` marks every secret
@@ -49,7 +56,8 @@ Each compares against the exact string `true` where it is a switch;
 
 - Merging to `main` deploys production through `deploy.yml`: API first (its
   deploy runs the schema migration), then the static site, then a smoke check
-  of `/api/healthz` on both hostnames. Docs-only merges do not deploy
+  of `/api/healthz` on the API host and through the static site's `/api`
+  rewrite. Docs-only merges do not deploy
   (`paths-ignore` in the workflow).
 - Redeploy the current `main` without a commit: Actions, Deploy, "Run
   workflow" on `main`. On any other ref the deploy job is skipped and nothing
@@ -132,8 +140,8 @@ change and a deploy), then the seed run creates the account.
   needs a real email provider added as a new branch in that file, plus
   `PASSWORD_RESET_DELIVERY` naming it and `PASSWORD_RESET_LINK_BASE` set to
   `https://app.tmeco.com` (`.env.example`). The app answers on two hostnames,
-  so that variable decides which one a reset link sends a person to, and it is
-  unset today. The boot log states which state the
+  so that variable is what decides which one a reset link sends a person to.
+  The boot log states which state the
   deployment is in (`artifacts/api-server/src/index.ts`).
 
 ## Monitoring
