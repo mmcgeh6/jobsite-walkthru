@@ -30,6 +30,20 @@ const ROOT = path.resolve(
 const read = (rel: string): string =>
   fs.readFileSync(path.join(ROOT, rel), "utf8");
 
+/**
+ * Whether a document names this exact host.
+ *
+ * A substring search is not enough, and it fails on the one mutant this file
+ * exists to catch: `"app.tmeco.com".includes("app.tmeco.co")` is true, so a
+ * `domains:` entry with the last letter missing would read as agreement with
+ * docs naming the real host. The match has to end where a hostname ends, and
+ * the dots have to be escaped or they match any character.
+ */
+function names(document: string, host: string): boolean {
+  const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`).test(document);
+}
+
 type RenderService = { name?: string; domains?: unknown };
 
 /** The custom hostnames the blueprint would attach to the static site. */
@@ -53,11 +67,11 @@ describe("the custom domain is written the same way everywhere", () => {
   const domains = declaredDomains();
 
   it.each(domains)("the operations runbook names %s", (domain) => {
-    expect(read("docs/OPERATIONS.md")).toContain(domain);
+    expect(names(read("docs/OPERATIONS.md"), domain)).toBe(true);
   });
 
   it.each(domains)("the README names %s", (domain) => {
-    expect(read("README.md")).toContain(domain);
+    expect(names(read("README.md"), domain)).toBe(true);
   });
 
   /**
