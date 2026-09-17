@@ -198,6 +198,15 @@ services:
     # project has ever had, on 2026-07-24.
     buildCommand: pnpm --filter @workspace/site-readiness run build
     staticPublishPath: ./artifacts/site-readiness/dist/public
+    # The address Texas Metal's own DNS resolves to this service. Attached in the
+    # dashboard, like everything else in this file: the blueprint has never
+    # synced, so this line creates nothing today. It is not inert, though. A
+    # sync that ever succeeds applies it verbatim, and `check:render-config`
+    # has no allowlist of service keys so it would not read a typo here.
+    # `render-domain-docs.test.ts` is what keeps it spelled the same as the
+    # runbook and the README.
+    domains:
+      - app.tmeco.com
     # Stated explicitly because Render defaults this to ON. Leaving it unset is
     # how this service ended up auto-deploying alone on every merge while the
     # API sat still, shipping a new front end against an old server.
