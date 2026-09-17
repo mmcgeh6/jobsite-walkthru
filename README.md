@@ -6,7 +6,8 @@ sends the video to Gemini, extracts a screenshot at each finding's timestamp,
 and produces a readiness report with a downloadable PDF for the general
 contractor. Finished PDFs are delivered into the client's Dropbox.
 
-Production: https://tme-site-visit-web.onrender.com, API at
+Production: https://app.tmeco.com, which is the address project managers use.
+It also answers on https://tme-site-visit-web.onrender.com, and the API on
 https://tme-site-visit-api.onrender.com. Hosting, backups and day-to-day
 operation: [docs/OPERATIONS.md](./docs/OPERATIONS.md).
 

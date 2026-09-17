@@ -16,7 +16,7 @@ rules from the Sentry dashboard on the same day.
 | Sentry            | Projects `tme-api` and `tme-frontend`, one issue alert rule each                                               | To be confirmed at handover                                                                                                             | `SENTRY_DSN` on the API, `VITE_SENTRY_DSN` and `SENTRY_AUTH_TOKEN` on the static site (`.env.example`)                           |
 | Google Gemini     | Video analysis through the Files API (`artifacts/api-server/src/lib/gemini.ts`)                                | To be confirmed at handover                                                                                                             | `GEMINI_API_KEY` on the API service                                                                                              |
 | Dropbox           | Delivered PDFs, archived walkthroughs, under `DROPBOX_ROOT_FOLDER` in the client's own account (`render.yaml`) | Texas Metal Equipment owns the account the app writes into; the app registration holder to be confirmed                                 | `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET`, `DROPBOX_REFRESH_TOKEN`, `DROPBOX_ROOT_FOLDER`, `DROPBOX_SYNC_EPOCH` on the API service |
-| Domain            | None. Both services answer on their `onrender.com` hostnames (`deploy.yml` smoke check, `render.yaml` routes)  | n/a                                                                                                                                     | Adding one is a Render dashboard change; the `/api/*` rewrite keeps pointing at the API hostname                                 |
+| Domain            | `app.tmeco.com`. The static site's `onrender.com` hostname keeps answering (`render.yaml` `domains:`)          | Texas Metal Equipment own `tmeco.com` and the CNAME in their DNS; Render issues the certificate against it                              | Attached in the Render dashboard; the blueprint has never been applied. The API has no custom domain, `/api/*` rewrites to it    |
 
 The static site never talks to the API host directly: Render rewrites
 `/api/*` to it (`render.yaml` routes, `deploy.yml` smoke check).
@@ -131,7 +131,9 @@ change and a deploy), then the seed run creates the account.
   mode and refuses it unless `NODE_ENV` is exactly `development`. Arming it
   needs a real email provider added as a new branch in that file, plus
   `PASSWORD_RESET_DELIVERY` naming it and `PASSWORD_RESET_LINK_BASE` set to
-  the web hostname (`.env.example`). The boot log states which state the
+  `https://app.tmeco.com` (`.env.example`). The app answers on two hostnames,
+  so that variable decides which one a reset link sends a person to, and it is
+  unset today. The boot log states which state the
   deployment is in (`artifacts/api-server/src/index.ts`).
 
 ## Monitoring
