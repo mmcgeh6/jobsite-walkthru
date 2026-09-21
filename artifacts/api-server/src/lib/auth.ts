@@ -1,6 +1,6 @@
 import { randomBytes, createHash } from "crypto";
 import bcrypt from "bcryptjs";
-import type { Request, Response } from "express";
+import type { Request } from "express";
 import type { CookieOptions } from "express";
 
 // Auth primitives shared by the login/logout routes and the require-auth
@@ -21,16 +21,24 @@ export const DUMMY_PASSWORD_HASH = bcrypt.hashSync(
   BCRYPT_COST,
 );
 
-/** Name of the httpOnly session cookie. */
-export const SESSION_COOKIE = "sid";
+/**
+ * Secure stays on unless NODE_ENV is explicitly development, so it holds when
+ * NODE_ENV is unset on the host (Render serves over HTTPS) instead of silently
+ * shipping a non-Secure cookie. Local http dev sets NODE_ENV=development so
+ * the browser does not drop the cookie.
+ */
+const SECURE_COOKIES = process.env.NODE_ENV !== "development";
 
 /**
- * The registrable domain the app is served from. Not the scope the session
- * cookie is SET in, which stays host-only: this is the scope a sibling host
- * can plant a cookie of the same name in, and therefore the only scope a
- * clear can reach.
+ * Name of the httpOnly session cookie. With the `__Host-` prefix the browser
+ * refuses to store a cookie of this name that carries Domain, a Path other
+ * than `/`, or no Secure attribute, so a sibling host under tmeco.com cannot
+ * plant one that app.tmeco.com would read. SameSite=Lax does not help there:
+ * tmeco.com is one site. The prefix demands Secure, which plain http local
+ * development cannot send, so dev keeps the bare name; both read the same
+ * flag so they cannot disagree.
  */
-export const SESSION_COOKIE_PARENT_DOMAIN = "tmeco.com";
+export const SESSION_COOKIE = SECURE_COOKIES ? "__Host-sid" : "sid";
 
 /** How long a session (and its cookie) stays valid. */
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -70,87 +78,32 @@ export function hashToken(token: string): string {
 }
 
 /**
- * Cookie attributes for the session cookie. Secure is on by default and only
- * disabled in explicit local development — so it stays on when NODE_ENV is unset
- * on the host (Render serves over HTTPS), rather than silently shipping a
- * non-Secure cookie. Local http dev sets NODE_ENV=development so the browser
- * does not drop the cookie.
- *
- * SameSite=Lax bounds cross-SITE requests, and tmeco.com is ONE site, so it
- * says nothing about a sibling host under the same registrable domain. Keeping
- * sibling hosts out is require-known-origin.ts's job, not this attribute's.
- * Lax stays because the browser calls the API same-origin (`/api`) and it lets
- * top-level navigations (PDF download links) carry the cookie.
+ * Cookie attributes for the session cookie. Host-only and Path=/ are what the
+ * `__Host-` name requires. SameSite=Lax bounds cross-SITE requests, and
+ * tmeco.com is ONE site, so keeping sibling hosts out of state-changing
+ * requests is require-known-origin.ts's job, not this attribute's. Lax stays
+ * because the browser calls the API same-origin (`/api`) and it lets top-level
+ * navigations (PDF download links) carry the cookie.
  */
 export function sessionCookieOptions(): CookieOptions {
   return {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV !== "development",
+    secure: SECURE_COOKIES,
     path: "/",
     maxAge: SESSION_TTL_MS,
   };
 }
 
 /**
- * How many cookie paths one response will clear. The deepest route this API
- * serves, `/api/reports/:reportId/findings/:findingId/frames/:frameIndex/thumbnail`,
- * needs sixteen, so this is twice that.
- *
- * Both bounds exist because the request path is the caller's to choose: the
- * `/reports` mount matches by prefix, so a request can be as deep and as long
- * as it likes. The COUNT alone is not enough, which is the dimension that was
- * missed first: thirty-two clears of a five hundred character path overflow a
- * stock client's 16KB header buffer, and the response nobody can read is the
- * 401-and-recover this exists to deliver. Paths are dropped longest first,
- * which keeps the ancestors a plant is likeliest to sit at.
+ * Attributes for clearing the session cookie. A browser applies a deletion
+ * only when it repeats the attributes the cookie was set with, and for a
+ * `__Host-` name that includes Secure: a bare clear is a Set-Cookie the
+ * browser drops, and the dead cookie keeps travelling until it expires.
  */
-const MAX_PLANTED_COOKIE_PATHS = 32;
-const MAX_PLANTED_COOKIE_PATH_BYTES = 1024;
-
-/**
- * What a cookie `Path` may contain, from RFC 6265's `path-value` and enforced
- * by the serialiser express hands these to. `;` and `<` are legal in a URL
- * path and a browser does not encode them, and passing either one THROWS: in
- * requireAuth that throw turns the 401 recovery into a generic 500 that
- * clears nothing, for any caller who puts a semicolon in the path.
- */
-const COOKIE_PATH_VALUE = /^[\u0020-\u003A\u003D-\u007E]*$/;
-
-/**
- * Every cookie path a session cookie carried on THIS request could have been
- * set at. RFC 6265 path-matching sends a cookie whose path is the request
- * path, any ancestor, or any ancestor with a trailing slash, and each of those
- * is a DIFFERENT cookie that only a clear naming that exact path removes.
- *
- * The set matters because a clear naming `/` alone is not a recovery: a plant
- * at `Path=/api` is sent with every API request, survives the clear, survives
- * signing in again, and leaves the duplicate refusal answering 401 for ever.
- */
-export function plantedCookiePaths(requestPath: string): string[] {
-  const path = requestPath.split("?")[0];
-  // Literal prefixes, never a split and rejoin. Rebuilding from segments
-  // normalises the path, and every normalisation is a cookie path that stays
-  // behind: `/api/auth/me/` is a route Express serves and a cookie path of
-  // its own, and so is the second slash in `/api//jobs`.
-  const paths = ["/"];
-  for (let i = 1; i < path.length; i += 1) {
-    if (path[i] === "/") {
-      paths.push(path.slice(0, i), path.slice(0, i + 1));
-    }
-  }
-  if (path.length > 1) paths.push(path);
-
-  const emitted: string[] = [];
-  let bytes = 0;
-  for (const candidate of new Set(paths)) {
-    if (!COOKIE_PATH_VALUE.test(candidate)) continue;
-    if (emitted.length >= MAX_PLANTED_COOKIE_PATHS) break;
-    if (bytes + candidate.length > MAX_PLANTED_COOKIE_PATH_BYTES) break;
-    emitted.push(candidate);
-    bytes += candidate.length;
-  }
-  return emitted;
+export function sessionCookieClearOptions(): CookieOptions {
+  const { maxAge: _ttl, ...attributes } = sessionCookieOptions();
+  return attributes;
 }
 
 /**
@@ -162,21 +115,6 @@ export function plantedCookiePaths(requestPath: string): string[] {
 export const SESSION_TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
 
 /**
- * Removes every session cookie a sibling host could have planted at the parent
- * domain where this request would carry it. A Set-Cookie carrying Domain is a
- * DIFFERENT cookie from a host-only one (RFC 6265 keys on name, domain and
- * path), so none of this touches the credential the person signed in with.
- */
-export function clearPlantedSessionCookies(req: Request, res: Response): void {
-  for (const path of plantedCookiePaths(req.originalUrl)) {
-    res.clearCookie(SESSION_COOKIE, {
-      path,
-      domain: SESSION_COOKIE_PARENT_DOMAIN,
-    });
-  }
-}
-
-/**
  * Every value carrying this name in the raw Cookie header, in header order,
  * exactly as the browser sent it.
  *
@@ -186,9 +124,10 @@ export function clearPlantedSessionCookies(req: Request, res: Response): void {
  * step, through decodeCookieValue, so that everything which hashes a token
  * hashes the same string the login that minted it stored.
  *
- * More than one is the interesting case. A sibling host can plant a second
- * cookie of the same name, and the header gives no way to tell which is which,
- * which is why the callers refuse rather than choose.
+ * More than one is the interesting case. A browser holds one `__Host-` cookie
+ * of a name per host, so two arriving means a client that is not a browser,
+ * and the header gives no way to tell which is which: the callers refuse
+ * rather than choose.
  */
 export function readCookieValues(req: Request, name: string): string[] {
   const header = req.headers.cookie;

@@ -4,12 +4,7 @@ import request from "supertest";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import {
-  hashToken,
-  plantedCookiePaths,
-  SESSION_COOKIE,
-  SESSION_COOKIE_PARENT_DOMAIN,
-} from "../lib/auth";
+import { hashToken, SESSION_COOKIE } from "../lib/auth";
 
 /**
  * The credential fence in requireAuth: a session is valid only under the
@@ -247,62 +242,9 @@ describe("requireAuth with two session cookies", () => {
     expect(selectCalls).toBe(0);
   });
 
-  it("clears ONLY domain-scoped cookies, never the victim's own", async () => {
-    // A cookie set with Domain is a different cookie from a host-only one, so
-    // this clear cannot touch the credential the person signed in with. The
-    // reverse would be a gift: with a plant at a narrower Path, clearing the
-    // host-only cookie leaves the planted one as the sole survivor and the
-    // next request authenticates the attacker.
-    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
-
-    const res = await both();
-
-    const setCookie = res.headers["set-cookie"] as unknown as string[];
-    for (const cookie of setCookie) {
-      expect(cookie).toContain(`${SESSION_COOKIE}=;`);
-      expect(cookie).toContain(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`);
-    }
-    expect(
-      setCookie.map((c) => /Path=([^;]*)/.exec(c)?.[1] ?? "").sort(),
-    ).toEqual([...plantedCookiePaths("/probe")].sort());
-  });
-
-  it("answers 401, not 500, when the path carries a character a cookie cannot", async () => {
-    // `;` is legal in a URL path, a browser sends it unencoded, and the
-    // cookie serialiser throws on it. The throw lands inside requireAuth's
-    // try, so the refusal became a generic 500 that cleared nothing and
-    // filed an error report, from one line of curl with no session.
-    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
-
-    const res = await request(appWithProbe())
-      .get("/api/deep/probe;x")
-      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=${TOKEN}`);
-
-    expect(res.status).toBe(401);
-    expect(res.body).toEqual({ error: "Authentication required" });
-  });
-
-  it("names every path the plant could hold, so the refusal is recoverable", async () => {
-    // Path=/ alone is not a recovery. A plant at Path=/api is sent with every
-    // request under /api and is cleared by nothing, so the victim's every
-    // request answers 401 for ever and re-authenticating does not help.
-    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
-
-    const res = await request(appWithProbe())
-      .get("/api/deep/probe")
-      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=${TOKEN}`);
-
-    const paths = (res.headers["set-cookie"] as unknown as string[]).map(
-      (c) => /Path=([^;]*)/.exec(c)?.[1] ?? "",
-    );
-    expect(paths.sort()).toEqual(
-      [...plantedCookiePaths("/api/deep/probe")].sort(),
-    );
-  });
-
-  it("leaves the victim signed in once the planted cookie is gone", async () => {
-    // The recovery, as a sequence: refuse, clear the plant, and the person's
-    // own session still works on the very next request.
+  it("leaves the person signed in once the second cookie is gone", async () => {
+    // The refusal ends nothing: the person's own session still works on the
+    // very next request that carries it alone.
     joinResult = [sessionRow(hashToken(CURRENT_HASH))];
     const refused = await both();
     expect(refused.status).toBe(401);

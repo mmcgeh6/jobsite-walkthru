@@ -1990,63 +1990,31 @@ media files, the expired-session sweep) are idempotent materialisations of
 something the caller is already entitled to. A GET that mutates on the
 caller's behalf must not be added while GET is exempt.
 
-<a id="two-session-cookies-are-refused"></a>
+<a id="the-session-cookie-is-host-prefixed"></a>
 
-## Two session cookies are refused, and only one scope is cleared
+## The session cookie is `__Host-sid` in production and `sid` in development
 
-**A request carrying two `sid` cookies is refused rather than quietly using
-the first one.** Only a sibling host under the parent domain can arrange that,
-and the Cookie header gives no way to tell the planted one from the real one.
-`readCookie` returns null for anything other than exactly one match, so absent
-and ambiguous answer the same; `readCookieValues` is what tells them apart.
+**A sibling host under `tmeco.com` cannot plant a session cookie that
+`app.tmeco.com` reads, because the name carries the `__Host-` prefix.** The
+browser refuses to store a cookie of that name unless it is Secure, has no
+`Domain` and has `Path=/`, so a `Set-Cookie` from `other.tmeco.com` naming the
+parent domain is dropped, and one it sets host-only stays on its own host.
+Without the prefix, `SameSite=Lax` is no boundary at all: `tmeco.com` is ONE
+site, and a lone planted `sid` at the parent domain authenticated as the sole
+cookie presented. That is why the earlier recovery (refuse two cookies, clear
+the domain-scoped one at every path) is gone: the prefix prevents what it
+tried to repair after the fact.
 
-The recovery clears ONLY domain-scoped cookies, and the asymmetry is
-load-bearing. A `Set-Cookie` carrying `Domain` is a different cookie from a
-host-only one (RFC 6265 keys on name, domain and path), so that clear cannot
-touch the credential the person signed in with. Clearing the host-only cookie
-as well would delete the honest credential while a plant set on a narrower
-path survived, and the next request would authenticate the attacker as the
-sole cookie presented.
+The prefix demands Secure, and plain http local development cannot send it, so
+`SESSION_COOKIE` and the `secure` attribute both read ONE flag,
+`NODE_ENV !== "development"`. Keep them together: a prefixed name with a
+non-Secure cookie is stored by nobody, and the symptom is that sign-in answers
+200 and the next request answers 401, with nothing red on the server.
 
-It clears every PATH the plant could be sitting at, not just `/`, and that is
-the difference between a refusal and a brick. A cookie is keyed on its path
-too, so a plant at `Path=/api` is sent with every API request and is removed
-by nothing that names only `/`: signing in again does not help, and every
-request answers 401 for ever. `plantedCookiePaths` derives the set from the
-request path (the path itself, every ancestor, and every ancestor with a
-trailing slash, which are all different cookies to RFC 6265) as LITERAL
-prefixes, never a split and rejoin, because every normalisation is a cookie
-path left behind. With the set cleared, the victim's next request carries one
-cookie again and works.
-
-Two bounds on that set, and the caller is the reason for both: the `/reports`
-mount matches by prefix, so the request path can be as deep and as long as
-anyone likes. The count is capped at twice what the deepest route needs, and
-the total is capped in BYTES, because thirty-two clears of a five hundred
-character path overflow a stock client's 16KB header buffer and the response
-nobody can read would be the recovery itself. A path carrying `;` or `<` is
-skipped: both are legal in a URL and unencoded by browsers, and the cookie
-serialiser THROWS on either, which turned the 401 into a 500 that cleared
-nothing.
-
-Sign out ends every session the request presents, in ONE statement. It takes
-no session of its own and Node's 16KB header ceiling still fits around three
-hundred cookies, so a statement per cookie would let a bare request multiply
-itself against a pool of ten connections. Values that cannot be a token are
-dropped before anything is hashed, by shape: every row in `sessions` was
-minted by `newSessionToken`, which is 43 base64url characters.
-
-The tokens are decoded before they are hashed, through the same
-`decodeCookieValue` the accept path uses. An accept path and a revoke path
-that disagree about what the arriving token IS produce a 204 over a session
-that is still alive, and the current token alphabet is the only reason a raw
-and a decoded value ever coincide.
-
-Sign in emits the same domain-scoped clear beside the session cookie, and
-sign out ends a session for every token the request presented rather than the
-first: the requester already holds them all, so it grants nothing, and ending
-only one would leave the other alive for its 30 day TTL while the screen says
-signed out.
+`readCookie` still answers null for two cookies of the name, so a client that
+is not a browser and sends two is refused before any lookup rather than
+guessed at. Sign out ends every session the request presents, in ONE
+statement, with values filtered by token shape before anything is hashed.
 
 <a id="the-migrate-script-bounds-lock-timeout"></a>
 

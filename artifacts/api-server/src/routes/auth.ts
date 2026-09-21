@@ -15,7 +15,7 @@ import {
   newSessionToken,
   hashToken,
   sessionCookieOptions,
-  clearPlantedSessionCookies,
+  sessionCookieClearOptions,
   decodeCookieValue,
   readCookieValues,
   SESSION_TOKEN_SHAPE,
@@ -152,11 +152,6 @@ router.post("/login", async (req: Request, res: Response) => {
     });
 
     res.cookie(SESSION_COOKIE, token, sessionCookieOptions());
-    // Signing in is the one moment the person is definitely who they say they
-    // are, so it is where a cookie a sibling host planted at the parent domain
-    // gets dropped. Emitted after the session cookie: different cookies, not
-    // an overwrite.
-    clearPlantedSessionCookies(req, res);
     res.json({ user: { id: user.id, email: user.email, name: user.name } });
   } catch (err) {
     req.log.error({ err }, "Login failed");
@@ -166,9 +161,9 @@ router.post("/login", async (req: Request, res: Response) => {
 
 // POST /api/auth/logout — idempotent: ends every session the request presents.
 router.post("/logout", async (req: Request, res: Response) => {
-  // Every presented token, not the first: with a planted second cookie,
-  // ending one leaves the other alive for its 30 day TTL while the screen
-  // says signed out. The requester already holds both, so this grants nothing.
+  // Every presented token, not the first: a client that sends two would keep
+  // the other alive for its 30 day TTL while the screen says signed out. The
+  // requester already holds both, so this grants nothing.
   //
   // One statement, whatever arrives. This route takes no session and a Cookie
   // header holds thousands of values, so a statement per cookie would let a
@@ -193,8 +188,7 @@ router.post("/logout", async (req: Request, res: Response) => {
         .delete(sessionsTable)
         .where(inArray(sessionsTable.tokenHash, tokenHashes));
     }
-    res.clearCookie(SESSION_COOKIE, { path: "/" });
-    clearPlantedSessionCookies(req, res);
+    res.clearCookie(SESSION_COOKIE, sessionCookieClearOptions());
     res.status(204).end();
   } catch (err) {
     req.log.error({ err }, "Logout failed");

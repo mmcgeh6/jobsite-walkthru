@@ -511,7 +511,7 @@ the long entries were 65% of it when the split was made.
 
 - **A state-changing request is refused unless its `Origin` is a host the app is served from, and a new hostname lands in more places than the two gates can see.** [Full entry](docs/GOTCHAS.md#the-origin-fence)
 
-- **A request carrying two `sid` cookies is refused, and the recovery clears the domain-scoped one at every path it could hold.** [Full entry](docs/GOTCHAS.md#two-session-cookies-are-refused)
+- **The session cookie is `__Host-sid` in production and `sid` in development, and the name and the Secure attribute read one flag.** [Full entry](docs/GOTCHAS.md#the-session-cookie-is-host-prefixed)
 
 ## Deploys
 

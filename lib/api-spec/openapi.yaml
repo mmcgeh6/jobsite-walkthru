@@ -2719,7 +2719,7 @@ components:
     cookieAuth:
       type: apiKey
       in: cookie
-      name: sid
+      name: __Host-sid
   responses:
     FrameNotFound:
       description: >-
