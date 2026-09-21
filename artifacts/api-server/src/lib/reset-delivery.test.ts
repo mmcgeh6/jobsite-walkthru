@@ -625,3 +625,93 @@ describe("resetLinkBase refuses a base that cannot carry a link", () => {
     },
   );
 });
+
+describe("the label allow-list is OUR vocabulary, not the provider's", () => {
+  it("drops a name that is merely SHAPED like one, including a key", async () => {
+    // A shape test is still redaction, and the provider picks the form it
+    // echoes. `re_...` is the shape of this provider's own key.
+    const { impl } = recordingFetch(
+      new Response(JSON.stringify({ name: KEY }), { status: 401 }),
+    );
+    const delivery = await armedResend(impl);
+
+    const err = await delivery.send("pm@tmeco.com", LINK).then(
+      () => null,
+      (e: Error) => e,
+    );
+
+    expect(err?.message).toContain("401");
+    expect(`${err?.message} ${err?.stack}`).not.toContain(KEY);
+  });
+
+  it.each(["validation_error", "rate_limit_exceeded", "service_unavailable"])(
+    "keeps a name the provider documents: %s",
+    async (name) => {
+      const { impl } = recordingFetch(
+        new Response(JSON.stringify({ name }), { status: 422 }),
+      );
+      const delivery = await armedResend(impl);
+
+      await expect(delivery.send("pm@tmeco.com", LINK)).rejects.toThrow(
+        new RegExp(`422.*${name}`),
+      );
+    },
+  );
+});
+
+describe("the request that carries the link", () => {
+  it("refuses to follow a redirect", async () => {
+    // A cross-origin redirect strips the Authorization header and keeps the
+    // BODY, and the body is the live link.
+    const { impl, calls } = recordingFetch(new Response("{}", { status: 200 }));
+    const delivery = await armedResend(impl);
+
+    await delivery.send("pm@tmeco.com", LINK);
+
+    expect(calls[0].init.redirect).toBe("error");
+  });
+});
+
+describe("a link base that is not what it was validated as", () => {
+  it("never returns text the URL parser silently dropped", () => {
+    // `new URL()` strips control characters while parsing, so the raw string
+    // can carry a whole second line that the validation never saw. Mailed, it
+    // is a separately clickable address that receives the live grant.
+    process.env.PASSWORD_RESET_LINK_BASE =
+      "https://app.tmeco.com/#\nhttps://evil.example";
+
+    expect(resetLinkBase() ?? "").not.toContain("evil.example");
+  });
+
+  it.each([
+    "https://app.tmeco.com@evil.example",
+    "https://user:pw@app.tmeco.com",
+    "https://app.tmeco.com/?next=1",
+    "https://app.tmeco.com/#frag",
+    "http://app.tmeco.com",
+  ])("refuses %s", (bad) => {
+    process.env.PASSWORD_RESET_LINK_BASE = bad;
+    expect(resetLinkBase()).toBeNull();
+  });
+
+  it("still allows plain http on a local machine", () => {
+    process.env.PASSWORD_RESET_LINK_BASE = "http://localhost:5173";
+    expect(resetLinkBase()).toBe("http://localhost:5173");
+  });
+});
+
+describe("senders that would arm a flow the provider then refuses", () => {
+  it.each([
+    "Texas Metal\r\n<noreply@replies.tmeco.com>",
+    "Alice <alice@example.com>, Bob <noreply@replies.tmeco.com>",
+    "Texas Metal <noreply@replies.tmeco.com> <second@example.com>",
+  ])("stays disarmed for %s", async (bad) => {
+    process.env.PASSWORD_RESET_DELIVERY = "resend";
+    process.env.RESEND_API_KEY = KEY;
+    process.env.PASSWORD_RESET_FROM = bad;
+    const log = fakeLog();
+
+    expect((await freshResolve())(log)).toBeNull();
+    expect(log.error).toHaveBeenCalled();
+  });
+});

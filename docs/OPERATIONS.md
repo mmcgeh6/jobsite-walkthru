@@ -145,7 +145,8 @@ change and a deploy), then the seed run creates the account.
   (an address on the domain verified with Resend, bare or as `Name <address>`)
   and `PASSWORD_RESET_LINK_BASE=https://app.tmeco.com`. The app answers on two
   hostnames, so that last one is what decides which one a reset link sends a
-  person to. Any of them missing keeps the flow disarmed, and the boot log
+  person to, and it is refused unless it is an absolute `https` address with no
+  credentials, query or fragment. Any of them missing keeps the flow disarmed, and the boot log
   states which state the deployment is in. A missing key, or a sender that is
   not shaped like an address, says why there once and not again; a link base
   that is simply wrong says nothing at any point, which is why it is worth

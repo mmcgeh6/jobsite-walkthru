@@ -93,7 +93,12 @@ const SENDER_ADDRESS = z.string().email();
 function isDeliverableSender(raw: string): boolean {
   const value = raw.trim();
   if (!value) return false;
+  // One mailbox, and nothing the provider will read as two. A display name is
+  // free text, so it swallows a whole second address happily, and the flow
+  // would arm on a `from` the provider then refuses at send time.
+  if (/[\u0000-\u001f]/.test(value)) return false;
   const named = /^(.*?)\s*<([^<>]*)>$/.exec(value);
+  if (named && /[@,<>]/.test(named[1])) return false;
   return SENDER_ADDRESS.safeParse(named ? named[2] : value).success;
 }
 
@@ -125,22 +130,54 @@ async function readBoundedText(res: Response, limit: number): Promise<string> {
 }
 
 /**
- * A provider's word for a failure, or nothing.
+ * Every error identifier the provider documents, as of 2026-09-21.
+ * https://resend.com/docs/api-reference/errors
  *
- * WHAT COMES BACK IS THE PROVIDER'S CHOICE, and it lands in a message the route
- * writes to a log that outlives the request, while the grant the failed send
- * was carrying is still valid. An endpoint that reflects the request into its
- * error body, or a proxy that does, would otherwise publish the live link. So
- * the label has to LOOK like a label rather than merely be short: a token here
- * is 43 characters of mixed-case base64url and a link carries a colon and
- * slashes, and neither shape below admits either.
+ * A LIST RATHER THAN A SHAPE, and the difference is the whole point. What comes
+ * back is the provider's choice, and it lands in a message the route writes to
+ * a log that outlives the request while the grant the failed send was carrying
+ * is still valid. An endpoint that reflects the request into its error body, or
+ * a proxy in front of it, would otherwise publish whatever it liked. A shape
+ * test only narrows that: `re_` and thirty lowercase characters is a label by
+ * any such rule and is also the shape of this provider's own key.
+ *
+ * So what gets published is a string from this file, matched, never a string
+ * from the wire. A name added upstream and not yet here is dropped, and the
+ * status still names the failure, which is the half the runbook asks for.
  */
-function safeLabel(raw: string, kind: "provider" | "transport"): string {
-  const shape =
-    kind === "provider"
-      ? /^[a-z][a-z0-9_]{0,39}$/
-      : /^(?:[A-Z][A-Z0-9_]{1,31}|[A-Za-z]{1,28}Error)$/;
-  return shape.test(raw) ? raw : "";
+const RESEND_ERROR_NAMES = new Set([
+  "application_error",
+  "concurrent_idempotent_requests",
+  "daily_quota_exceeded",
+  "email_above_quota",
+  "invalid_attachment",
+  "invalid_idempotency_key",
+  "invalid_idempotent_request",
+  "invalid_parameter",
+  "invalid_permission",
+  "method_not_allowed",
+  "missing_api_key",
+  "missing_required_field",
+  "missing_required_parameter",
+  "monthly_quota_exceeded",
+  "not_found",
+  "rate_limit_exceeded",
+  "resource_locked",
+  "restricted_api_key",
+  "service_unavailable",
+  "suspended_api_key",
+  "validation_error",
+]);
+
+/**
+ * Transport faults are named from OUR side of the call, never the wire: the
+ * code a runtime puts on a socket error, or the class name of the error it
+ * threw. Both are shapes no reset link or key can take.
+ */
+const TRANSPORT_LABEL = /^(?:[A-Z][A-Z0-9_]{1,31}|[A-Za-z]{1,28}Error)$/;
+
+function transportLabel(raw: string): string {
+  return TRANSPORT_LABEL.test(raw) ? raw : "";
 }
 
 function propertyOf(value: unknown, key: string): string {
@@ -165,10 +202,10 @@ function describeTransportFailure(err: unknown): string {
   }
   const cause = (err as { cause?: unknown } | null)?.cause;
   const code =
-    safeLabel(propertyOf(cause, "code"), "transport") ||
-    safeLabel(propertyOf(err, "code"), "transport") ||
-    safeLabel(propertyOf(cause, "name"), "transport") ||
-    safeLabel(name, "transport") ||
+    transportLabel(propertyOf(cause, "code")) ||
+    transportLabel(propertyOf(err, "code")) ||
+    transportLabel(propertyOf(cause, "name")) ||
+    transportLabel(name) ||
     "unknown";
   return `Resend could not be reached to send the password reset email (${code})`;
 }
@@ -226,6 +263,9 @@ function resendDelivery(
             subject: "Reset your password",
             text: resetMessage(link),
           }),
+          // A cross-origin redirect drops the Authorization header and keeps
+          // the BODY, and the body is the live link.
+          redirect: "error",
           signal,
         });
       } catch (err) {
@@ -248,7 +288,8 @@ function resendDelivery(
         const parsed: unknown = JSON.parse(
           await readBoundedText(res, RESEND_ERROR_BODY_LIMIT),
         );
-        providerError = safeLabel(propertyOf(parsed, "name"), "provider");
+        const named = propertyOf(parsed, "name");
+        providerError = RESEND_ERROR_NAMES.has(named) ? named : "";
       } catch {
         // Not JSON. The status is the whole report.
       }
@@ -365,6 +406,18 @@ export function resetLinkBase(): string | null {
   } catch {
     return null;
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-  return base.endsWith("/") ? base.slice(0, -1) : base;
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
+    return null;
+  }
+  // Credentials in the address make the host before the `@` decoration, and a
+  // query or a fragment would swallow the `?token=` appended after it.
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  // The PARSED form, never the text it came from. `new URL()` drops control
+  // characters while parsing, so a raw value can carry a second line the
+  // validation never saw, and mailed it is a second clickable address.
+  const normalized = parsed.origin + parsed.pathname;
+  return normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
 }
