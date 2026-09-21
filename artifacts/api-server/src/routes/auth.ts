@@ -18,7 +18,11 @@ import {
   readCookie,
   hashPassword,
 } from "../lib/auth";
-import { resolveResetDelivery, resetLinkBase } from "../lib/reset-delivery";
+import {
+  resolveResetDelivery,
+  resetLinkBase,
+  RESET_TOKEN_TTL_MS,
+} from "../lib/reset-delivery";
 import { requireAuth } from "../middlewares/require-auth";
 
 const router = Router();
@@ -182,9 +186,6 @@ router.get("/me", requireAuth, (req: Request, res: Response) => {
 // unknown ones, so neither the armed nor the disarmed state can be used to
 // find out who has an account.
 
-// An hour is long enough for somebody to walk back to a signal and short
-// enough that a link left in an inbox stops working the same day.
-const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 // The delivery seam takes a deadline and, until this, nothing passed one, which
 // is worse than not having the parameter: it reads as done. The request has
 // already been answered by the time a send starts, so this bounds a background

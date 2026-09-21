@@ -17,8 +17,11 @@ import type { Logger } from "pino";
  * not become an account oracle by refusing known addresses differently from
  * unknown ones.
  *
- * ADDING A REAL PROVIDER is a new branch here plus its own variables in
- * `.env.example`. Nothing else in the product needs to change.
+ * ADDING A PROVIDER is a new branch here plus its own variables in
+ * `.env.example` and `render.yaml`. Nothing else in the product changes: the
+ * route reads this seam and nothing else. `resend` is the first such branch and
+ * it ships disarmed like the rest, because the key and the sending domain are
+ * the client's to supply.
  */
 export interface ResetDelivery {
   /** Human-readable, for the boot log. Never a credential. */
@@ -47,7 +50,203 @@ function logDelivery(log: Logger): ResetDelivery {
   };
 }
 
-export function resolveResetDelivery(log: Logger): ResetDelivery | null {
+/**
+ * How long a reset grant lives, named in the message that carries the link
+ * because a link that has quietly expired looks identical to one that never
+ * worked. It lives here rather than beside the route that mints the grant so
+ * that the delivery can state it without importing a route, and so that the
+ * number a reader is told and the number the row is given are one value.
+ *
+ * An hour is long enough for somebody to walk back to a signal and short enough
+ * that a link left in an inbox stops working the same day.
+ */
+export const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
+
+const RESEND_SEND_URL = "https://api.resend.com/emails";
+
+/**
+ * How much of a refused response to read before deciding what it says.
+ *
+ * The body is only ever used to name the failure, and the thing on the other
+ * end when this matters most is not Resend: it is whatever proxy answered 502
+ * with an HTML page. Reading it whole would size an allocation from a remote
+ * body, inside a request handler.
+ */
+const RESEND_ERROR_BODY_LIMIT = 2_000;
+
+const SENDER_ADDRESS = /^[^\s<>@,]+@[^\s<>@,]+$/;
+
+/**
+ * Whether a configured sender is SHAPED like something an email can leave from.
+ *
+ * Deliberately a shape check and nothing more. Whether the domain is verified
+ * with the provider is the provider's answer to give, at send time, and it is
+ * the client's domain rather than ours: a check here that knew the expected
+ * domain would turn the client changing it into a code change.
+ */
+function isDeliverableSender(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return false;
+  const named = /^(.+?)\s+<([^<>]*)>$/.exec(value);
+  const address = named ? named[2] : value;
+  if (!SENDER_ADDRESS.test(address)) return false;
+  const domain = address.slice(address.indexOf("@") + 1);
+  return (
+    domain.includes(".") &&
+    !domain.startsWith(".") &&
+    !domain.endsWith(".") &&
+    !domain.includes("..")
+  );
+}
+
+async function readBoundedText(res: Response, limit: number): Promise<string> {
+  const body = res.body;
+  if (!body) return "";
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    while (text.length < limit) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    // A body that stops mid-read still leaves the status worth reporting.
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  return text.slice(0, limit);
+}
+
+function propertyOf(value: unknown, key: string): string {
+  if (typeof value !== "object" || value === null) return "";
+  const found = (value as Record<string, unknown>)[key];
+  return typeof found === "string" ? found : "";
+}
+
+/**
+ * Names a failure that happened before any status existed.
+ *
+ * A deadline, a host that does not resolve and a certificate that does not
+ * check are three different problems with three different fixes, and `fetch`
+ * reports the last two identically as "fetch failed" with the real cause one
+ * level down. Reading them apart here is what stops all three arriving in the
+ * log as the same sentence.
+ */
+function describeTransportFailure(err: unknown): string {
+  const name = propertyOf(err, "name");
+  if (name === "TimeoutError" || name === "AbortError") {
+    return "Resend did not answer the password reset send within the deadline";
+  }
+  const cause = (err as { cause?: unknown } | null)?.cause;
+  const code =
+    propertyOf(cause, "code") ||
+    propertyOf(err, "code") ||
+    propertyOf(cause, "name") ||
+    name ||
+    "unknown";
+  return `Resend could not be reached to send the password reset email (${code})`;
+}
+
+function resetMessage(link: string): string {
+  return [
+    "Someone asked to reset the password for this address.",
+    "",
+    "Open this link to choose a new one. It works once and stops working in " +
+      `${RESET_TOKEN_TTL_MS / 60_000} minutes:`,
+    "",
+    link,
+    "",
+    "If this was not you, nothing has changed and you can ignore this message.",
+  ].join("\n");
+}
+
+/**
+ * Resend's send endpoint, hand-rolled for the same reason the storage client
+ * is: one request, and the deadline has to reach it.
+ *
+ * WHAT IT THROWS IS PUBLISHED. The route logs the caught error whole, and
+ * pino's serializer walks message, stack and `cause`, so anything attached here
+ * is written into a log that outlives the request and is read by more people
+ * than the environment is. That is why the failure is a plain `Error` carrying
+ * the status and the provider's error NAME, with no cause, no response and no
+ * link: the request it describes carries the key in a header and a live reset
+ * link in its body.
+ */
+function resendDelivery(
+  key: string,
+  from: string,
+  fetchImpl: typeof fetch,
+): ResetDelivery {
+  return {
+    describe: `resend (from ${from})`,
+    async send(to, link, signal) {
+      let res: Response;
+      try {
+        res = await fetchImpl(RESEND_SEND_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from,
+            to,
+            subject: "Reset your password",
+            text: resetMessage(link),
+          }),
+          signal,
+        });
+      } catch (err) {
+        throw new Error(describeTransportFailure(err));
+      }
+
+      if (res.ok) return;
+
+      // The status first and unconditionally, the provider's word for it
+      // second. Reaching for the parsed body before the status is recorded is
+      // how a 502 of HTML becomes a failure that says nothing at all.
+      let providerError = "";
+      try {
+        const parsed: unknown = JSON.parse(
+          await readBoundedText(res, RESEND_ERROR_BODY_LIMIT),
+        );
+        providerError = propertyOf(parsed, "name");
+      } catch {
+        // Not JSON. The status is the whole report.
+      }
+
+      throw new Error(
+        `Resend refused the password reset email: ${res.status}` +
+          (providerError ? ` (${providerError})` : ""),
+      );
+    },
+  };
+}
+
+/**
+ * Said once per process rather than once per request.
+ *
+ * The resolver runs on every forgot-password attempt, before the throttle, so
+ * an unlatched refusal writes a line per attempt. The first call is the boot
+ * probe in `index.ts`, which is where somebody asking why no link arrived will
+ * read it.
+ */
+let resendRefusalSaid = false;
+
+function refuseResend(log: Logger, reason: string): null {
+  if (!resendRefusalSaid) {
+    resendRefusalSaid = true;
+    log.error(reason);
+  }
+  return null;
+}
+
+export function resolveResetDelivery(
+  log: Logger,
+  fetchImpl: typeof fetch = fetch,
+): ResetDelivery | null {
   const mode = process.env.PASSWORD_RESET_DELIVERY;
   if (!mode) return null;
 
@@ -65,6 +264,37 @@ export function resolveResetDelivery(log: Logger): ResetDelivery | null {
       return null;
     }
     return logDelivery(log);
+  }
+
+  if (mode === "resend") {
+    const key = process.env.RESEND_API_KEY?.trim();
+    const from = process.env.PASSWORD_RESET_FROM?.trim();
+
+    if (!key) {
+      return refuseResend(
+        log,
+        "PASSWORD_RESET_DELIVERY=resend needs RESEND_API_KEY, which is unset. " +
+          "Password reset stays disarmed.",
+      );
+    }
+    if (!from) {
+      return refuseResend(
+        log,
+        "PASSWORD_RESET_DELIVERY=resend needs PASSWORD_RESET_FROM, which is " +
+          "unset. Password reset stays disarmed.",
+      );
+    }
+    if (!isDeliverableSender(from)) {
+      return refuseResend(
+        log,
+        "PASSWORD_RESET_FROM is not shaped like an address a message can be " +
+          "sent from. Use an address on the domain verified with the provider, " +
+          "on its own or as a display name in angle brackets. Password reset " +
+          "stays disarmed.",
+      );
+    }
+
+    return resendDelivery(key, from, fetchImpl);
   }
 
   log.error(

@@ -187,6 +187,37 @@ services:
         # same reason as the folder above: it is a decision about the client's
         # data, and changing it must not need a commit.
         sync: false
+      - key: PASSWORD_RESET_DELIVERY
+        # THE SWITCH FOR PASSWORD RESET, and unset is the shipped state. Absent,
+        # the request route refuses EVERY address, known or not, which is the
+        # half that matters: refusing only unknown ones would turn a disarmed
+        # deployment into a way of finding out who has an account.
+        #
+        # `resend` is the only value that arms anything here. It needs both
+        # RESEND_API_KEY and PASSWORD_RESET_FROM below, and PASSWORD_RESET_LINK_BASE;
+        # any of them missing keeps the flow disarmed and says so once at boot.
+        # `log` writes the link to the log and is refused unless NODE_ENV is
+        # explicitly `development`, so it can never arm here.
+        #
+        # All four are declared even though none is set, because a blueprint
+        # apply prompts for every `sync: false` entry: declaring only the key
+        # and the sender would prompt for a credential while never mentioning
+        # the switch that decides whether anything uses it.
+        sync: false
+      - key: PASSWORD_RESET_LINK_BASE
+        # Where the emailed link points, e.g. https://app.tmeco.com. The link is
+        # built even when nothing sends it, so a wrong value here produces links
+        # that go nowhere rather than an error anybody sees.
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false # secret; value lives in the dashboard
+      - key: PASSWORD_RESET_FROM
+        # The address the reset message is sent from, either bare or as
+        # `Name <address>`. Not a secret, but not ours either: it lives on a
+        # domain the client verifies with the provider, and a sender the
+        # provider has not verified is refused at send time with a 403. Only the
+        # SHAPE is checked here, so changing the domain never needs a commit.
+        sync: false
 
   # --- Static front-end -----------------------------------------------------
   - name: tme-site-visit-web

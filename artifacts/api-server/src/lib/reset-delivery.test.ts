@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { resolveResetDelivery, resetLinkBase } from "./reset-delivery";
+import {
+  resolveResetDelivery,
+  resetLinkBase,
+  RESET_TOKEN_TTL_MS,
+} from "./reset-delivery";
 import type { Logger } from "pino";
 
 /**
@@ -26,11 +30,15 @@ const prior = {
   delivery: process.env.PASSWORD_RESET_DELIVERY,
   base: process.env.PASSWORD_RESET_LINK_BASE,
   nodeEnv: process.env.NODE_ENV,
+  apiKey: process.env.RESEND_API_KEY,
+  from: process.env.PASSWORD_RESET_FROM,
 };
 
 beforeEach(() => {
   delete process.env.PASSWORD_RESET_DELIVERY;
   delete process.env.PASSWORD_RESET_LINK_BASE;
+  delete process.env.RESEND_API_KEY;
+  delete process.env.PASSWORD_RESET_FROM;
 });
 
 afterEach(() => {
@@ -38,6 +46,8 @@ afterEach(() => {
     ["PASSWORD_RESET_DELIVERY", prior.delivery],
     ["PASSWORD_RESET_LINK_BASE", prior.base],
     ["NODE_ENV", prior.nodeEnv],
+    ["RESEND_API_KEY", prior.apiKey],
+    ["PASSWORD_RESET_FROM", prior.from],
   ] as const) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -115,5 +125,268 @@ describe("resetLinkBase", () => {
   it("leaves a base that has no trailing slash alone", () => {
     process.env.PASSWORD_RESET_LINK_BASE = "https://example.invalid/app";
     expect(resetLinkBase()).toBe("https://example.invalid/app");
+  });
+});
+
+/**
+ * The resend branch, which is the first delivery in this product that leaves
+ * the process.
+ *
+ * Two things shape every test below. The refusal has to be identical for a
+ * known and an unknown address, so nothing here may make a send failure
+ * observable to the requester. And the thrown error is what the route writes to
+ * the log: pino's `err` serializer walks message, stack and `cause`, so what is
+ * ATTACHED to that error is as published as what is in its message.
+ */
+const KEY = "re_test_0123456789";
+const FROM = "Texas Metal <noreply@replies.tmeco.com>";
+const LINK = "https://app.tmeco.invalid/reset-password?token=sekrit-token";
+
+/** A resolver from a module with its own log latch, so one test cannot mute the next. */
+async function freshResolve() {
+  vi.resetModules();
+  return (await import("./reset-delivery")).resolveResetDelivery;
+}
+
+function recordingFetch(answer: Response | (() => Promise<Response>)) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const impl = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    return typeof answer === "function" ? answer() : answer;
+  }) as unknown as typeof fetch;
+  return { impl, calls };
+}
+
+async function armedResend(
+  fetchImpl: typeof fetch,
+): Promise<NonNullable<Awaited<ReturnType<typeof resolveResetDelivery>>>> {
+  process.env.PASSWORD_RESET_DELIVERY = "resend";
+  process.env.RESEND_API_KEY = KEY;
+  process.env.PASSWORD_RESET_FROM = FROM;
+  const resolve = await freshResolve();
+  const delivery = resolve(fakeLog(), fetchImpl);
+  expect(delivery).not.toBeNull();
+  return delivery!;
+}
+
+describe("resolveResetDelivery, resend mode", () => {
+  it("stays disarmed when the key is missing", async () => {
+    process.env.PASSWORD_RESET_DELIVERY = "resend";
+    process.env.PASSWORD_RESET_FROM = FROM;
+    const log = fakeLog();
+
+    expect((await freshResolve())(log)).toBeNull();
+    expect(log.error).toHaveBeenCalled();
+  });
+
+  it("stays disarmed when the sender address is missing", async () => {
+    process.env.PASSWORD_RESET_DELIVERY = "resend";
+    process.env.RESEND_API_KEY = KEY;
+    const log = fakeLog();
+
+    expect((await freshResolve())(log)).toBeNull();
+    expect(log.error).toHaveBeenCalled();
+  });
+
+  it.each([
+    "noreply",
+    "@replies.tmeco.com",
+    "noreply@",
+    "noreply@tmeco",
+    "no reply@tmeco.com",
+    "a@b.com, c@d.com",
+    "Texas Metal <noreply@tmeco>",
+    "Texas Metal <noreply@tmeco.com",
+  ])(
+    "stays disarmed for a sender that cannot be delivered from: %s",
+    async (bad) => {
+      process.env.PASSWORD_RESET_DELIVERY = "resend";
+      process.env.RESEND_API_KEY = KEY;
+      process.env.PASSWORD_RESET_FROM = bad;
+      const log = fakeLog();
+
+      expect((await freshResolve())(log)).toBeNull();
+      expect(log.error).toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "noreply@replies.tmeco.com",
+    "Texas Metal <noreply@replies.tmeco.com>",
+    "Texas Metal Equipment <no-reply@mail.example.co.uk>",
+  ])("arms on a sender shaped like an address: %s", async (good) => {
+    process.env.PASSWORD_RESET_DELIVERY = "resend";
+    process.env.RESEND_API_KEY = KEY;
+    process.env.PASSWORD_RESET_FROM = good;
+
+    expect((await freshResolve())(fakeLog())).not.toBeNull();
+  });
+
+  it("says the misconfiguration ONCE, not once per request", async () => {
+    // The resolver runs per request, before the throttle, so an unlatched
+    // refusal writes one error line for every forgot-password attempt.
+    process.env.PASSWORD_RESET_DELIVERY = "resend";
+    process.env.PASSWORD_RESET_FROM = FROM;
+    const resolve = await freshResolve();
+    const log = fakeLog();
+
+    expect(resolve(log)).toBeNull();
+    expect(resolve(log)).toBeNull();
+    expect(resolve(log)).toBeNull();
+
+    expect(log.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("describes itself for the boot log without carrying the key", async () => {
+    const delivery = await armedResend(recordingFetch(new Response("{}")).impl);
+
+    expect(delivery.describe).toContain("resend");
+    expect(delivery.describe).not.toContain(KEY);
+  });
+});
+
+describe("the resend delivery's send", () => {
+  it("posts the message to Resend's send endpoint", async () => {
+    const { impl, calls } = recordingFetch(
+      new Response(JSON.stringify({ id: "abc" }), { status: 200 }),
+    );
+    const delivery = await armedResend(impl);
+    const signal = AbortSignal.timeout(5_000);
+
+    await delivery.send("pm@tmeco.com", LINK, signal);
+
+    expect(calls).toHaveLength(1);
+    const [call] = calls;
+    expect(call.url).toBe("https://api.resend.com/emails");
+    expect(call.init.method).toBe("POST");
+    const headers = new Headers(call.init.headers);
+    expect(headers.get("authorization")).toBe(`Bearer ${KEY}`);
+    expect(headers.get("content-type")).toBe("application/json");
+    expect(call.init.signal).toBe(signal);
+
+    const body = JSON.parse(String(call.init.body));
+    expect(body.from).toBe(FROM);
+    expect(body.to).toBe("pm@tmeco.com");
+    expect(typeof body.subject).toBe("string");
+    expect(body.subject.length).toBeGreaterThan(0);
+    expect(body.text).toContain(LINK);
+    // The link expires, and a message that does not say so sends the reader
+    // back to a dead page hours later with nothing to explain it.
+    expect(body.text).toContain(`${RESET_TOKEN_TTL_MS / 60_000} minutes`);
+  });
+
+  it("fails with the status and the provider's error name", async () => {
+    const { impl } = recordingFetch(
+      new Response(
+        JSON.stringify({
+          statusCode: 403,
+          name: "validation_error",
+          message: `The ${FROM} domain is not verified`,
+        }),
+        { status: 403 },
+      ),
+    );
+    const delivery = await armedResend(impl);
+
+    await expect(delivery.send("pm@tmeco.com", LINK)).rejects.toThrow(
+      /403.*validation_error/,
+    );
+  });
+
+  it("still names the status when the body is not JSON", async () => {
+    // A proxy answering 502 with an HTML page makes a res.json() throw before
+    // anything has recorded the status, which is the one fact worth having.
+    const { impl } = recordingFetch(
+      new Response("<html><body>Bad Gateway</body></html>", {
+        status: 502,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+    const delivery = await armedResend(impl);
+
+    await expect(delivery.send("pm@tmeco.com", LINK)).rejects.toThrow(/502/);
+  });
+
+  it("throws a failure that is safe to log WHOLE, with no cause chain", async () => {
+    const { impl } = recordingFetch(
+      new Response(JSON.stringify({ name: "rate_limit_exceeded" }), {
+        status: 429,
+      }),
+    );
+    const delivery = await armedResend(impl);
+
+    const err = await delivery.send("pm@tmeco.com", LINK).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(Error);
+    const thrown = err as Error;
+    // pino's err serializer walks message, stack and cause, so all three are
+    // published to a log that outlives the request.
+    expect(thrown.cause).toBeUndefined();
+    const published = `${thrown.name} ${thrown.message} ${thrown.stack}`;
+    expect(published).not.toContain(KEY);
+    expect(published).not.toContain(LINK);
+    expect(published).not.toContain("sekrit-token");
+    expect(published).toContain("429");
+  });
+
+  it("names a deadline differently from a host it could not reach", async () => {
+    const aborted = recordingFetch(() =>
+      Promise.reject(
+        new DOMException("The operation timed out", "TimeoutError"),
+      ),
+    );
+    const unreachable = recordingFetch(() =>
+      Promise.reject(
+        Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(
+            new Error("getaddrinfo ENOTFOUND api.resend.com"),
+            {
+              code: "ENOTFOUND",
+            },
+          ),
+        }),
+      ),
+    );
+    const tls = recordingFetch(() =>
+      Promise.reject(
+        Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(new Error("certificate has expired"), {
+            code: "CERT_HAS_EXPIRED",
+          }),
+        }),
+      ),
+    );
+
+    const deadlineErr = await (await armedResend(aborted.impl))
+      .send("pm@tmeco.com", LINK)
+      .then(
+        () => null,
+        (e: Error) => e,
+      );
+    const dnsErr = await (await armedResend(unreachable.impl))
+      .send("pm@tmeco.com", LINK)
+      .then(
+        () => null,
+        (e: Error) => e,
+      );
+    const tlsErr = await (await armedResend(tls.impl))
+      .send("pm@tmeco.com", LINK)
+      .then(
+        () => null,
+        (e: Error) => e,
+      );
+
+    for (const e of [deadlineErr, dnsErr, tlsErr]) {
+      expect(e).toBeInstanceOf(Error);
+      expect(e?.cause).toBeUndefined();
+    }
+    expect(deadlineErr?.message).toMatch(/deadline/i);
+    expect(dnsErr?.message).toContain("ENOTFOUND");
+    expect(dnsErr?.message).not.toMatch(/deadline/i);
+    expect(tlsErr?.message).toContain("CERT_HAS_EXPIRED");
+    expect(tlsErr?.message).not.toBe(dnsErr?.message);
   });
 });
