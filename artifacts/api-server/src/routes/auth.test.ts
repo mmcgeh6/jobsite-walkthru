@@ -12,12 +12,7 @@ import request from "supertest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import {
-  hashPassword,
-  hashToken,
-  SESSION_COOKIE,
-  SESSION_COOKIE_PARENT_DOMAIN,
-} from "../lib/auth";
+import { hashPassword, hashToken, SESSION_COOKIE } from "../lib/auth";
 
 // Drizzle query results are steered per-test through this variable. The mock
 // builder below is a thenable that resolves to it for every awaited query, which
@@ -312,7 +307,7 @@ describe("POST /auth/login", () => {
     expect(JSON.stringify(res.body)).not.toContain(passwordHash);
 
     const setCookie = res.headers["set-cookie"]?.[0] ?? "";
-    expect(setCookie).toContain("sid=");
+    expect(setCookie).toContain(`${SESSION_COOKIE}=`);
     expect(setCookie).toContain("HttpOnly");
   });
 
@@ -368,7 +363,7 @@ describe("authenticated access", () => {
     ];
     const res = await request(app)
       .get("/api/auth/me")
-      .set("Cookie", "sid=any-token-the-mock-ignores");
+      .set("Cookie", `${SESSION_COOKIE}=any-token-the-mock-ignores`);
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
@@ -413,7 +408,7 @@ describe("authenticated access", () => {
 
     const res = await request(app)
       .get("/api/reports/1/screenshots/frame_1.jpg")
-      .set("Cookie", "sid=any-token-the-mock-ignores")
+      .set("Cookie", `${SESSION_COOKIE}=any-token-the-mock-ignores`)
       // Without this superagent discards the binary body instead of buffering.
       .responseType("blob");
 
@@ -453,7 +448,7 @@ describe("authenticated access", () => {
 
     const res = await request(app)
       .get("/api/reports/1/screenshots/frame_1.jpg")
-      .set("Cookie", "sid=any-token-the-mock-ignores");
+      .set("Cookie", `${SESSION_COOKIE}=any-token-the-mock-ignores`);
 
     expect(res.status).toBe(404);
   });
@@ -469,7 +464,7 @@ describe("authenticated access", () => {
     ];
     const res = await request(app)
       .get("/api/auth/me")
-      .set("Cookie", "sid=any-token-the-mock-ignores");
+      .set("Cookie", `${SESSION_COOKIE}=any-token-the-mock-ignores`);
 
     expect(res.status).toBe(401);
     expect(res.body).toEqual({ error: "Authentication required" });
@@ -482,7 +477,7 @@ const TOKEN_REAL = "r".repeat(43);
 const TOKEN_PLANTED = "p".repeat(43);
 const TOKEN_SAME = "s".repeat(43);
 
-describe("sign out with a planted second cookie", () => {
+describe("sign out with a second session cookie", () => {
   const clears = (res: { headers: Record<string, unknown> }) =>
     (res.headers["set-cookie"] as unknown as string[]) ?? [];
   const pathOf = (setCookie: string) =>
@@ -515,10 +510,10 @@ describe("sign out with a planted second cookie", () => {
 
   it("costs ONE statement however many cookies the caller sends", async () => {
     // This route takes no session, and Node's 16KB header ceiling still fits
-    // around three hundred token-shaped values, so a statement per value is
-    // an amplifier a bare curl aims at a pool of ten connections.
+    // around two hundred and fifty token-shaped values, so a statement per
+    // value is an amplifier a bare curl aims at a pool of ten connections.
     const flood = Array.from(
-      { length: 300 },
+      { length: 250 },
       (_v, i) => `${SESSION_COOKIE}=${`t${i}`.padEnd(43, "x")}`,
     ).join("; ");
 
@@ -526,7 +521,7 @@ describe("sign out with a planted second cookie", () => {
 
     expect(res.status).toBe(204);
     expect(deleteStatements).toHaveLength(1);
-    expect(deleteStatements[0]).toHaveLength(300);
+    expect(deleteStatements[0]).toHaveLength(250);
   });
 
   it("does not hash a value that cannot be a session token", async () => {
@@ -564,39 +559,16 @@ describe("sign out with a planted second cookie", () => {
     expect(deleteStatements[0]).toEqual([hashToken(decoded)]);
   });
 
-  it("clears the host-only cookie and the plant at every path it could hold", async () => {
-    // A plant is only sent if its Path matches this request, and a clear only
-    // removes a cookie whose path it names exactly. Naming just "/" leaves a
-    // Path=/api plant in place, and with it a permanent 401 on every request.
-    const res = await logout(
-      `${SESSION_COOKIE}=${TOKEN_PLANTED}; ${SESSION_COOKIE}=${TOKEN_REAL}`,
-    );
+  it("clears the session cookie at the path it was set, and nothing else", async () => {
+    // Cleared at /api it leaves the browser holding a session cookie at /
+    // after sign out.
+    const res = await logout(`${SESSION_COOKIE}=${TOKEN_REAL}`);
 
     const emitted = clears(res);
-    const hostOnly = emitted.filter(
-      (c) => !c.includes("Domain=") && c.includes(`${SESSION_COOKIE}=;`),
-    );
-    // Its PATH matters as much as the domain ones: cleared at /api it leaves
-    // the browser holding a session cookie at / after sign out.
-    expect(hostOnly).toHaveLength(1);
-    expect(pathOf(hostOnly[0])).toBe("/");
-    const cleared = emitted
-      .filter((c) => c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`))
-      .map(pathOf)
-      .sort();
-    // Written out rather than read back from the helper the route uses: an
-    // expectation derived from the code under test agrees with it however
-    // wrong it is.
-    expect(cleared).toEqual(
-      [
-        "/",
-        "/api",
-        "/api/",
-        "/api/auth",
-        "/api/auth/",
-        "/api/auth/logout",
-      ].sort(),
-    );
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toContain(`${SESSION_COOKIE}=;`);
+    expect(pathOf(emitted[0])).toBe("/");
+    expect(emitted[0]).not.toContain("Domain=");
   });
 
   it("still ends one session for one cookie, and none for none", async () => {
@@ -611,13 +583,11 @@ describe("sign out with a planted second cookie", () => {
   });
 });
 
-describe("signing in removes a planted cookie", () => {
-  it("emits the session cookie and nothing but the domain-scoped clears", async () => {
-    // Authenticating is the one moment the person is definitely who they say
-    // they are, so it is the right moment to drop a cookie a sibling host
-    // planted at the parent domain. The count is asserted because a host-only
-    // clear added here would sign the person straight back out, and a pair of
-    // some() checks cannot see an extra cookie.
+describe("signing in", () => {
+  it("emits the session cookie and nothing else", async () => {
+    // Counted rather than sampled: a clear added beside the session cookie
+    // would sign the person straight back out, and a some() check cannot see
+    // an extra cookie.
     selectResult = [
       { id: 1, email: "ryan@tmeco.com", name: "Ryan", passwordHash },
     ];
@@ -628,32 +598,10 @@ describe("signing in removes a planted cookie", () => {
 
     expect(res.status).toBe(200);
     const emitted = (res.headers["set-cookie"] as unknown as string[]) ?? [];
-    // One session cookie and one clear per path a plant could sit at under
-    // /api/auth/login, counted rather than sampled: a host-only clear added
-    // here would sign the person straight back out and a some() check cannot
-    // see an extra cookie.
-    expect(emitted).toHaveLength(7);
-    expect(
-      emitted.filter((c) => c.includes("HttpOnly") && !c.includes("Domain=")),
-    ).toHaveLength(1);
-    expect(
-      emitted
-        .filter(
-          (c) =>
-            c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`) &&
-            c.includes(`${SESSION_COOKIE}=;`),
-        )
-        .map((c) => /Path=([^;]*)/.exec(c)?.[1] ?? "")
-        .sort(),
-    ).toEqual(
-      [
-        "/",
-        "/api",
-        "/api/",
-        "/api/auth",
-        "/api/auth/",
-        "/api/auth/login",
-      ].sort(),
-    );
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toContain(`${SESSION_COOKIE}=`);
+    expect(emitted[0]).toContain("HttpOnly");
+    expect(emitted[0]).toContain("Secure");
+    expect(emitted[0]).not.toContain("Domain=");
   });
 });
