@@ -3,10 +3,10 @@ import { db, sessionsTable, usersTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import {
   SESSION_COOKIE,
-  readCookie,
   readCookieValues,
+  decodeCookieValue,
   hashToken,
-  plantedCookieClearOptions,
+  clearPlantedSessionCookies,
 } from "../lib/auth";
 
 // The authenticated user attached to the request by requireAuth. Deliberately a
@@ -49,21 +49,24 @@ export async function requireAuth(
       // parent domain can arrange. Refuse rather than pick: the header gives
       // no way to tell the planted one from the real one.
       //
-      // The recovery clears ONLY the domain-scoped cookie. Clearing the
-      // host-only one as well would remove the honest credential while a
-      // plant plausibly set on a narrower path survived, and the next request
-      // would authenticate the attacker as the sole cookie. Worst case here
-      // is a refusal the attacker has to keep paying for.
+      // The recovery clears ONLY domain-scoped cookies. Clearing the host-only
+      // one as well would remove the honest credential while a plant survived,
+      // and the next request would authenticate the attacker as the sole
+      // cookie. It clears every path this request could have carried a plant
+      // at, not just "/", because a refusal with no reachable recovery is a
+      // permanent 401 rather than something the attacker has to keep paying
+      // for.
       req.log.warn(
         { count: presented.length },
         "Refused a request carrying more than one session cookie",
       );
-      res.clearCookie(SESSION_COOKIE, plantedCookieClearOptions());
+      clearPlantedSessionCookies(req, res);
       res.status(401).json({ error: "Authentication required" });
       return;
     }
 
-    const token = readCookie(req, SESSION_COOKIE);
+    const token =
+      presented.length === 1 ? decodeCookieValue(presented[0]) : null;
     if (!token) {
       res.status(401).json({ error: "Authentication required" });
       return;

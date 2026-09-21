@@ -9,10 +9,10 @@ import type { Request, Response, NextFunction } from "express";
  * day the custom domain went live. A page on any other `tmeco.com` host can
  * make the browser send a state-changing request carrying the session cookie.
  *
- * Mounted BEFORE the body parsers, so a refused request is answered without
- * its body being buffered. One consequence worth knowing: a large refused
- * upload is answered with its body undrained, which some clients surface as a
- * network error rather than as a 403.
+ * Mounted BEFORE the body parsers, so a refused request costs no 10MB buffer
+ * and no parse. It does not save the ingress: Node reads and discards the body
+ * of an unconsumed request once the response finishes, so the bytes still
+ * arrive.
  *
  * Reads are exempt. No GET route creates, mutates or destroys a row on the
  * caller's behalf; the writes a GET does reach (the PDF re-render's stamp, the
@@ -31,8 +31,11 @@ import type { Request, Response, NextFunction } from "express";
  * it into a dashboard. The API's own hostname is deliberately absent, because
  * no page is served from it.
  *
- * `require-known-origin.test.ts` reads this list back from `render.yaml`, which
- * is where the hosts are declared, so a host added or retired there fails here.
+ * `require-known-origin.test.ts` reads this list back from `render.yaml`, so a
+ * host added or retired in the blueprint fails here. That gate catches a
+ * blueprint-to-allowlist divergence and nothing else: the blueprint has never
+ * synced and `app.tmeco.com` was attached in the Render dashboard, and a
+ * hostname attached that way is invisible to every gate in the repository.
  */
 export const ALLOWED_ORIGINS: readonly string[] = [
   "https://app.tmeco.com",
@@ -122,7 +125,9 @@ export function requireKnownOrigin(
   const claimed =
     typeof origin === "string"
       ? origin
-      : refererOrigin(referer as unknown as string);
+      : typeof referer === "string"
+        ? refererOrigin(referer)
+        : null;
 
   if (claimed !== null && ALLOWED_ORIGINS.includes(claimed)) {
     next();

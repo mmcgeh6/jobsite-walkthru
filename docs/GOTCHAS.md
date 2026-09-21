@@ -1943,7 +1943,7 @@ placement around `upload.single` is load-bearing and the docblock says why.
 What the count can and cannot see, and the trigger it feeds, are in
 [ADR 0003](adr/0003-an-interrupted-upload-restarts-until-measured.md).
 
-## The origin fence and the two places a hostname lives
+## The origin fence and the places a hostname lives
 
 **A state-changing request is refused unless its `Origin` is a host the app
 is served from**, and the allowlist is a committed constant in
@@ -1951,10 +1951,19 @@ is served from**, and the allowlist is a committed constant in
 constant rather than an environment variable so that merging arms it, where a
 variable would leave production open until somebody typed it into a dashboard.
 
-Three things follow. A new hostname for the front end is TWO changes,
-`render.yaml` and that constant, and `require-known-origin.test.ts` reads the
-list back out of the blueprint so forgetting one of them is a red test rather
-than a live 403 on every write.
+Four things follow. A new hostname for the front end touches more places than
+anyone remembers: the blueprint's `domains:`, this allowlist, the README
+production paragraph, the `Domain` row in
+[OPERATIONS.md](OPERATIONS.md), the pinned expectation in
+`scripts/src/render-domain-docs.test.ts`, and `PASSWORD_RESET_LINK_BASE` in
+the dashboard. Two gates check subsets of that:
+`render-domain-docs.test.ts` ties the blueprint to the README and the runbook,
+and `require-known-origin.test.ts` reads the allowlist back out of the
+blueprint. What neither can see is a domain attached in the Render dashboard
+WITHOUT a blueprint edit, which is how `app.tmeco.com` itself was attached and
+how the blueprint has never once synced. That path trips no test and produces
+exactly the live 403 on every write that these gates exist to prevent, so
+after attaching a domain, add it here by hand.
 
 `NODE_ENV=development` turns the fence off, and NODE_ENV UNSET leaves it
 armed, which is exactly what running the api package directly does: a local
@@ -1966,9 +1975,12 @@ deliberately. A browser sends `Origin` on every state-changing request,
 same-site and cross-site alike, so no browser path arrives without one;
 refusing would only ever refuse a non-browser client, and would refuse the
 whole product if the hosting rewrite ever stopped forwarding the header. The
-first such request is logged once per process. The fence is mounted before the
-body parsers, so a refused upload is answered with its body undrained, which
-some clients surface as a network error rather than as a 403.
+first such request is logged once per process, and nothing reports the steady
+state after that, so a fence that never sees an `Origin` looks exactly like
+one that is working. The fence is mounted before the body parsers, so a
+refused request costs no 10MB buffer and no parse. It does NOT save the
+ingress: Node reads and discards the body of an unconsumed request when the
+response finishes, so the bytes still arrive.
 
 Reads are exempt. No GET creates, mutates or destroys a row on the caller's
 behalf; the writes a GET does reach (the PDF re-render's stamp, the derived
@@ -1984,15 +1996,32 @@ and the Cookie header gives no way to tell the planted one from the real one.
 `readCookie` returns null for anything other than exactly one match, so absent
 and ambiguous answer the same; `readCookieValues` is what tells them apart.
 
-The recovery clears ONLY the domain-scoped cookie, and the asymmetry is
+The recovery clears ONLY domain-scoped cookies, and the asymmetry is
 load-bearing. A `Set-Cookie` carrying `Domain` is a different cookie from a
 host-only one (RFC 6265 keys on name, domain and path), so that clear cannot
 touch the credential the person signed in with. Clearing the host-only cookie
 as well would delete the honest credential while a plant set on a narrower
 path survived, and the next request would authenticate the attacker as the
-sole cookie presented. The worst case as it stands is a refusal the attacker
-has to keep paying for. A plant on a narrower path is not clearable from here
-and is not claimed to be.
+sole cookie presented.
+
+It clears every PATH the plant could be sitting at, not just `/`, and that is
+the difference between a refusal and a brick. A cookie is keyed on its path
+too, so a plant at `Path=/api` is sent with every API request and is removed
+by nothing that names only `/`: signing in again does not help, and every
+request answers 401 for ever. `plantedCookiePaths` derives the set from the
+request path (the path itself, every ancestor, and every ancestor with a
+trailing slash, which are all different cookies to RFC 6265) and caps it,
+because the `/reports` mount matches by prefix and the request path is the
+caller's to choose. With the set cleared, the victim's next request carries
+one cookie again and works.
+
+Sign out ends every session the request presents, in ONE statement. It takes
+no session of its own and a Cookie header holds thousands of values, so a
+statement per cookie would let a bare request multiply itself against a pool
+of ten connections. The tokens are decoded before they are hashed, through
+the same `decodeCookieValue` the accept path uses: an accept path and a
+revoke path that disagree about what the arriving token IS produce a 204 over
+a session that is still alive.
 
 Sign in emits the same domain-scoped clear beside the session cookie, and
 sign out ends a session for every token the request presented rather than the

@@ -509,9 +509,9 @@ the long entries were 65% of it when the split was made.
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
   plus per-route fixed messages, so `err.message` never crosses the wire.
 
-- **A state-changing request is refused unless its `Origin` is a host the app is served from, and a new hostname is TWO changes.** [Full entry](docs/GOTCHAS.md#the-origin-fence-and-the-two-places-a-hostname-lives)
+- **A state-changing request is refused unless its `Origin` is a host the app is served from, and a new hostname lands in more places than the two gates can see.** [Full entry](docs/GOTCHAS.md#the-origin-fence-and-the-places-a-hostname-lives)
 
-- **A request carrying two `sid` cookies is refused, and only the domain-scoped one is cleared.** [Full entry](docs/GOTCHAS.md#two-session-cookies-are-refused-and-only-one-scope-is-cleared)
+- **A request carrying two `sid` cookies is refused, and the recovery clears the domain-scoped one at every path it could hold.** [Full entry](docs/GOTCHAS.md#two-session-cookies-are-refused-and-only-one-scope-is-cleared)
 
 ## Deploys
 

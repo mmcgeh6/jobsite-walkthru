@@ -6,6 +6,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import {
   hashToken,
+  plantedCookiePaths,
   SESSION_COOKIE,
   SESSION_COOKIE_PARENT_DOMAIN,
 } from "../lib/auth";
@@ -90,9 +91,13 @@ function appWithProbe() {
     };
     next();
   });
-  app.get("/probe", requireAuth, (req, res) => {
+  const probe = (req: express.Request, res: express.Response) => {
     res.json({ userKeys: Object.keys(req.user ?? {}).sort(), user: req.user });
-  });
+  };
+  app.get("/probe", requireAuth, probe);
+  // A deeper mount, because the recovery a refusal emits is derived from the
+  // request path and a single-segment route cannot show that.
+  app.get("/api/deep/probe", requireAuth, probe);
   return app;
 }
 
@@ -225,7 +230,7 @@ describe("requireAuth with two session cookies", () => {
     expect(selectCalls).toBe(0);
   });
 
-  it("clears ONLY the domain-scoped cookie, never the victim's own", async () => {
+  it("clears ONLY domain-scoped cookies, never the victim's own", async () => {
     // A cookie set with Domain is a different cookie from a host-only one, so
     // this clear cannot touch the credential the person signed in with. The
     // reverse would be a gift: with a plant at a narrower Path, clearing the
@@ -236,10 +241,31 @@ describe("requireAuth with two session cookies", () => {
     const res = await both();
 
     const setCookie = res.headers["set-cookie"] as unknown as string[];
-    expect(setCookie).toHaveLength(1);
-    expect(setCookie[0]).toContain(`${SESSION_COOKIE}=;`);
-    expect(setCookie[0]).toContain(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`);
-    expect(setCookie[0]).toContain("Path=/");
+    for (const cookie of setCookie) {
+      expect(cookie).toContain(`${SESSION_COOKIE}=;`);
+      expect(cookie).toContain(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`);
+    }
+    expect(
+      setCookie.map((c) => /Path=([^;]*)/.exec(c)?.[1] ?? "").sort(),
+    ).toEqual([...plantedCookiePaths("/probe")].sort());
+  });
+
+  it("names every path the plant could hold, so the refusal is recoverable", async () => {
+    // Path=/ alone is not a recovery. A plant at Path=/api is sent with every
+    // request under /api and is cleared by nothing, so the victim's every
+    // request answers 401 for ever and re-authenticating does not help.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await request(appWithProbe())
+      .get("/api/deep/probe")
+      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=${TOKEN}`);
+
+    const paths = (res.headers["set-cookie"] as unknown as string[]).map(
+      (c) => /Path=([^;]*)/.exec(c)?.[1] ?? "",
+    );
+    expect(paths.sort()).toEqual(
+      [...plantedCookiePaths("/api/deep/probe")].sort(),
+    );
   });
 
   it("leaves the victim signed in once the planted cookie is gone", async () => {

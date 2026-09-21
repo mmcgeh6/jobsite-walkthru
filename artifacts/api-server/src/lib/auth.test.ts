@@ -8,6 +8,8 @@ import {
   sessionCookieOptions,
   readCookie,
   readCookieValues,
+  decodeCookieValue,
+  plantedCookiePaths,
   SESSION_COOKIE,
   SESSION_COOKIE_PARENT_DOMAIN,
 } from "./auth";
@@ -85,10 +87,14 @@ describe("readCookieValues", () => {
     ).toEqual(["planted", "real"]);
   });
 
-  it("returns the raw value, before any decoding", () => {
-    // The caller hashes what the browser sent. Decoding first would hash a
-    // different string than the one stored at login for any token a proxy
-    // percent-encoded, and would throw on a malformed one.
+  it("returns the value exactly as it arrived, undecoded", () => {
+    // This list answers how many cookies of this name the browser sent, and
+    // that answer cannot depend on each value being decodable. Decoding is the
+    // caller's step, through decodeCookieValue, so a malformed plant is still
+    // counted rather than silently dropped out of the duplicate check.
+    expect(
+      readCookieValues(asReq(`${SESSION_COOKIE}=a%2Bb`), SESSION_COOKIE),
+    ).toEqual(["a%2Bb"]);
     expect(
       readCookieValues(asReq(`${SESSION_COOKIE}=a%ZZb`), SESSION_COOKIE),
     ).toEqual(["a%ZZb"]);
@@ -136,5 +142,53 @@ describe("SESSION_COOKIE_PARENT_DOMAIN", () => {
     // sessionCookieOptions stays host-only.
     expect(SESSION_COOKIE_PARENT_DOMAIN).toBe("tmeco.com");
     expect(sessionCookieOptions()).not.toHaveProperty("domain");
+  });
+});
+
+describe("decodeCookieValue", () => {
+  it("decodes what the browser percent-encoded", () => {
+    expect(decodeCookieValue("a%2Bb")).toBe("a+b");
+  });
+
+  it("answers null on malformed encoding rather than throwing", () => {
+    // A gate that 500s is a worse gate. Null reaches the caller as "no usable
+    // cookie", which is a 401 on the read path and nothing to delete on the
+    // sign out path.
+    expect(decodeCookieValue("a%ZZb")).toBeNull();
+  });
+});
+
+describe("plantedCookiePaths", () => {
+  it("names every path a cookie reaching this request could have been set at", () => {
+    // RFC 6265 path matching accepts the request path, every ancestor, and
+    // each ancestor with a trailing slash, and those are all DIFFERENT
+    // cookies. A clear removes only the path it names, so the recovery has to
+    // name the whole set or a plant survives it.
+    expect(plantedCookiePaths("/api/auth/me")).toEqual([
+      "/",
+      "/api",
+      "/api/",
+      "/api/auth",
+      "/api/auth/",
+      "/api/auth/me",
+    ]);
+  });
+
+  it("is the root alone for a root request", () => {
+    expect(plantedCookiePaths("/")).toEqual(["/"]);
+    expect(plantedCookiePaths("")).toEqual(["/"]);
+  });
+
+  it("omits the trailing-slash form of the last segment, which cannot match", () => {
+    expect(plantedCookiePaths("/probe")).toEqual(["/", "/probe"]);
+  });
+
+  it("ignores a query string, which is not part of the cookie path", () => {
+    expect(plantedCookiePaths("/api/jobs?limit=5")).toEqual([
+      "/",
+      "/api",
+      "/api/",
+      "/api/jobs",
+    ]);
   });
 });

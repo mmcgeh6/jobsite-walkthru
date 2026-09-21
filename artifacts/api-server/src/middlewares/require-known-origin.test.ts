@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import express from "express";
+import type { RequestHandler } from "express";
 import request from "supertest";
 import fs from "fs";
 import path from "path";
@@ -17,7 +18,7 @@ const ROOT = path.resolve(
 
 const warnings: unknown[][] = [];
 
-function fenced() {
+function fenced(middleware: RequestHandler = requireKnownOrigin) {
   const app = express();
   app.use((req, _res, next) => {
     (req as unknown as { log: Record<string, (...a: unknown[]) => void> }).log =
@@ -28,7 +29,7 @@ function fenced() {
       };
     next();
   });
-  app.use(requireKnownOrigin);
+  app.use(middleware);
   app.use(express.json());
   app.all("/probe", (_req, res) => {
     res.json({ reached: true });
@@ -76,16 +77,13 @@ describe("requireKnownOrigin", () => {
     }
   });
 
-  it("leaves reads alone, so a PDF link and a preflight keep working", async () => {
-    const get = await request(fenced())
-      .get("/probe")
-      .set("Origin", "https://evil.tmeco.com");
-    expect(get.status).toBe(200);
-
-    const options = await request(fenced())
-      .options("/probe")
-      .set("Origin", "https://evil.tmeco.com");
-    expect(options.status).toBe(200);
+  it("leaves every exempt method alone, so a PDF link and a preflight keep working", async () => {
+    for (const method of ["get", "head", "options"] as const) {
+      const res = await request(fenced())
+        [method]("/probe")
+        .set("Origin", "https://evil.tmeco.com");
+      expect(res.status, method).toBe(200);
+    }
   });
 
   it("falls back to Referer when Origin is absent", async () => {
@@ -120,14 +118,26 @@ describe("requireKnownOrigin", () => {
     expect(res.status).toBe(403);
   });
 
-  it("names the refused origin in one log line, truncated", async () => {
+  it("names the refused origin in one log line, truncated to 128 characters", async () => {
     const long = `https://${"a".repeat(400)}.example.com`;
     await request(fenced()).post("/probe").set("Origin", long);
 
     expect(warnings).toHaveLength(1);
-    const payload = JSON.stringify(warnings[0]);
-    expect(payload).toContain("a".repeat(50));
-    expect(payload).not.toContain("a".repeat(200));
+    const logged = (warnings[0][0] as { origin: string }).origin;
+    // The exact length, not a range: asserting only that some prefix survived
+    // and some suffix did not leaves the limit free to be anything in between.
+    expect(logged).toHaveLength(128);
+    expect(logged.startsWith("https://aaaa")).toBe(true);
+  });
+
+  it("logs a short origin whole, so the truncation is conditional", async () => {
+    await request(fenced())
+      .post("/probe")
+      .set("Origin", "https://evil.tmeco.com");
+
+    expect((warnings[0][0] as { origin: string }).origin).toBe(
+      "https://evil.tmeco.com",
+    );
   });
 
   it("allows a request carrying neither header, and says so once", async () => {
@@ -136,21 +146,7 @@ describe("requireKnownOrigin", () => {
     // product if the hosting rewrite ever stopped forwarding the header.
     vi.resetModules();
     const fresh = (await import("./require-known-origin")).requireKnownOrigin;
-    const app = express();
-    app.use((req, _res, next) => {
-      (
-        req as unknown as { log: Record<string, (...a: unknown[]) => void> }
-      ).log = {
-        info: () => {},
-        warn: (...a: unknown[]) => warnings.push(a),
-        error: () => {},
-      };
-      next();
-    });
-    app.use(fresh);
-    app.post("/probe", (_req, res) => {
-      res.json({ reached: true });
-    });
+    const app = fenced(fresh);
 
     const first = await request(app).post("/probe");
     const second = await request(app).post("/probe");
@@ -175,11 +171,19 @@ describe("requireKnownOrigin", () => {
 
   it("reads NODE_ENV per request, so the carve-out cannot be latched at import", async () => {
     const prior = process.env.NODE_ENV;
-    process.env.NODE_ENV = "development";
-    await request(fenced())
-      .post("/probe")
-      .set("Origin", "https://evil.example");
-    process.env.NODE_ENV = prior;
+    let disarmed;
+    try {
+      process.env.NODE_ENV = "development";
+      disarmed = await request(fenced())
+        .post("/probe")
+        .set("Origin", "https://evil.example");
+    } finally {
+      process.env.NODE_ENV = prior;
+    }
+    // The positive control. Without it a rejection in the first request leaks
+    // NODE_ENV into every later test in this file, where it disarms the fence
+    // and turns each 403 expectation green for the wrong reason.
+    expect(disarmed.status).toBe(200);
 
     const res = await request(fenced())
       .post("/probe")
@@ -237,17 +241,19 @@ describe("the allowlist against the blueprint", () => {
     return { name: start[1], block: end ? rest.slice(0, end.index) : rest };
   })();
 
-  it("lists every custom domain the static site is served on", () => {
+  const hosts = (() => {
     const domains = /^ {4}domains:\n((?: {6}- \S+\n)+)/m.exec(
       staticService.block,
     );
     if (domains === null)
       throw new Error("the static site declares no domains");
-    const hosts = domains[1]
+    return domains[1]
       .split("\n")
       .filter(Boolean)
       .map((line) => line.replace(/^ {6}- /, ""));
+  })();
 
+  it("lists every custom domain the static site is served on", () => {
     expect(hosts.length).toBeGreaterThan(0);
     for (const host of hosts) {
       expect(ALLOWED_ORIGINS).toContain(`https://${host}`);
@@ -261,6 +267,8 @@ describe("the allowlist against the blueprint", () => {
   });
 
   it("lists nothing else, so a retired host cannot stay trusted", () => {
-    expect(ALLOWED_ORIGINS).toHaveLength(2);
+    // Derived from the blueprint rather than written as a number, which would
+    // be edited by the same person who was expected to forget.
+    expect(ALLOWED_ORIGINS).toHaveLength(hosts.length + 1);
   });
 });

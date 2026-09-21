@@ -15,6 +15,7 @@ import path from "path";
 import {
   hashPassword,
   hashToken,
+  plantedCookiePaths,
   SESSION_COOKIE,
   SESSION_COOKIE_PARENT_DOMAIN,
 } from "../lib/auth";
@@ -25,10 +26,30 @@ import {
 // whose return value the routes ignore).
 let selectResult: unknown[] = [];
 
-// One entry per DELETE statement issued. Logout must issue one per token the
-// request presented, so a count is what tells "deleted every session" apart
-// from "deleted the first of two".
-let deleteCalls = 0;
+// The token hashes each DELETE statement names, one entry per statement. A
+// count cannot tell "ended both sessions" from "ended the first one twice",
+// and the NUMBER of statements is under test too: a caller chooses how many
+// cookies to send, so one statement per cookie is work an unauthenticated
+// request gets to multiply.
+const deleteStatements: string[][] = [];
+
+/**
+ * The bound values inside a drizzle condition. inArray carries the bare array
+ * of values among its query chunks, so reading them back says which sessions a
+ * statement ends rather than how many statements ran.
+ */
+function hashesIn(condition: unknown): string[] {
+  const chunks = (condition as { queryChunks?: unknown[] } | undefined)
+    ?.queryChunks;
+  if (!Array.isArray(chunks)) return [];
+  const values: string[] = [];
+  for (const chunk of chunks) {
+    if (!Array.isArray(chunk)) continue;
+    for (const value of chunk)
+      if (typeof value === "string") values.push(value);
+  }
+  return values;
+}
 
 // reports.ts (pulled in by routes/index) imports gemini at module load; stub it
 // so importing the router never reaches the real SDK.
@@ -90,10 +111,13 @@ vi.mock("@workspace/db", () => {
     db: {
       select: () => c,
       insert: () => c,
-      delete: () => {
-        deleteCalls += 1;
-        return c;
-      },
+      delete: () => ({
+        ...c,
+        where: (condition: unknown) => {
+          deleteStatements.push(hashesIn(condition));
+          return c;
+        },
+      }),
       update: () => c,
       transaction: async (fn: (tx: unknown) => unknown) => fn(c),
       // Built at module load by routes/projects.ts, so its absence fails this
@@ -456,60 +480,105 @@ describe("authenticated access", () => {
 describe("sign out with a planted second cookie", () => {
   const clears = (res: { headers: Record<string, unknown> }) =>
     (res.headers["set-cookie"] as unknown as string[]) ?? [];
+  const pathOf = (setCookie: string) =>
+    /Path=([^;]*)/.exec(setCookie)?.[1] ?? "";
+  const logout = (cookie?: string) => {
+    const req = request(app).post("/api/auth/logout");
+    return cookie ? req.set("Cookie", cookie) : req;
+  };
 
   beforeEach(() => {
-    deleteCalls = 0;
+    deleteStatements.length = 0;
     selectResult = [];
   });
 
-  it("ends every session the request presented, not just the first", async () => {
+  it("ends every session the request presented, in one statement", async () => {
     // The requester holds both tokens, so destroying both grants nothing and
     // is the only way out: ending one leaves the other alive for its 30 day
     // TTL while the screen says signed out.
-    const res = await request(app)
-      .post("/api/auth/logout")
-      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`);
+    const res = await logout(
+      `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`,
+    );
 
     expect(res.status).toBe(204);
-    expect(deleteCalls).toBe(2);
+    expect(deleteStatements).toHaveLength(1);
+    expect(deleteStatements[0]).toEqual([
+      hashToken("planted"),
+      hashToken("real"),
+    ]);
   });
 
-  it("clears both the host-only cookie and the domain-scoped one", async () => {
-    const res = await request(app)
-      .post("/api/auth/logout")
-      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`);
+  it("costs ONE statement however many cookies the caller sends", async () => {
+    // This route takes no session, and a Cookie header holds thousands of
+    // values inside Node's 16KB limit, so a statement per value is an
+    // amplifier a bare curl aims at a pool of ten connections.
+    const flood = Array.from(
+      { length: 500 },
+      (_v, i) => `${SESSION_COOKIE}=t${i}`,
+    ).join("; ");
+
+    const res = await logout(flood);
+
+    expect(res.status).toBe(204);
+    expect(deleteStatements).toHaveLength(1);
+    expect(deleteStatements[0]).toHaveLength(500);
+  });
+
+  it("names a repeated token once", async () => {
+    await logout(`${SESSION_COOKIE}=same; ${SESSION_COOKIE}=same`);
+
+    expect(deleteStatements[0]).toEqual([hashToken("same")]);
+  });
+
+  it("ends the session for the value requireAuth would have accepted", async () => {
+    // requireAuth hashes the DECODED cookie value. Hashing the raw one here
+    // would answer 204 while the row it meant to delete lives on, and the
+    // current token alphabet is the only reason the two ever agree.
+    await logout(`${SESSION_COOKIE}=a%2Bb`);
+
+    expect(deleteStatements[0]).toEqual([hashToken("a+b")]);
+  });
+
+  it("clears the host-only cookie and the plant at every path it could hold", async () => {
+    // A plant is only sent if its Path matches this request, and a clear only
+    // removes a cookie whose path it names exactly. Naming just "/" leaves a
+    // Path=/api plant in place, and with it a permanent 401 on every request.
+    const res = await logout(
+      `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`,
+    );
 
     const emitted = clears(res);
-    expect(emitted).toHaveLength(2);
     expect(
       emitted.some(
         (c) => !c.includes("Domain=") && c.includes(`${SESSION_COOKIE}=;`),
       ),
     ).toBe(true);
-    expect(
-      emitted.some((c) => c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`)),
-    ).toBe(true);
+    const cleared = emitted
+      .filter((c) => c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`))
+      .map(pathOf)
+      .sort();
+    expect(cleared).toEqual([...plantedCookiePaths("/api/auth/logout")].sort());
   });
 
   it("still ends one session for one cookie, and none for none", async () => {
-    const one = await request(app)
-      .post("/api/auth/logout")
-      .set("Cookie", `${SESSION_COOKIE}=real`);
+    const one = await logout(`${SESSION_COOKIE}=real`);
     expect(one.status).toBe(204);
-    expect(deleteCalls).toBe(1);
+    expect(deleteStatements).toEqual([[hashToken("real")]]);
 
-    deleteCalls = 0;
-    const none = await request(app).post("/api/auth/logout");
+    deleteStatements.length = 0;
+    const none = await logout();
     expect(none.status).toBe(204);
-    expect(deleteCalls).toBe(0);
+    expect(deleteStatements).toEqual([]);
   });
 });
 
 describe("signing in removes a planted cookie", () => {
-  it("emits the domain-scoped clear beside the session cookie", async () => {
+  it("emits the session cookie and nothing but the domain-scoped clears", async () => {
     // Authenticating is the one moment the person is definitely who they say
     // they are, so it is the right moment to drop a cookie a sibling host
-    // planted at the parent domain.
+    // planted at the parent domain. The count is asserted because a host-only
+    // clear added here would sign the person straight back out, and a pair of
+    // some() checks cannot see an extra cookie.
     selectResult = [
       { id: 1, email: "ryan@tmeco.com", name: "Ryan", passwordHash },
     ];
@@ -520,15 +589,18 @@ describe("signing in removes a planted cookie", () => {
 
     expect(res.status).toBe(200);
     const emitted = (res.headers["set-cookie"] as unknown as string[]) ?? [];
+    expect(emitted).toHaveLength(
+      1 + plantedCookiePaths("/api/auth/login").length,
+    );
     expect(
-      emitted.some((c) => c.includes("HttpOnly") && !c.includes("Domain=")),
-    ).toBe(true);
+      emitted.filter((c) => c.includes("HttpOnly") && !c.includes("Domain=")),
+    ).toHaveLength(1);
     expect(
-      emitted.some(
+      emitted.filter(
         (c) =>
           c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`) &&
           c.includes(`${SESSION_COOKIE}=;`),
       ),
-    ).toBe(true);
+    ).toHaveLength(plantedCookiePaths("/api/auth/login").length);
   });
 });
