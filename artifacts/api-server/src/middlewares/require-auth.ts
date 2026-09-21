@@ -3,8 +3,8 @@ import { db, sessionsTable, usersTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import {
   SESSION_COOKIE,
+  readCookie,
   readCookieValues,
-  decodeCookieValue,
   hashToken,
   clearPlantedSessionCookies,
 } from "../lib/auth";
@@ -65,8 +65,7 @@ export async function requireAuth(
       return;
     }
 
-    const token =
-      presented.length === 1 ? decodeCookieValue(presented[0]) : null;
+    const token = readCookie(req, SESSION_COOKIE);
     if (!token) {
       res.status(401).json({ error: "Authentication required" });
       return;

@@ -2010,10 +2010,20 @@ too, so a plant at `Path=/api` is sent with every API request and is removed
 by nothing that names only `/`: signing in again does not help, and every
 request answers 401 for ever. `plantedCookiePaths` derives the set from the
 request path (the path itself, every ancestor, and every ancestor with a
-trailing slash, which are all different cookies to RFC 6265) and caps it,
-because the `/reports` mount matches by prefix and the request path is the
-caller's to choose. With the set cleared, the victim's next request carries
-one cookie again and works.
+trailing slash, which are all different cookies to RFC 6265) as LITERAL
+prefixes, never a split and rejoin, because every normalisation is a cookie
+path left behind. With the set cleared, the victim's next request carries one
+cookie again and works.
+
+Two bounds on that set, and the caller is the reason for both: the `/reports`
+mount matches by prefix, so the request path can be as deep and as long as
+anyone likes. The count is capped at twice what the deepest route needs, and
+the total is capped in BYTES, because thirty-two clears of a five hundred
+character path overflow a stock client's 16KB header buffer and the response
+nobody can read would be the recovery itself. A path carrying `;` or `<` is
+skipped: both are legal in a URL and unencoded by browsers, and the cookie
+serialiser THROWS on either, which turned the 401 into a 500 that cleared
+nothing.
 
 Sign out ends every session the request presents, in ONE statement. It takes
 no session of its own and Node's 16KB header ceiling still fits around three

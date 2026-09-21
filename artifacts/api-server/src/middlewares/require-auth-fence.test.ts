@@ -98,6 +98,7 @@ function appWithProbe() {
   // A deeper mount, because the recovery a refusal emits is derived from the
   // request path and a single-segment route cannot show that.
   app.get("/api/deep/probe", requireAuth, probe);
+  app.get("/api/deep/probe;x", requireAuth, probe);
   return app;
 }
 
@@ -214,6 +215,22 @@ describe("requireAuth credential fence", () => {
   });
 });
 
+describe("requireAuth reads the cookie the browser meant", () => {
+  it("decodes a percent-encoded token before hashing it", async () => {
+    // Sign out pins this on its side. Without it here, dropping the decode
+    // survives every test in this file, because the fixture token happens to
+    // contain nothing that needs encoding.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await request(appWithProbe())
+      .get("/probe")
+      .set("Cookie", `${SESSION_COOKIE}=%61${TOKEN.slice(1)}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.user).toMatchObject({ email: "pm@tmeco.com" });
+  });
+});
+
 describe("requireAuth with two session cookies", () => {
   const both = () =>
     request(appWithProbe())
@@ -248,6 +265,21 @@ describe("requireAuth with two session cookies", () => {
     expect(
       setCookie.map((c) => /Path=([^;]*)/.exec(c)?.[1] ?? "").sort(),
     ).toEqual([...plantedCookiePaths("/probe")].sort());
+  });
+
+  it("answers 401, not 500, when the path carries a character a cookie cannot", async () => {
+    // `;` is legal in a URL path, a browser sends it unencoded, and the
+    // cookie serialiser throws on it. The throw lands inside requireAuth's
+    // try, so the refusal became a generic 500 that cleared nothing and
+    // filed an error report, from one line of curl with no session.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await request(appWithProbe())
+      .get("/api/deep/probe;x")
+      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=${TOKEN}`);
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
   });
 
   it("names every path the plant could hold, so the refusal is recoverable", async () => {

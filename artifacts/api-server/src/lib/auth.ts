@@ -95,14 +95,27 @@ export function sessionCookieOptions(): CookieOptions {
 /**
  * How many cookie paths one response will clear. The deepest route this API
  * serves, `/api/reports/:reportId/findings/:findingId/frames/:frameIndex/thumbnail`,
- * needs sixteen, so this is twice that and still a bounded response.
+ * needs sixteen, so this is twice that.
  *
- * It is capped at all because the request path is the caller's to choose: the
- * `/reports` mount matches by prefix, so a request can be as deep as it likes
- * and the header count would follow it. A path past the cap is not a route
- * this API serves.
+ * Both bounds exist because the request path is the caller's to choose: the
+ * `/reports` mount matches by prefix, so a request can be as deep and as long
+ * as it likes. The COUNT alone is not enough, which is the dimension that was
+ * missed first: thirty-two clears of a five hundred character path overflow a
+ * stock client's 16KB header buffer, and the response nobody can read is the
+ * 401-and-recover this exists to deliver. Paths are dropped longest first,
+ * which keeps the ancestors a plant is likeliest to sit at.
  */
 const MAX_PLANTED_COOKIE_PATHS = 32;
+const MAX_PLANTED_COOKIE_PATH_BYTES = 1024;
+
+/**
+ * What a cookie `Path` may contain, from RFC 6265's `path-value` and enforced
+ * by the serialiser express hands these to. `;` and `<` are legal in a URL
+ * path and a browser does not encode them, and passing either one THROWS: in
+ * requireAuth that throw turns the 401 recovery into a generic 500 that
+ * clears nothing, for any caller who puts a semicolon in the path.
+ */
+const COOKIE_PATH_VALUE = /^[\u0020-\u003A\u003D-\u007E]*$/;
 
 /**
  * Every cookie path a session cookie carried on THIS request could have been
@@ -127,7 +140,17 @@ export function plantedCookiePaths(requestPath: string): string[] {
     }
   }
   if (path.length > 1) paths.push(path);
-  return [...new Set(paths)].slice(0, MAX_PLANTED_COOKIE_PATHS);
+
+  const emitted: string[] = [];
+  let bytes = 0;
+  for (const candidate of new Set(paths)) {
+    if (!COOKIE_PATH_VALUE.test(candidate)) continue;
+    if (emitted.length >= MAX_PLANTED_COOKIE_PATHS) break;
+    if (bytes + candidate.length > MAX_PLANTED_COOKIE_PATH_BYTES) break;
+    emitted.push(candidate);
+    bytes += candidate.length;
+  }
+  return emitted;
 }
 
 /**

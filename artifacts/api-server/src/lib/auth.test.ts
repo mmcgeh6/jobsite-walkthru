@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import type { Request } from "express";
 import {
   hashPassword,
@@ -245,6 +248,44 @@ describe("plantedCookiePaths", () => {
     ]);
   });
 
+  it("drops a path a Set-Cookie cannot carry", () => {
+    // `;` and `<` are legal in a URL path and a browser does not encode
+    // them, and the cookie serialiser refuses both. Emitting one THROWS,
+    // which inside requireAuth turns the 401 recovery into a 500 that clears
+    // nothing, so the path is left out and its clean ancestors still go.
+    expect(plantedCookiePaths("/api/reports/1;x/pdf")).toEqual([
+      "/",
+      "/api",
+      "/api/",
+      "/api/reports",
+      "/api/reports/",
+    ]);
+    expect(plantedCookiePaths("/api/a<b")).toEqual(["/", "/api", "/api/"]);
+  });
+
+  it("stays bounded in BYTES, not only in count", () => {
+    // The count cap says nothing about the length of each path, and the
+    // path is the caller's to choose: 32 clears of a 500 character path
+    // overflow the 16KB header buffer of a stock client, so the recovery
+    // response becomes the one response nobody can read.
+    const long = `/api/reports/${"x".repeat(600)}/a/b/c/d/e/f`;
+
+    const paths = plantedCookiePaths(long);
+
+    expect(paths.join("").length).toBeLessThanOrEqual(1024);
+    expect(paths).toContain("/");
+    expect(paths).toContain("/api");
+  });
+
+  it("keeps more than the deepest real route needs", () => {
+    // Pins the cap from BELOW. Without this, lowering it to sixteen passes
+    // every other test here while truncating the deepest route at exactly
+    // its own boundary.
+    const twelve = `/${Array.from({ length: 12 }, (_v, i) => `s${i}`).join("/")}`;
+
+    expect(plantedCookiePaths(twelve)).toHaveLength(24);
+  });
+
   it("stays bounded for a path no route serves", () => {
     // The /reports mount matches by prefix, so a caller picks the depth and
     // an unbounded set would be an unbounded Set-Cookie header count.
@@ -274,5 +315,42 @@ describe("the session token shape", () => {
     expect(SESSION_TOKEN_SHAPE.test("a".repeat(44))).toBe(false);
     expect(SESSION_TOKEN_SHAPE.test(`${"a".repeat(42)}+`)).toBe(false);
     expect(SESSION_TOKEN_SHAPE.test(`${"a".repeat(42)}=`)).toBe(false);
+    // Anchored at BOTH ends: 43 valid characters with anything in front of
+    // them is not a token, and an unanchored pattern would accept it.
+    expect(SESSION_TOKEN_SHAPE.test(`+${"a".repeat(43)}`)).toBe(false);
+    expect(SESSION_TOKEN_SHAPE.test(`${"a".repeat(43)}+`)).toBe(false);
+  });
+});
+
+describe("SESSION_COOKIE_PARENT_DOMAIN against the blueprint", () => {
+  // The literal is pinned above against itself, which proves nothing. This
+  // reads the host the product is actually served on: if the app moves to a
+  // deeper host, a clear naming the wrong scope is a silent no-op and the
+  // planted-cookie recovery stops working with nothing red.
+  const blueprint = fs.readFileSync(
+    path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../../..",
+      "render.yaml",
+    ),
+    "utf8",
+  );
+
+  it("is the registrable domain of every custom domain the blueprint declares", () => {
+    const domains = /^ {4}domains:\n((?: {6}- \S+\n)+)/m.exec(blueprint);
+    if (domains === null) throw new Error("render.yaml declares no domains");
+    const hosts = domains[1]
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.replace(/^ {6}- /, ""));
+
+    expect(hosts.length).toBeGreaterThan(0);
+    for (const host of hosts) {
+      // One label in front of it. A clear can only name ONE parent scope, so
+      // `a.b.tmeco.com` would leave `b.tmeco.com` plantable and unclearable.
+      expect(host).toBe(
+        `${host.split(".")[0]}.${SESSION_COOKIE_PARENT_DOMAIN}`,
+      );
+    }
   });
 });

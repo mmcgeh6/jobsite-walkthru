@@ -98,6 +98,16 @@ describe("requireKnownOrigin", () => {
     expect(foreign.status).toBe(403);
   });
 
+  it("refuses a Referer on the right host but the wrong port", async () => {
+    // The origin is scheme, host AND port. Comparing the hostname alone
+    // would accept a page served from another service on the same name.
+    const res = await request(fenced())
+      .post("/probe")
+      .set("Referer", "https://app.tmeco.com:8443/reports/12");
+
+    expect(res.status).toBe(403);
+  });
+
   it("treats a Referer it cannot parse as present and unknown", async () => {
     const res = await request(fenced())
       .post("/probe")

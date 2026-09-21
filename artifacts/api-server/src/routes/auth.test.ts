@@ -573,11 +573,13 @@ describe("sign out with a planted second cookie", () => {
     );
 
     const emitted = clears(res);
-    expect(
-      emitted.some(
-        (c) => !c.includes("Domain=") && c.includes(`${SESSION_COOKIE}=;`),
-      ),
-    ).toBe(true);
+    const hostOnly = emitted.filter(
+      (c) => !c.includes("Domain=") && c.includes(`${SESSION_COOKIE}=;`),
+    );
+    // Its PATH matters as much as the domain ones: cleared at /api it leaves
+    // the browser holding a session cookie at / after sign out.
+    expect(hostOnly).toHaveLength(1);
+    expect(pathOf(hostOnly[0])).toBe("/");
     const cleared = emitted
       .filter((c) => c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`))
       .map(pathOf)
