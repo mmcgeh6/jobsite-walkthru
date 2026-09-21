@@ -9,6 +9,10 @@ import {
   isClientFaultError,
   tagClientAbort,
 } from "./middlewares/error-handler";
+import {
+  originFenceBootWarning,
+  requireKnownOrigin,
+} from "./middlewares/require-known-origin";
 
 const app: Express = express();
 
@@ -32,6 +36,13 @@ app.use(
   }),
 );
 app.use(cors());
+
+// Before the body parsers, so a request from an unknown origin is refused
+// without its body being read. After cors(), which answers the preflight.
+const originFenceWarning = originFenceBootWarning();
+if (originFenceWarning) logger.warn(originFenceWarning);
+app.use(requireKnownOrigin);
+
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 

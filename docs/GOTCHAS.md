@@ -1942,3 +1942,91 @@ and that used to reach the generic 500 with the body unread. The pair's
 placement around `upload.single` is load-bearing and the docblock says why.
 What the count can and cannot see, and the trigger it feeds, are in
 [ADR 0003](adr/0003-an-interrupted-upload-restarts-until-measured.md).
+
+## The origin fence and the two places a hostname lives
+
+**A state-changing request is refused unless its `Origin` is a host the app
+is served from**, and the allowlist is a committed constant in
+`artifacts/api-server/src/middlewares/require-known-origin.ts`. It is a
+constant rather than an environment variable so that merging arms it, where a
+variable would leave production open until somebody typed it into a dashboard.
+
+Three things follow. A new hostname for the front end is TWO changes,
+`render.yaml` and that constant, and `require-known-origin.test.ts` reads the
+list back out of the blueprint so forgetting one of them is a red test rather
+than a live 403 on every write.
+
+`NODE_ENV=development` turns the fence off, and NODE_ENV UNSET leaves it
+armed, which is exactly what running the api package directly does: a local
+browser POST then answers a generic 403. The API logs one line at boot on
+both branches saying which one it is in.
+
+And a request carrying NEITHER `Origin` nor `Referer` is allowed,
+deliberately. A browser sends `Origin` on every state-changing request,
+same-site and cross-site alike, so no browser path arrives without one;
+refusing would only ever refuse a non-browser client, and would refuse the
+whole product if the hosting rewrite ever stopped forwarding the header. The
+first such request is logged once per process. The fence is mounted before the
+body parsers, so a refused upload is answered with its body undrained, which
+some clients surface as a network error rather than as a 403.
+
+Reads are exempt. No GET creates, mutates or destroys a row on the caller's
+behalf; the writes a GET does reach (the PDF re-render's stamp, the derived
+media files, the expired-session sweep) are idempotent materialisations of
+something the caller is already entitled to. A GET that mutates on the
+caller's behalf must not be added while GET is exempt.
+
+## Two session cookies are refused, and only one scope is cleared
+
+**A request carrying two `sid` cookies is refused rather than quietly using
+the first one.** Only a sibling host under the parent domain can arrange that,
+and the Cookie header gives no way to tell the planted one from the real one.
+`readCookie` returns null for anything other than exactly one match, so absent
+and ambiguous answer the same; `readCookieValues` is what tells them apart.
+
+The recovery clears ONLY the domain-scoped cookie, and the asymmetry is
+load-bearing. A `Set-Cookie` carrying `Domain` is a different cookie from a
+host-only one (RFC 6265 keys on name, domain and path), so that clear cannot
+touch the credential the person signed in with. Clearing the host-only cookie
+as well would delete the honest credential while a plant set on a narrower
+path survived, and the next request would authenticate the attacker as the
+sole cookie presented. The worst case as it stands is a refusal the attacker
+has to keep paying for. A plant on a narrower path is not clearable from here
+and is not claimed to be.
+
+Sign in emits the same domain-scoped clear beside the session cookie, and
+sign out ends a session for every token the request presented rather than the
+first: the requester already holds them all, so it grants nothing, and ending
+only one would leave the other alive for its 30 day TTL while the screen says
+signed out.
+
+## The migrate script bounds lock_timeout through the URL
+
+**The `migrate` script is not `drizzle-kit` any more, and the reason is the
+only lever this repository has over that connection.** It runs
+`lib/db/src/migrate.ts`, which puts `lock_timeout` on the URL, asks the server
+what it applied, and only then spawns drizzle-kit. Migration DDL needs
+`ACCESS EXCLUSIVE`, and a QUEUED `ACCESS EXCLUSIVE` blocks every later reader
+as well as every writer, so the risk is the WAIT rather than the DDL.
+
+**The URL is the channel because nothing else is.** drizzle-kit, given a
+`url`, does `new Pool({ connectionString: url, max: 1 })` and treats that
+string as opaque; `pg` copies every search param onto its config and sends
+`lock_timeout` in the startup packet, the same way it already sends
+`statement_timeout` for the runtime pool. Setting it in `render.yaml` would
+reach nothing, because that blueprint has never synced; setting it in the
+Render dashboard would be invisible here. Building it in `drizzle.config.ts`
+would work and would also change `generate` and `push`.
+
+Four things about it will bite. **`pg` sends
+`String(parseInt(value, 10))`**, so `5s` arrives as five MILLISECONDS and
+every migration fails instantly: the constant is integer milliseconds and
+`buildMigrateUrl` refuses anything else. **The readback reads `pg_settings`,
+never `SHOW`**, because Postgres renders a millisecond setting in the largest
+exact unit and `SHOW lock_timeout` answers `5s` for a setting of 5000.
+**`MIGRATE_LOCK_TIMEOUT_PREFLIGHT=off` is what keeps the local stack
+working**, since PGlite accepts the startup parameter and reports it back as
+`0`; it is loud when used and must never be set on a deployed environment.
+And **the bound is per lock ACQUISITION, not per deploy**: drizzle runs every
+pending migration in one transaction, so a migration taking several locks can
+wait that long several times over while holding what it already took.

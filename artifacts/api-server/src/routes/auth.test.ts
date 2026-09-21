@@ -1,16 +1,34 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeAll,
+  beforeEach,
+  afterAll,
+} from "vitest";
 import express from "express";
 import request from "supertest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { hashPassword, hashToken } from "../lib/auth";
+import {
+  hashPassword,
+  hashToken,
+  SESSION_COOKIE,
+  SESSION_COOKIE_PARENT_DOMAIN,
+} from "../lib/auth";
 
 // Drizzle query results are steered per-test through this variable. The mock
 // builder below is a thenable that resolves to it for every awaited query, which
 // is enough for the auth flows under test (single-row lookups + insert/delete
 // whose return value the routes ignore).
 let selectResult: unknown[] = [];
+
+// One entry per DELETE statement issued. Logout must issue one per token the
+// request presented, so a count is what tells "deleted every session" apart
+// from "deleted the first of two".
+let deleteCalls = 0;
 
 // reports.ts (pulled in by routes/index) imports gemini at module load; stub it
 // so importing the router never reaches the real SDK.
@@ -72,7 +90,10 @@ vi.mock("@workspace/db", () => {
     db: {
       select: () => c,
       insert: () => c,
-      delete: () => c,
+      delete: () => {
+        deleteCalls += 1;
+        return c;
+      },
       update: () => c,
       transaction: async (fn: (tx: unknown) => unknown) => fn(c),
       // Built at module load by routes/projects.ts, so its absence fails this
@@ -429,5 +450,85 @@ describe("authenticated access", () => {
 
     expect(res.status).toBe(401);
     expect(res.body).toEqual({ error: "Authentication required" });
+  });
+});
+
+describe("sign out with a planted second cookie", () => {
+  const clears = (res: { headers: Record<string, unknown> }) =>
+    (res.headers["set-cookie"] as unknown as string[]) ?? [];
+
+  beforeEach(() => {
+    deleteCalls = 0;
+    selectResult = [];
+  });
+
+  it("ends every session the request presented, not just the first", async () => {
+    // The requester holds both tokens, so destroying both grants nothing and
+    // is the only way out: ending one leaves the other alive for its 30 day
+    // TTL while the screen says signed out.
+    const res = await request(app)
+      .post("/api/auth/logout")
+      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`);
+
+    expect(res.status).toBe(204);
+    expect(deleteCalls).toBe(2);
+  });
+
+  it("clears both the host-only cookie and the domain-scoped one", async () => {
+    const res = await request(app)
+      .post("/api/auth/logout")
+      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`);
+
+    const emitted = clears(res);
+    expect(emitted).toHaveLength(2);
+    expect(
+      emitted.some(
+        (c) => !c.includes("Domain=") && c.includes(`${SESSION_COOKIE}=;`),
+      ),
+    ).toBe(true);
+    expect(
+      emitted.some((c) => c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`)),
+    ).toBe(true);
+  });
+
+  it("still ends one session for one cookie, and none for none", async () => {
+    const one = await request(app)
+      .post("/api/auth/logout")
+      .set("Cookie", `${SESSION_COOKIE}=real`);
+    expect(one.status).toBe(204);
+    expect(deleteCalls).toBe(1);
+
+    deleteCalls = 0;
+    const none = await request(app).post("/api/auth/logout");
+    expect(none.status).toBe(204);
+    expect(deleteCalls).toBe(0);
+  });
+});
+
+describe("signing in removes a planted cookie", () => {
+  it("emits the domain-scoped clear beside the session cookie", async () => {
+    // Authenticating is the one moment the person is definitely who they say
+    // they are, so it is the right moment to drop a cookie a sibling host
+    // planted at the parent domain.
+    selectResult = [
+      { id: 1, email: "ryan@tmeco.com", name: "Ryan", passwordHash },
+    ];
+
+    const res = await request(app)
+      .post("/api/auth/login")
+      .send({ email: "ryan@tmeco.com", password: "correct-horse-battery" });
+
+    expect(res.status).toBe(200);
+    const emitted = (res.headers["set-cookie"] as unknown as string[]) ?? [];
+    expect(
+      emitted.some((c) => c.includes("HttpOnly") && !c.includes("Domain=")),
+    ).toBe(true);
+    expect(
+      emitted.some(
+        (c) =>
+          c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`) &&
+          c.includes(`${SESSION_COOKIE}=;`),
+      ),
+    ).toBe(true);
   });
 });

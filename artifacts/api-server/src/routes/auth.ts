@@ -15,7 +15,8 @@ import {
   newSessionToken,
   hashToken,
   sessionCookieOptions,
-  readCookie,
+  plantedCookieClearOptions,
+  readCookieValues,
   hashPassword,
 } from "../lib/auth";
 import {
@@ -149,6 +150,11 @@ router.post("/login", async (req: Request, res: Response) => {
     });
 
     res.cookie(SESSION_COOKIE, token, sessionCookieOptions());
+    // Signing in is the one moment the person is definitely who they say they
+    // are, so it is where a cookie a sibling host planted at the parent domain
+    // gets dropped. Emitted after the session cookie: two different cookies,
+    // not an overwrite.
+    res.clearCookie(SESSION_COOKIE, plantedCookieClearOptions());
     res.json({ user: { id: user.id, email: user.email, name: user.name } });
   } catch (err) {
     req.log.error({ err }, "Login failed");
@@ -156,16 +162,20 @@ router.post("/login", async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/auth/logout — idempotent: clears whatever session cookie is present.
+// POST /api/auth/logout — idempotent: ends every session the request presents.
 router.post("/logout", async (req: Request, res: Response) => {
-  const token = readCookie(req, SESSION_COOKIE);
+  // Every presented token, not the first: with a planted second cookie,
+  // ending one leaves the other alive for its 30 day TTL while the screen
+  // says signed out. The requester already holds both, so this grants nothing.
+  const tokens = readCookieValues(req, SESSION_COOKIE);
   try {
-    if (token) {
+    for (const token of tokens) {
       await db
         .delete(sessionsTable)
         .where(eq(sessionsTable.tokenHash, hashToken(token)));
     }
     res.clearCookie(SESSION_COOKIE, { path: "/" });
+    res.clearCookie(SESSION_COOKIE, plantedCookieClearOptions());
     res.status(204).end();
   } catch (err) {
     req.log.error({ err }, "Logout failed");

@@ -7,7 +7,9 @@ import {
   hashToken,
   sessionCookieOptions,
   readCookie,
+  readCookieValues,
   SESSION_COOKIE,
+  SESSION_COOKIE_PARENT_DOMAIN,
 } from "./auth";
 
 describe("password hashing", () => {
@@ -67,5 +69,72 @@ describe("readCookie", () => {
   it("returns null when the header or cookie is absent", () => {
     expect(readCookie(asReq(), SESSION_COOKIE)).toBeNull();
     expect(readCookie(asReq("other=x"), SESSION_COOKIE)).toBeNull();
+  });
+});
+
+describe("readCookieValues", () => {
+  const asReq = (cookie?: string) =>
+    ({ headers: cookie ? { cookie } : {} }) as unknown as Request;
+
+  it("returns every value carrying the name, in header order", () => {
+    expect(
+      readCookieValues(
+        asReq(`${SESSION_COOKIE}=planted; other=x; ${SESSION_COOKIE}=real`),
+        SESSION_COOKIE,
+      ),
+    ).toEqual(["planted", "real"]);
+  });
+
+  it("returns the raw value, before any decoding", () => {
+    // The caller hashes what the browser sent. Decoding first would hash a
+    // different string than the one stored at login for any token a proxy
+    // percent-encoded, and would throw on a malformed one.
+    expect(
+      readCookieValues(asReq(`${SESSION_COOKIE}=a%ZZb`), SESSION_COOKIE),
+    ).toEqual(["a%ZZb"]);
+  });
+
+  it("returns an empty list when the header or the cookie is absent", () => {
+    expect(readCookieValues(asReq(), SESSION_COOKIE)).toEqual([]);
+    expect(readCookieValues(asReq("other=x"), SESSION_COOKIE)).toEqual([]);
+  });
+});
+
+describe("readCookie with more than one match", () => {
+  const asReq = (cookie?: string) =>
+    ({ headers: cookie ? { cookie } : {} }) as unknown as Request;
+
+  it("returns null rather than the first of two", () => {
+    // A sibling host can plant a second cookie of the same name. Picking one
+    // is choosing which of two credentials to believe, so ambiguous is
+    // treated as absent and the caller refuses.
+    expect(
+      readCookie(
+        asReq(`${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`),
+        SESSION_COOKIE,
+      ),
+    ).toBeNull();
+  });
+
+  it("still returns the single value when there is exactly one", () => {
+    expect(
+      readCookie(asReq(`other=x; ${SESSION_COOKIE}=real`), SESSION_COOKIE),
+    ).toBe("real");
+  });
+
+  it("still treats malformed percent-encoding as no cookie", () => {
+    expect(
+      readCookie(asReq(`${SESSION_COOKIE}=a%ZZb`), SESSION_COOKIE),
+    ).toBeNull();
+  });
+});
+
+describe("SESSION_COOKIE_PARENT_DOMAIN", () => {
+  it("is the registrable domain the app is served from", () => {
+    // The scope a sibling host can plant a cookie in, and therefore the only
+    // scope a clear can reach. It is NOT the scope the session is set in:
+    // sessionCookieOptions stays host-only.
+    expect(SESSION_COOKIE_PARENT_DOMAIN).toBe("tmeco.com");
+    expect(sessionCookieOptions()).not.toHaveProperty("domain");
   });
 });

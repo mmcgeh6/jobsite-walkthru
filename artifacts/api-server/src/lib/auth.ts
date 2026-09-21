@@ -24,6 +24,14 @@ export const DUMMY_PASSWORD_HASH = bcrypt.hashSync(
 /** Name of the httpOnly session cookie. */
 export const SESSION_COOKIE = "sid";
 
+/**
+ * The registrable domain the app is served from. Not the scope the session
+ * cookie is SET in, which stays host-only: this is the scope a sibling host
+ * can plant a cookie of the same name in, and therefore the only scope a
+ * clear can reach.
+ */
+export const SESSION_COOKIE_PARENT_DOMAIN = "tmeco.com";
+
 /** How long a session (and its cookie) stays valid. */
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
@@ -81,26 +89,56 @@ export function sessionCookieOptions(): CookieOptions {
 }
 
 /**
- * Read a single cookie value from the raw Cookie header. Avoids re-introducing
- * the cookie-parser dependency for the one cookie this app reads. Returns null
- * when absent.
+ * Cookie attributes that remove a session cookie a sibling host planted at the
+ * parent domain. A Set-Cookie carrying Domain is a DIFFERENT cookie from a
+ * host-only one (RFC 6265 keys on name, domain and path), so this never
+ * touches the credential the person signed in with. A plant on a narrower
+ * Path is not reachable this way and is not claimed to be.
  */
-export function readCookie(req: Request, name: string): string | null {
+export function plantedCookieClearOptions(): CookieOptions {
+  return { path: "/", domain: SESSION_COOKIE_PARENT_DOMAIN };
+}
+
+/**
+ * Every value carrying this name in the raw Cookie header, in header order,
+ * exactly as the browser sent it. Raw because the caller hashes what arrived:
+ * decoding first would hash a different string for any value a proxy
+ * percent-encoded, and would throw on a malformed one.
+ *
+ * More than one is the interesting case. A sibling host can plant a second
+ * cookie of the same name, and the header gives no way to tell which is which,
+ * which is why the callers refuse rather than choose.
+ */
+export function readCookieValues(req: Request, name: string): string[] {
   const header = req.headers.cookie;
-  if (!header) return null;
+  if (!header) return [];
+  const values: string[] = [];
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
     if (eq === -1) continue;
     if (part.slice(0, eq).trim() === name) {
-      const raw = part.slice(eq + 1).trim();
-      try {
-        return decodeURIComponent(raw);
-      } catch {
-        // Malformed percent-encoding: treat as no cookie (→ 401) rather than
-        // letting decodeURIComponent throw and turn a gate into a 500.
-        return null;
-      }
+      values.push(part.slice(eq + 1).trim());
     }
   }
-  return null;
+  return values;
+}
+
+/**
+ * Read a single cookie value from the raw Cookie header. Avoids re-introducing
+ * the cookie-parser dependency for the one cookie this app reads.
+ *
+ * Returns null unless there is EXACTLY one match: absent and ambiguous answer
+ * the same, because picking one of two is choosing which of two credentials to
+ * believe. A caller that needs to tell those apart reads readCookieValues.
+ */
+export function readCookie(req: Request, name: string): string | null {
+  const values = readCookieValues(req, name);
+  if (values.length !== 1) return null;
+  try {
+    return decodeURIComponent(values[0]);
+  } catch {
+    // Malformed percent-encoding: treat as no cookie (→ 401) rather than
+    // letting decodeURIComponent throw and turn a gate into a 500.
+    return null;
+  }
 }
