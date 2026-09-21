@@ -93,7 +93,7 @@ const SENDER_ADDRESS = z.string().email();
 function isDeliverableSender(raw: string): boolean {
   const value = raw.trim();
   if (!value) return false;
-  const named = /^(.+?)\s+<([^<>]*)>$/.exec(value);
+  const named = /^(.*?)\s*<([^<>]*)>$/.exec(value);
   return SENDER_ADDRESS.safeParse(named ? named[2] : value).success;
 }
 
@@ -107,12 +107,14 @@ async function readBoundedText(res: Response, limit: number): Promise<string> {
     while (text.length < limit) {
       const { done, value } = await reader.read();
       if (done) break;
-      // Trimmed BEFORE it is appended. Testing the length afterwards bounds
-      // the loop and not the allocation: the peak would be the limit plus one
-      // whole chunk, and how big a chunk is belongs to whatever answered.
-      text += decoder
-        .decode(value, { stream: true })
-        .slice(0, limit - text.length);
+      // Cut BEFORE it is decoded. Testing the length afterwards bounds the
+      // loop and not the allocation, and so does slicing the decoded string:
+      // `decode` materialises the whole chunk either way, and how big a chunk
+      // is belongs to whatever answered. A byte budget is a ceiling on
+      // characters, so the cut is at most this many either way.
+      text += decoder.decode(value.subarray(0, limit - text.length), {
+        stream: true,
+      });
     }
   } catch {
     // A body that stops mid-read still leaves the status worth reporting.
@@ -120,6 +122,25 @@ async function readBoundedText(res: Response, limit: number): Promise<string> {
     void reader.cancel().catch(() => {});
   }
   return text.slice(0, limit);
+}
+
+/**
+ * A provider's word for a failure, or nothing.
+ *
+ * WHAT COMES BACK IS THE PROVIDER'S CHOICE, and it lands in a message the route
+ * writes to a log that outlives the request, while the grant the failed send
+ * was carrying is still valid. An endpoint that reflects the request into its
+ * error body, or a proxy that does, would otherwise publish the live link. So
+ * the label has to LOOK like a label rather than merely be short: a token here
+ * is 43 characters of mixed-case base64url and a link carries a colon and
+ * slashes, and neither shape below admits either.
+ */
+function safeLabel(raw: string, kind: "provider" | "transport"): string {
+  const shape =
+    kind === "provider"
+      ? /^[a-z][a-z0-9_]{0,39}$/
+      : /^(?:[A-Z][A-Z0-9_]{1,31}|[A-Za-z]{1,28}Error)$/;
+  return shape.test(raw) ? raw : "";
 }
 
 function propertyOf(value: unknown, key: string): string {
@@ -144,10 +165,10 @@ function describeTransportFailure(err: unknown): string {
   }
   const cause = (err as { cause?: unknown } | null)?.cause;
   const code =
-    propertyOf(cause, "code") ||
-    propertyOf(err, "code") ||
-    propertyOf(cause, "name") ||
-    name ||
+    safeLabel(propertyOf(cause, "code"), "transport") ||
+    safeLabel(propertyOf(err, "code"), "transport") ||
+    safeLabel(propertyOf(cause, "name"), "transport") ||
+    safeLabel(name, "transport") ||
     "unknown";
   return `Resend could not be reached to send the password reset email (${code})`;
 }
@@ -227,7 +248,7 @@ function resendDelivery(
         const parsed: unknown = JSON.parse(
           await readBoundedText(res, RESEND_ERROR_BODY_LIMIT),
         );
-        providerError = propertyOf(parsed, "name");
+        providerError = safeLabel(propertyOf(parsed, "name"), "provider");
       } catch {
         // Not JSON. The status is the whole report.
       }
@@ -334,5 +355,16 @@ export function resolveResetDelivery(
 export function resetLinkBase(): string | null {
   const base = process.env.PASSWORD_RESET_LINK_BASE;
   if (!base) return null;
+  // Refused unless it is an absolute web address. This is the only variable in
+  // the flow that decides WHERE a live single-use grant is sent, and it is the
+  // only one nothing else would catch: a host with no scheme renders as plain
+  // text nobody can click, and anything else mails the grant somewhere.
+  let parsed: URL;
+  try {
+    parsed = new URL(base);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
   return base.endsWith("/") ? base.slice(0, -1) : base;
 }

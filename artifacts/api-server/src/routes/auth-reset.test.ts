@@ -54,6 +54,7 @@ const grantOps: string[] = [];
 // whether a delivered link works at all, and nothing could see it before.
 const grantValues: { expiresAt?: Date }[] = [];
 let grantInsertThrowsWithParams = false;
+let lookupThrows = false;
 
 vi.mock("../lib/reset-delivery", async (importOriginal) => ({
   // The grant's lifetime comes from the real module: a value invented here would
@@ -86,8 +87,16 @@ vi.mock("@workspace/db", () => {
     from: () => select,
     where: () => select,
     limit: () => select,
-    then: (resolve: (v: unknown) => void) =>
-      resolve(knownEmails.length > 0 ? [{ id: 1 }] : []),
+    then: (resolve: (v: unknown) => void, reject: (e: unknown) => void) => {
+      if (lookupThrows) {
+        const e = new Error(
+          "Failed query: select id from users where email = $1\nparams: pm@tmeco.com",
+        );
+        e.name = "DrizzleQueryError";
+        return reject(e);
+      }
+      return resolve(knownEmails.length > 0 ? [{ id: 1 }] : []);
+    },
   };
   const insert = {
     values: async (v: { expiresAt?: Date }) => {
@@ -220,6 +229,7 @@ beforeEach(() => {
   grantOps.length = 0;
   grantValues.length = 0;
   grantInsertThrowsWithParams = false;
+  lookupThrows = false;
   redeemedRows = [];
   accountRows = [{ id: 1 }];
   updateCalls = 0;
@@ -442,6 +452,26 @@ describe("POST /api/auth/forgot-password, armed", () => {
     expect(written).not.toContain("params:");
     expect(written).not.toContain("refused@tmeco.com");
     expect(written).not.toContain("9f2c1b");
+  });
+
+  it("ANSWERS when the account lookup itself fails", async () => {
+    // The lookup is the one statement in the block that runs BEFORE the 202,
+    // so a database blip there is the case where the response has not gone.
+    // Swallowed, the handler resolves having written nothing and the caller
+    // waits on a socket that will never answer.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    lookupThrows = true;
+
+    // Its own address: the throttle is module state and every other test in
+    // this file spends attempts on the shared one.
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "lookup-fails@tmeco.com" });
+
+    expect(res.status).toBe(503);
+    expect(JSON.stringify(res.body)).not.toContain("params:");
+    expect(asWritten(logged)).not.toContain("params:");
   });
 
   it("rejects a malformed address before doing any work", async () => {

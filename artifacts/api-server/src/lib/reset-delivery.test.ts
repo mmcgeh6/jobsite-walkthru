@@ -530,3 +530,98 @@ describe("the fetch the resolver reaches for when none is injected", () => {
     }
   });
 });
+
+describe("text the provider chose, reaching a log we keep", () => {
+  it("does NOT carry a provider error name that is not shaped like a label", async () => {
+    // The provider picks what it echoes. A proxy or a broken endpoint that
+    // reflects the request into its error body would otherwise put the live
+    // link into the message the route logs, and the grant is still valid.
+    const { impl } = recordingFetch(
+      new Response(JSON.stringify({ name: LINK }), { status: 400 }),
+    );
+    const delivery = await armedResend(impl);
+
+    const err = await delivery.send("pm@tmeco.com", LINK).then(
+      () => null,
+      (e: Error) => e,
+    );
+
+    const published = `${err?.name} ${err?.message} ${err?.stack}`;
+    expect(published).toContain("400");
+    expect(published).not.toContain(LINK);
+    expect(published).not.toContain("sekrit-token");
+  });
+
+  it("still reports a provider error name that IS shaped like a label", async () => {
+    const { impl } = recordingFetch(
+      new Response(JSON.stringify({ name: "validation_error" }), {
+        status: 403,
+      }),
+    );
+    const delivery = await armedResend(impl);
+
+    await expect(delivery.send("pm@tmeco.com", LINK)).rejects.toThrow(
+      /403.*validation_error/,
+    );
+  });
+
+  it("does NOT carry a transport code or name that is not shaped like one", async () => {
+    for (const cause of [
+      { code: LINK },
+      { name: LINK },
+      { code: "sekrit-token" },
+    ]) {
+      const { impl } = recordingFetch(() =>
+        Promise.reject(Object.assign(new TypeError("fetch failed"), { cause })),
+      );
+      const delivery = await armedResend(impl);
+
+      const err = await delivery.send("pm@tmeco.com", LINK).then(
+        () => null,
+        (e: Error) => e,
+      );
+
+      const published = `${err?.name} ${err?.message} ${err?.stack}`;
+      expect(published).not.toContain(LINK);
+      expect(published).not.toContain("sekrit-token");
+    }
+  });
+});
+
+describe("the sender forms a person actually pastes", () => {
+  it.each([
+    "Texas Metal<noreply@replies.tmeco.com>",
+    "<noreply@replies.tmeco.com>",
+    "  noreply@replies.tmeco.com  ",
+  ])("arms on: %s", async (good) => {
+    // All three are what a mail client shows or what comes off the provider's
+    // dashboard. Refusing them leaves the flow disarmed with a message saying
+    // the value is not shaped like an address, which is not true of any.
+    process.env.PASSWORD_RESET_DELIVERY = "resend";
+    process.env.RESEND_API_KEY = KEY;
+    process.env.PASSWORD_RESET_FROM = good;
+
+    expect((await freshResolve())(fakeLog())).not.toBeNull();
+  });
+});
+
+describe("resetLinkBase refuses a base that cannot carry a link", () => {
+  it.each(["app.tmeco.com", "not a url", "/reset", "javascript:alert(1)"])(
+    "is null for %s",
+    (bad) => {
+      // The one variable in this flow that decides where a live single-use
+      // credential is sent. A value that is not an absolute http(s) address
+      // either mails the grant somewhere else or renders as plain text.
+      process.env.PASSWORD_RESET_LINK_BASE = bad;
+      expect(resetLinkBase()).toBeNull();
+    },
+  );
+
+  it.each(["https://app.tmeco.com", "http://localhost:5173"])(
+    "accepts %s",
+    (good) => {
+      process.env.PASSWORD_RESET_LINK_BASE = good;
+      expect(resetLinkBase()).toBe(good);
+    },
+  );
+});

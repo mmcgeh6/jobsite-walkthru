@@ -325,12 +325,19 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
           AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
         );
       } catch (err) {
-        // Logged WHOLE, and only here. `reset-delivery.ts` owes this catch an
-        // error that is safe to publish, which is the only reason the
-        // provider's status can be written out at all. Nothing else in this
-        // block may be logged that way, which is why this is its own catch
-        // rather than a branch in the one below.
-        req.log.error({ err }, "Password reset send failed");
+        // Two scalars, never the error object. `reset-delivery.ts` owes this
+        // catch a message that is safe to publish, which is the only reason
+        // the provider's status can be written out at all, but pino also
+        // copies an error's own enumerable properties, and a provider added
+        // later through an SDK carries the request it sent on them: the key in
+        // a header and a live link in the body.
+        req.log.error(
+          {
+            kind: err instanceof Error ? err.name : typeof err,
+            reason: err instanceof Error ? err.message : "",
+          },
+          "Password reset send failed",
+        );
       }
     }
   } catch (err) {
@@ -343,6 +350,18 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
     // binds the address that was typed in and the transaction binds the
     // grant's hash, so this takes the same scrubbing the redeem below does.
     req.log.error(safeResetFailure(err), "Password reset request failed");
+
+    // EXCEPT that the lookup runs before the 202, so "already gone" is not
+    // true of the likeliest failure here. Swallowed, this handler resolves
+    // having written nothing at all and the caller holds a socket until it
+    // gives up. The same answer a disarmed deployment gives, because a lookup
+    // that failed says nothing about whether the address has an account.
+    if (!res.headersSent) {
+      res.status(503).json({
+        error:
+          "Password reset is not available yet. Ask your administrator to reset it for you.",
+      });
+    }
   }
 });
 
