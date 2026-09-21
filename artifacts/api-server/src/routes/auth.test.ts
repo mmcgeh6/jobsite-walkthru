@@ -15,7 +15,6 @@ import path from "path";
 import {
   hashPassword,
   hashToken,
-  plantedCookiePaths,
   SESSION_COOKIE,
   SESSION_COOKIE_PARENT_DOMAIN,
 } from "../lib/auth";
@@ -477,6 +476,12 @@ describe("authenticated access", () => {
   });
 });
 
+// Session tokens are 43 base64url characters, and sign out filters by that
+// shape before hashing, so a test token has to look like one.
+const TOKEN_REAL = "r".repeat(43);
+const TOKEN_PLANTED = "p".repeat(43);
+const TOKEN_SAME = "s".repeat(43);
+
 describe("sign out with a planted second cookie", () => {
   const clears = (res: { headers: Record<string, unknown> }) =>
     (res.headers["set-cookie"] as unknown as string[]) ?? [];
@@ -497,46 +502,66 @@ describe("sign out with a planted second cookie", () => {
     // is the only way out: ending one leaves the other alive for its 30 day
     // TTL while the screen says signed out.
     const res = await logout(
-      `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`,
+      `${SESSION_COOKIE}=${TOKEN_PLANTED}; ${SESSION_COOKIE}=${TOKEN_REAL}`,
     );
 
     expect(res.status).toBe(204);
     expect(deleteStatements).toHaveLength(1);
     expect(deleteStatements[0]).toEqual([
-      hashToken("planted"),
-      hashToken("real"),
+      hashToken(TOKEN_PLANTED),
+      hashToken(TOKEN_REAL),
     ]);
   });
 
   it("costs ONE statement however many cookies the caller sends", async () => {
-    // This route takes no session, and a Cookie header holds thousands of
-    // values inside Node's 16KB limit, so a statement per value is an
-    // amplifier a bare curl aims at a pool of ten connections.
+    // This route takes no session, and Node's 16KB header ceiling still fits
+    // around three hundred token-shaped values, so a statement per value is
+    // an amplifier a bare curl aims at a pool of ten connections.
     const flood = Array.from(
-      { length: 500 },
-      (_v, i) => `${SESSION_COOKIE}=t${i}`,
+      { length: 300 },
+      (_v, i) => `${SESSION_COOKIE}=${`t${i}`.padEnd(43, "x")}`,
     ).join("; ");
 
     const res = await logout(flood);
 
     expect(res.status).toBe(204);
     expect(deleteStatements).toHaveLength(1);
-    expect(deleteStatements[0]).toHaveLength(500);
+    expect(deleteStatements[0]).toHaveLength(300);
+  });
+
+  it("does not hash a value that cannot be a session token", async () => {
+    // Every token in the table was minted as 43 base64url characters, so a
+    // value of any other shape cannot match a row and hashing it is work a
+    // caller gets to ask for at will.
+    const junk = Array.from(
+      { length: 500 },
+      (_v, i) => `${SESSION_COOKIE}=t${i}`,
+    ).join("; ");
+
+    const res = await logout(junk);
+
+    expect(res.status).toBe(204);
+    expect(deleteStatements).toEqual([]);
   });
 
   it("names a repeated token once", async () => {
-    await logout(`${SESSION_COOKIE}=same; ${SESSION_COOKIE}=same`);
+    await logout(
+      `${SESSION_COOKIE}=${TOKEN_SAME}; ${SESSION_COOKIE}=${TOKEN_SAME}`,
+    );
 
-    expect(deleteStatements[0]).toEqual([hashToken("same")]);
+    expect(deleteStatements[0]).toEqual([hashToken(TOKEN_SAME)]);
   });
 
   it("ends the session for the value requireAuth would have accepted", async () => {
     // requireAuth hashes the DECODED cookie value. Hashing the raw one here
-    // would answer 204 while the row it meant to delete lives on, and the
-    // current token alphabet is the only reason the two ever agree.
-    await logout(`${SESSION_COOKIE}=a%2Bb`);
+    // would answer 204 while the row it meant to delete lives on. %41 is an
+    // ordinary "A", which also puts the decode before the shape filter: the
+    // raw string is 45 characters and would be discarded unread.
+    const decoded = `A${"b".repeat(42)}`;
 
-    expect(deleteStatements[0]).toEqual([hashToken("a+b")]);
+    await logout(`${SESSION_COOKIE}=%41${"b".repeat(42)}`);
+
+    expect(deleteStatements[0]).toEqual([hashToken(decoded)]);
   });
 
   it("clears the host-only cookie and the plant at every path it could hold", async () => {
@@ -544,7 +569,7 @@ describe("sign out with a planted second cookie", () => {
     // removes a cookie whose path it names exactly. Naming just "/" leaves a
     // Path=/api plant in place, and with it a permanent 401 on every request.
     const res = await logout(
-      `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=real`,
+      `${SESSION_COOKIE}=${TOKEN_PLANTED}; ${SESSION_COOKIE}=${TOKEN_REAL}`,
     );
 
     const emitted = clears(res);
@@ -557,13 +582,25 @@ describe("sign out with a planted second cookie", () => {
       .filter((c) => c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`))
       .map(pathOf)
       .sort();
-    expect(cleared).toEqual([...plantedCookiePaths("/api/auth/logout")].sort());
+    // Written out rather than read back from the helper the route uses: an
+    // expectation derived from the code under test agrees with it however
+    // wrong it is.
+    expect(cleared).toEqual(
+      [
+        "/",
+        "/api",
+        "/api/",
+        "/api/auth",
+        "/api/auth/",
+        "/api/auth/logout",
+      ].sort(),
+    );
   });
 
   it("still ends one session for one cookie, and none for none", async () => {
-    const one = await logout(`${SESSION_COOKIE}=real`);
+    const one = await logout(`${SESSION_COOKIE}=${TOKEN_REAL}`);
     expect(one.status).toBe(204);
-    expect(deleteStatements).toEqual([[hashToken("real")]]);
+    expect(deleteStatements).toEqual([[hashToken(TOKEN_REAL)]]);
 
     deleteStatements.length = 0;
     const none = await logout();
@@ -589,18 +626,32 @@ describe("signing in removes a planted cookie", () => {
 
     expect(res.status).toBe(200);
     const emitted = (res.headers["set-cookie"] as unknown as string[]) ?? [];
-    expect(emitted).toHaveLength(
-      1 + plantedCookiePaths("/api/auth/login").length,
-    );
+    // One session cookie and one clear per path a plant could sit at under
+    // /api/auth/login, counted rather than sampled: a host-only clear added
+    // here would sign the person straight back out and a some() check cannot
+    // see an extra cookie.
+    expect(emitted).toHaveLength(7);
     expect(
       emitted.filter((c) => c.includes("HttpOnly") && !c.includes("Domain=")),
     ).toHaveLength(1);
     expect(
-      emitted.filter(
-        (c) =>
-          c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`) &&
-          c.includes(`${SESSION_COOKIE}=;`),
-      ),
-    ).toHaveLength(plantedCookiePaths("/api/auth/login").length);
+      emitted
+        .filter(
+          (c) =>
+            c.includes(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`) &&
+            c.includes(`${SESSION_COOKIE}=;`),
+        )
+        .map((c) => /Path=([^;]*)/.exec(c)?.[1] ?? "")
+        .sort(),
+    ).toEqual(
+      [
+        "/",
+        "/api",
+        "/api/",
+        "/api/auth",
+        "/api/auth/",
+        "/api/auth/login",
+      ].sort(),
+    );
   });
 });

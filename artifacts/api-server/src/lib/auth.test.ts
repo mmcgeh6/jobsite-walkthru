@@ -10,6 +10,7 @@ import {
   readCookieValues,
   decodeCookieValue,
   plantedCookiePaths,
+  SESSION_TOKEN_SHAPE,
   SESSION_COOKIE,
   SESSION_COOKIE_PARENT_DOMAIN,
 } from "./auth";
@@ -190,5 +191,88 @@ describe("plantedCookiePaths", () => {
       "/api/",
       "/api/jobs",
     ]);
+  });
+
+  it("names the trailing-slash form when the request itself carries one", () => {
+    // Express serves /api/auth/me/ as well as /api/auth/me, and the two are
+    // different cookie paths. Deriving from segments loses the trailing
+    // slash, and a plant sitting there survives the recovery.
+    expect(plantedCookiePaths("/api/auth/me/")).toEqual([
+      "/",
+      "/api",
+      "/api/",
+      "/api/auth",
+      "/api/auth/",
+      "/api/auth/me",
+      "/api/auth/me/",
+    ]);
+  });
+
+  it("keeps a doubled slash, which is its own path to a browser", () => {
+    expect(plantedCookiePaths("/api//jobs")).toEqual([
+      "/",
+      "/api",
+      "/api/",
+      "/api//",
+      "/api//jobs",
+    ]);
+  });
+
+  it("reaches the deepest route this API serves", () => {
+    // Written out rather than computed. The assertion and the code it checks
+    // must not share a derivation, or a truncation is invisible to both: the
+    // first version of this capped the list at twelve and silently stopped
+    // four paths short of the frame image routes.
+    expect(
+      plantedCookiePaths("/api/reports/12/findings/3/frames/1/thumbnail"),
+    ).toEqual([
+      "/",
+      "/api",
+      "/api/",
+      "/api/reports",
+      "/api/reports/",
+      "/api/reports/12",
+      "/api/reports/12/",
+      "/api/reports/12/findings",
+      "/api/reports/12/findings/",
+      "/api/reports/12/findings/3",
+      "/api/reports/12/findings/3/",
+      "/api/reports/12/findings/3/frames",
+      "/api/reports/12/findings/3/frames/",
+      "/api/reports/12/findings/3/frames/1",
+      "/api/reports/12/findings/3/frames/1/",
+      "/api/reports/12/findings/3/frames/1/thumbnail",
+    ]);
+  });
+
+  it("stays bounded for a path no route serves", () => {
+    // The /reports mount matches by prefix, so a caller picks the depth and
+    // an unbounded set would be an unbounded Set-Cookie header count.
+    const deep = `/api/reports/${Array.from({ length: 200 }, (_v, i) => i).join("/")}`;
+
+    const paths = plantedCookiePaths(deep);
+
+    expect(paths.length).toBeLessThanOrEqual(32);
+    expect(paths[0]).toBe("/");
+  });
+});
+
+describe("the session token shape", () => {
+  it("is what every minted token looks like", () => {
+    // Sign out filters by this before hashing, so a value that cannot be a
+    // token costs nothing. That is only sound while every token in the
+    // sessions table was minted here.
+    for (let i = 0; i < 100; i += 1) {
+      expect(newSessionToken()).toMatch(SESSION_TOKEN_SHAPE);
+    }
+  });
+
+  it("rejects what a caller can put in a Cookie header", () => {
+    expect(SESSION_TOKEN_SHAPE.test("")).toBe(false);
+    expect(SESSION_TOKEN_SHAPE.test("t1")).toBe(false);
+    expect(SESSION_TOKEN_SHAPE.test("a".repeat(42))).toBe(false);
+    expect(SESSION_TOKEN_SHAPE.test("a".repeat(44))).toBe(false);
+    expect(SESSION_TOKEN_SHAPE.test(`${"a".repeat(42)}+`)).toBe(false);
+    expect(SESSION_TOKEN_SHAPE.test(`${"a".repeat(42)}=`)).toBe(false);
   });
 });

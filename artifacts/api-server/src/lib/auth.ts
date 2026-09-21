@@ -93,13 +93,16 @@ export function sessionCookieOptions(): CookieOptions {
 }
 
 /**
- * How many cookie paths one response will clear. Deep enough for every route
- * this API serves (the deepest, `/api/reports/:reportId/dropbox-sync`, needs
- * eight) and bounded because the request path is the caller's to choose: the
+ * How many cookie paths one response will clear. The deepest route this API
+ * serves, `/api/reports/:reportId/findings/:findingId/frames/:frameIndex/thumbnail`,
+ * needs sixteen, so this is twice that and still a bounded response.
+ *
+ * It is capped at all because the request path is the caller's to choose: the
  * `/reports` mount matches by prefix, so a request can be as deep as it likes
- * and an unbounded path set would be an unbounded Set-Cookie header count.
+ * and the header count would follow it. A path past the cap is not a route
+ * this API serves.
  */
-const MAX_PLANTED_COOKIE_PATHS = 12;
+const MAX_PLANTED_COOKIE_PATHS = 32;
 
 /**
  * Every cookie path a session cookie carried on THIS request could have been
@@ -112,18 +115,28 @@ const MAX_PLANTED_COOKIE_PATHS = 12;
  * signing in again, and leaves the duplicate refusal answering 401 for ever.
  */
 export function plantedCookiePaths(requestPath: string): string[] {
-  const segments = requestPath.split("?")[0].split("/").filter(Boolean);
+  const path = requestPath.split("?")[0];
+  // Literal prefixes, never a split and rejoin. Rebuilding from segments
+  // normalises the path, and every normalisation is a cookie path that stays
+  // behind: `/api/auth/me/` is a route Express serves and a cookie path of
+  // its own, and so is the second slash in `/api//jobs`.
   const paths = ["/"];
-  let prefix = "";
-  segments.forEach((segment, index) => {
-    prefix += `/${segment}`;
-    paths.push(prefix);
-    // The last segment's trailing-slash form cannot have matched this request,
-    // so it is not a path a plant could be sitting at.
-    if (index < segments.length - 1) paths.push(`${prefix}/`);
-  });
-  return paths.slice(0, MAX_PLANTED_COOKIE_PATHS);
+  for (let i = 1; i < path.length; i += 1) {
+    if (path[i] === "/") {
+      paths.push(path.slice(0, i), path.slice(0, i + 1));
+    }
+  }
+  if (path.length > 1) paths.push(path);
+  return [...new Set(paths)].slice(0, MAX_PLANTED_COOKIE_PATHS);
 }
+
+/**
+ * What a session token looks like: `newSessionToken` is 32 random bytes as
+ * base64url, which is 43 characters and no padding. Every row in the sessions
+ * table was minted there, so a cookie value of any other shape cannot match
+ * one and is not worth hashing.
+ */
+export const SESSION_TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
 
 /**
  * Removes every session cookie a sibling host could have planted at the parent

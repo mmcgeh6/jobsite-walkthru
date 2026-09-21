@@ -2016,12 +2016,17 @@ caller's to choose. With the set cleared, the victim's next request carries
 one cookie again and works.
 
 Sign out ends every session the request presents, in ONE statement. It takes
-no session of its own and a Cookie header holds thousands of values, so a
-statement per cookie would let a bare request multiply itself against a pool
-of ten connections. The tokens are decoded before they are hashed, through
-the same `decodeCookieValue` the accept path uses: an accept path and a
-revoke path that disagree about what the arriving token IS produce a 204 over
-a session that is still alive.
+no session of its own and Node's 16KB header ceiling still fits around three
+hundred cookies, so a statement per cookie would let a bare request multiply
+itself against a pool of ten connections. Values that cannot be a token are
+dropped before anything is hashed, by shape: every row in `sessions` was
+minted by `newSessionToken`, which is 43 base64url characters.
+
+The tokens are decoded before they are hashed, through the same
+`decodeCookieValue` the accept path uses. An accept path and a revoke path
+that disagree about what the arriving token IS produce a 204 over a session
+that is still alive, and the current token alphabet is the only reason a raw
+and a decoded value ever coincide.
 
 Sign in emits the same domain-scoped clear beside the session cookie, and
 sign out ends a session for every token the request presented rather than the

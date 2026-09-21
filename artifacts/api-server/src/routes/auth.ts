@@ -18,6 +18,7 @@ import {
   clearPlantedSessionCookies,
   decodeCookieValue,
   readCookieValues,
+  SESSION_TOKEN_SHAPE,
   hashPassword,
 } from "../lib/auth";
 import {
@@ -172,11 +173,17 @@ router.post("/logout", async (req: Request, res: Response) => {
   // One statement, whatever arrives. This route takes no session and a Cookie
   // header holds thousands of values, so a statement per cookie would let a
   // bare request multiply itself against a pool of ten connections.
+  // Shaped like a token before it is hashed: a caller picks how many values
+  // a Cookie header carries, and anything that cannot match a row is work it
+  // asked for and nobody needed.
   const tokenHashes = [
     ...new Set(
       readCookieValues(req, SESSION_COOKIE)
         .map(decodeCookieValue)
-        .filter((token): token is string => token !== null)
+        .filter(
+          (token): token is string =>
+            token !== null && SESSION_TOKEN_SHAPE.test(token),
+        )
         .map(hashToken),
     ),
   ];
