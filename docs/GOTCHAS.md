@@ -1942,3 +1942,141 @@ and that used to reach the generic 500 with the body unread. The pair's
 placement around `upload.single` is load-bearing and the docblock says why.
 What the count can and cannot see, and the trigger it feeds, are in
 [ADR 0003](adr/0003-an-interrupted-upload-restarts-until-measured.md).
+
+<a id="the-origin-fence"></a>
+
+## The origin fence and the places a hostname lives
+
+**A state-changing request is refused unless its `Origin` is a host the app
+is served from**, and the allowlist is a committed constant in
+`artifacts/api-server/src/middlewares/require-known-origin.ts`. It is a
+constant rather than an environment variable so that merging arms it, where a
+variable would leave production open until somebody typed it into a dashboard.
+
+Four things follow. A new hostname for the front end touches more places than
+anyone remembers: the blueprint's `domains:`, this allowlist, the README
+production paragraph, the `Domain` row in
+[OPERATIONS.md](OPERATIONS.md), the pinned expectation in
+`scripts/src/render-domain-docs.test.ts`, and `PASSWORD_RESET_LINK_BASE` in
+the dashboard. Two gates check subsets of that:
+`render-domain-docs.test.ts` ties the blueprint to the README and the runbook,
+and `require-known-origin.test.ts` reads the allowlist back out of the
+blueprint. What neither can see is a domain attached in the Render dashboard
+WITHOUT a blueprint edit, which is how `app.tmeco.com` itself was attached and
+how the blueprint has never once synced. That path trips no test and produces
+exactly the live 403 on every write that these gates exist to prevent, so
+after attaching a domain, add it here by hand.
+
+`NODE_ENV=development` turns the fence off, and NODE_ENV UNSET leaves it
+armed, which is exactly what running the api package directly does: a local
+browser POST then answers a generic 403. The API logs one line at boot on
+both branches saying which one it is in.
+
+And a request carrying NEITHER `Origin` nor `Referer` is allowed,
+deliberately. A browser sends `Origin` on every state-changing request,
+same-site and cross-site alike, so no browser path arrives without one;
+refusing would only ever refuse a non-browser client, and would refuse the
+whole product if the hosting rewrite ever stopped forwarding the header. The
+first such request is logged once per process, and nothing reports the steady
+state after that, so a fence that never sees an `Origin` looks exactly like
+one that is working. The fence is mounted before the body parsers, so a
+refused request costs no 10MB buffer and no parse. It does NOT save the
+ingress: Node reads and discards the body of an unconsumed request when the
+response finishes, so the bytes still arrive.
+
+Reads are exempt. No GET creates, mutates or destroys a row on the caller's
+behalf; the writes a GET does reach (the PDF re-render's stamp, the derived
+media files, the expired-session sweep) are idempotent materialisations of
+something the caller is already entitled to. A GET that mutates on the
+caller's behalf must not be added while GET is exempt.
+
+<a id="two-session-cookies-are-refused"></a>
+
+## Two session cookies are refused, and only one scope is cleared
+
+**A request carrying two `sid` cookies is refused rather than quietly using
+the first one.** Only a sibling host under the parent domain can arrange that,
+and the Cookie header gives no way to tell the planted one from the real one.
+`readCookie` returns null for anything other than exactly one match, so absent
+and ambiguous answer the same; `readCookieValues` is what tells them apart.
+
+The recovery clears ONLY domain-scoped cookies, and the asymmetry is
+load-bearing. A `Set-Cookie` carrying `Domain` is a different cookie from a
+host-only one (RFC 6265 keys on name, domain and path), so that clear cannot
+touch the credential the person signed in with. Clearing the host-only cookie
+as well would delete the honest credential while a plant set on a narrower
+path survived, and the next request would authenticate the attacker as the
+sole cookie presented.
+
+It clears every PATH the plant could be sitting at, not just `/`, and that is
+the difference between a refusal and a brick. A cookie is keyed on its path
+too, so a plant at `Path=/api` is sent with every API request and is removed
+by nothing that names only `/`: signing in again does not help, and every
+request answers 401 for ever. `plantedCookiePaths` derives the set from the
+request path (the path itself, every ancestor, and every ancestor with a
+trailing slash, which are all different cookies to RFC 6265) as LITERAL
+prefixes, never a split and rejoin, because every normalisation is a cookie
+path left behind. With the set cleared, the victim's next request carries one
+cookie again and works.
+
+Two bounds on that set, and the caller is the reason for both: the `/reports`
+mount matches by prefix, so the request path can be as deep and as long as
+anyone likes. The count is capped at twice what the deepest route needs, and
+the total is capped in BYTES, because thirty-two clears of a five hundred
+character path overflow a stock client's 16KB header buffer and the response
+nobody can read would be the recovery itself. A path carrying `;` or `<` is
+skipped: both are legal in a URL and unencoded by browsers, and the cookie
+serialiser THROWS on either, which turned the 401 into a 500 that cleared
+nothing.
+
+Sign out ends every session the request presents, in ONE statement. It takes
+no session of its own and Node's 16KB header ceiling still fits around three
+hundred cookies, so a statement per cookie would let a bare request multiply
+itself against a pool of ten connections. Values that cannot be a token are
+dropped before anything is hashed, by shape: every row in `sessions` was
+minted by `newSessionToken`, which is 43 base64url characters.
+
+The tokens are decoded before they are hashed, through the same
+`decodeCookieValue` the accept path uses. An accept path and a revoke path
+that disagree about what the arriving token IS produce a 204 over a session
+that is still alive, and the current token alphabet is the only reason a raw
+and a decoded value ever coincide.
+
+Sign in emits the same domain-scoped clear beside the session cookie, and
+sign out ends a session for every token the request presented rather than the
+first: the requester already holds them all, so it grants nothing, and ending
+only one would leave the other alive for its 30 day TTL while the screen says
+signed out.
+
+<a id="the-migrate-script-bounds-lock-timeout"></a>
+
+## The migrate script bounds lock_timeout through the URL
+
+**The `migrate` script is not `drizzle-kit` any more, and the reason is the
+only lever this repository has over that connection.** It runs
+`lib/db/src/migrate.ts`, which puts `lock_timeout` on the URL, asks the server
+what it applied, and only then spawns drizzle-kit. Migration DDL needs
+`ACCESS EXCLUSIVE`, and a QUEUED `ACCESS EXCLUSIVE` blocks every later reader
+as well as every writer, so the risk is the WAIT rather than the DDL.
+
+**The URL is the channel because nothing else is.** drizzle-kit, given a
+`url`, does `new Pool({ connectionString: url, max: 1 })` and treats that
+string as opaque; `pg` copies every search param onto its config and sends
+`lock_timeout` in the startup packet, the same way it already sends
+`statement_timeout` for the runtime pool. Setting it in `render.yaml` would
+reach nothing, because that blueprint has never synced; setting it in the
+Render dashboard would be invisible here. Building it in `drizzle.config.ts`
+would work and would also change `generate` and `push`.
+
+Four things about it will bite. **`pg` sends
+`String(parseInt(value, 10))`**, so `5s` arrives as five MILLISECONDS and
+every migration fails instantly: the constant is integer milliseconds and
+`buildMigrateUrl` refuses anything else. **The readback reads `pg_settings`,
+never `SHOW`**, because Postgres renders a millisecond setting in the largest
+exact unit and `SHOW lock_timeout` answers `5s` for a setting of 5000.
+**`MIGRATE_LOCK_TIMEOUT_PREFLIGHT=off` is what keeps the local stack
+working**, since PGlite accepts the startup parameter and reports it back as
+`0`; it is loud when used and must never be set on a deployed environment.
+And **the bound is per lock ACQUISITION, not per deploy**: drizzle runs every
+pending migration in one transaction, so a migration taking several locks can
+wait that long several times over while holding what it already took.

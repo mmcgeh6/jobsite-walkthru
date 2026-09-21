@@ -44,3 +44,48 @@ describe("GET /api/healthz", () => {
     vi.restoreAllMocks();
   });
 });
+
+describe("the origin fence, where app.ts mounts it", () => {
+  // Behavioural rather than a source scan: each of these bodies is one the
+  // body parsers themselves refuse, so the status code says which middleware
+  // answered. A fence mounted after them never sees the request at all.
+  const FOREIGN = "https://evil.tmeco.com";
+
+  it("answers a foreign origin before express.json() reads the body", async () => {
+    const res = await request(app)
+      .post("/api/auth/login")
+      .set("Origin", FOREIGN)
+      .set("Content-Type", "application/json")
+      .send("{not json");
+
+    expect(res.status).toBe(403);
+  });
+
+  it("answers a foreign origin before express.urlencoded() reads the body", async () => {
+    // Over body-parser's 1000 parameter ceiling, which is a 413 from the
+    // parser. Proving the ordering against json alone would leave the second
+    // parser unmeasured.
+    const tooManyParams = Array.from(
+      { length: 1001 },
+      (_v, i) => `k${i}=v`,
+    ).join("&");
+
+    const res = await request(app)
+      .post("/api/auth/login")
+      .set("Origin", FOREIGN)
+      .set("Content-Type", "application/x-www-form-urlencoded")
+      .send(tooManyParams);
+
+    expect(res.status).toBe(403);
+  });
+
+  it("still parses a body normally for an allowed origin", async () => {
+    const res = await request(app)
+      .post("/api/auth/login")
+      .set("Origin", "https://app.tmeco.com")
+      .set("Content-Type", "application/json")
+      .send("{not json");
+
+    expect(res.status).toBe(400);
+  });
+});

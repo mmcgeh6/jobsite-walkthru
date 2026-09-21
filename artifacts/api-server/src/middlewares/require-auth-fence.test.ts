@@ -4,7 +4,12 @@ import request from "supertest";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { hashToken, SESSION_COOKIE } from "../lib/auth";
+import {
+  hashToken,
+  plantedCookiePaths,
+  SESSION_COOKIE,
+  SESSION_COOKIE_PARENT_DOMAIN,
+} from "../lib/auth";
 
 /**
  * The credential fence in requireAuth: a session is valid only under the
@@ -21,6 +26,10 @@ import { hashToken, SESSION_COOKIE } from "../lib/auth";
  */
 let joinResult: unknown[] = [];
 const deletedTokenHashes: string[] = [];
+// Counted so "the duplicate was refused before any lookup" is observable
+// rather than inferred from the status code, which a lookup that found
+// nothing would also produce.
+let selectCalls = 0;
 
 vi.mock("@workspace/db", () => {
   const chain: Record<string, unknown> = {};
@@ -42,7 +51,13 @@ vi.mock("@workspace/db", () => {
     },
   };
   return {
-    db: { select: () => c, delete: () => del },
+    db: {
+      select: () => {
+        selectCalls += 1;
+        return c;
+      },
+      delete: () => del,
+    },
     usersTable: {},
     sessionsTable: {},
   };
@@ -66,9 +81,24 @@ const OLD_HASH =
 
 function appWithProbe() {
   const app = express();
-  app.get("/probe", requireAuth, (req, res) => {
-    res.json({ userKeys: Object.keys(req.user ?? {}).sort(), user: req.user });
+  // pino-http supplies req.log in the real app; these drive the middleware
+  // directly, so the harness supplies it.
+  app.use((req, _res, next) => {
+    (req as unknown as { log: Record<string, () => void> }).log = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+    next();
   });
+  const probe = (req: express.Request, res: express.Response) => {
+    res.json({ userKeys: Object.keys(req.user ?? {}).sort(), user: req.user });
+  };
+  app.get("/probe", requireAuth, probe);
+  // A deeper mount, because the recovery a refusal emits is derived from the
+  // request path and a single-segment route cannot show that.
+  app.get("/api/deep/probe", requireAuth, probe);
+  app.get("/api/deep/probe;x", requireAuth, probe);
   return app;
 }
 
@@ -92,6 +122,7 @@ function get() {
 beforeEach(() => {
   joinResult = [];
   deletedTokenHashes.length = 0;
+  selectCalls = 0;
 });
 
 describe("the query the fence depends on", () => {
@@ -181,5 +212,105 @@ describe("requireAuth credential fence", () => {
 
     expect(res.body.userKeys).toEqual(["email", "id", "name"]);
     expect(JSON.stringify(res.body)).not.toContain(CURRENT_HASH);
+  });
+});
+
+describe("requireAuth reads the cookie the browser meant", () => {
+  it("decodes a percent-encoded token before hashing it", async () => {
+    // Sign out pins this on its side. Without it here, dropping the decode
+    // survives every test in this file, because the fixture token happens to
+    // contain nothing that needs encoding.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await request(appWithProbe())
+      .get("/probe")
+      .set("Cookie", `${SESSION_COOKIE}=%61${TOKEN.slice(1)}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.user).toMatchObject({ email: "pm@tmeco.com" });
+  });
+});
+
+describe("requireAuth with two session cookies", () => {
+  const both = () =>
+    request(appWithProbe())
+      .get("/probe")
+      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=${TOKEN}`);
+
+  it("refuses rather than quietly using the first one", async () => {
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await both();
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+    expect(selectCalls).toBe(0);
+  });
+
+  it("clears ONLY domain-scoped cookies, never the victim's own", async () => {
+    // A cookie set with Domain is a different cookie from a host-only one, so
+    // this clear cannot touch the credential the person signed in with. The
+    // reverse would be a gift: with a plant at a narrower Path, clearing the
+    // host-only cookie leaves the planted one as the sole survivor and the
+    // next request authenticates the attacker.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await both();
+
+    const setCookie = res.headers["set-cookie"] as unknown as string[];
+    for (const cookie of setCookie) {
+      expect(cookie).toContain(`${SESSION_COOKIE}=;`);
+      expect(cookie).toContain(`Domain=${SESSION_COOKIE_PARENT_DOMAIN}`);
+    }
+    expect(
+      setCookie.map((c) => /Path=([^;]*)/.exec(c)?.[1] ?? "").sort(),
+    ).toEqual([...plantedCookiePaths("/probe")].sort());
+  });
+
+  it("answers 401, not 500, when the path carries a character a cookie cannot", async () => {
+    // `;` is legal in a URL path, a browser sends it unencoded, and the
+    // cookie serialiser throws on it. The throw lands inside requireAuth's
+    // try, so the refusal became a generic 500 that cleared nothing and
+    // filed an error report, from one line of curl with no session.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await request(appWithProbe())
+      .get("/api/deep/probe;x")
+      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=${TOKEN}`);
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+
+  it("names every path the plant could hold, so the refusal is recoverable", async () => {
+    // Path=/ alone is not a recovery. A plant at Path=/api is sent with every
+    // request under /api and is cleared by nothing, so the victim's every
+    // request answers 401 for ever and re-authenticating does not help.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+
+    const res = await request(appWithProbe())
+      .get("/api/deep/probe")
+      .set("Cookie", `${SESSION_COOKIE}=planted; ${SESSION_COOKIE}=${TOKEN}`);
+
+    const paths = (res.headers["set-cookie"] as unknown as string[]).map(
+      (c) => /Path=([^;]*)/.exec(c)?.[1] ?? "",
+    );
+    expect(paths.sort()).toEqual(
+      [...plantedCookiePaths("/api/deep/probe")].sort(),
+    );
+  });
+
+  it("leaves the victim signed in once the planted cookie is gone", async () => {
+    // The recovery, as a sequence: refuse, clear the plant, and the person's
+    // own session still works on the very next request.
+    joinResult = [sessionRow(hashToken(CURRENT_HASH))];
+    const refused = await both();
+    expect(refused.status).toBe(401);
+
+    const after = await get();
+
+    expect(after.status).toBe(200);
+    expect(after.body.user).toMatchObject({ email: "pm@tmeco.com" });
+    expect(deletedTokenHashes).toEqual([]);
   });
 });

@@ -6,7 +6,7 @@ import {
   sessionsTable,
   passwordResetTokensTable,
 } from "@workspace/db";
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import {
   SESSION_COOKIE,
   SESSION_TTL_MS,
@@ -15,7 +15,10 @@ import {
   newSessionToken,
   hashToken,
   sessionCookieOptions,
-  readCookie,
+  clearPlantedSessionCookies,
+  decodeCookieValue,
+  readCookieValues,
+  SESSION_TOKEN_SHAPE,
   hashPassword,
 } from "../lib/auth";
 import {
@@ -149,6 +152,11 @@ router.post("/login", async (req: Request, res: Response) => {
     });
 
     res.cookie(SESSION_COOKIE, token, sessionCookieOptions());
+    // Signing in is the one moment the person is definitely who they say they
+    // are, so it is where a cookie a sibling host planted at the parent domain
+    // gets dropped. Emitted after the session cookie: different cookies, not
+    // an overwrite.
+    clearPlantedSessionCookies(req, res);
     res.json({ user: { id: user.id, email: user.email, name: user.name } });
   } catch (err) {
     req.log.error({ err }, "Login failed");
@@ -156,16 +164,37 @@ router.post("/login", async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/auth/logout — idempotent: clears whatever session cookie is present.
+// POST /api/auth/logout — idempotent: ends every session the request presents.
 router.post("/logout", async (req: Request, res: Response) => {
-  const token = readCookie(req, SESSION_COOKIE);
+  // Every presented token, not the first: with a planted second cookie,
+  // ending one leaves the other alive for its 30 day TTL while the screen
+  // says signed out. The requester already holds both, so this grants nothing.
+  //
+  // One statement, whatever arrives. This route takes no session and a Cookie
+  // header holds thousands of values, so a statement per cookie would let a
+  // bare request multiply itself against a pool of ten connections.
+  // Shaped like a token before it is hashed: a caller picks how many values
+  // a Cookie header carries, and anything that cannot match a row is work it
+  // asked for and nobody needed.
+  const tokenHashes = [
+    ...new Set(
+      readCookieValues(req, SESSION_COOKIE)
+        .map(decodeCookieValue)
+        .filter(
+          (token): token is string =>
+            token !== null && SESSION_TOKEN_SHAPE.test(token),
+        )
+        .map(hashToken),
+    ),
+  ];
   try {
-    if (token) {
+    if (tokenHashes.length > 0) {
       await db
         .delete(sessionsTable)
-        .where(eq(sessionsTable.tokenHash, hashToken(token)));
+        .where(inArray(sessionsTable.tokenHash, tokenHashes));
     }
     res.clearCookie(SESSION_COOKIE, { path: "/" });
+    clearPlantedSessionCookies(req, res);
     res.status(204).end();
   } catch (err) {
     req.log.error({ err }, "Logout failed");
