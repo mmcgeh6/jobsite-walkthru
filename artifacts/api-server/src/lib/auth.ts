@@ -96,6 +96,17 @@ export function sessionCookieOptions(): CookieOptions {
 }
 
 /**
+ * Attributes for clearing the session cookie. A browser applies a deletion
+ * only when it repeats the attributes the cookie was set with, and for a
+ * `__Host-` name that includes Secure: a bare clear is a Set-Cookie the
+ * browser drops, and the dead cookie keeps travelling until it expires.
+ */
+export function sessionCookieClearOptions(): CookieOptions {
+  const { maxAge: _ttl, ...attributes } = sessionCookieOptions();
+  return attributes;
+}
+
+/**
  * What a session token looks like: `newSessionToken` is 32 random bytes as
  * base64url, which is 43 characters and no padding. Every row in the sessions
  * table was minted there, so a cookie value of any other shape cannot match

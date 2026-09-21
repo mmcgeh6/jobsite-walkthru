@@ -559,16 +559,20 @@ describe("sign out with a second session cookie", () => {
     expect(deleteStatements[0]).toEqual([hashToken(decoded)]);
   });
 
-  it("clears the session cookie at the path it was set, and nothing else", async () => {
-    // Cleared at /api it leaves the browser holding a session cookie at /
-    // after sign out.
+  it("clears the session cookie with the attributes it was set with", async () => {
+    // A browser applies a deletion only when it repeats the cookie's
+    // attributes, and a __Host- name needs Secure among them: a bare clear is
+    // dropped and the dead cookie keeps travelling until it expires.
     const res = await logout(`${SESSION_COOKIE}=${TOKEN_REAL}`);
 
     const emitted = clears(res);
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toContain(`${SESSION_COOKIE}=;`);
     expect(pathOf(emitted[0])).toBe("/");
+    expect(emitted[0]).toContain("Secure");
+    expect(emitted[0]).toContain("HttpOnly");
     expect(emitted[0]).not.toContain("Domain=");
+    expect(emitted[0]).not.toContain("Max-Age=");
   });
 
   it("still ends one session for one cookie, and none for none", async () => {

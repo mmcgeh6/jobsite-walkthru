@@ -15,6 +15,7 @@ import {
   newSessionToken,
   hashToken,
   sessionCookieOptions,
+  sessionCookieClearOptions,
   decodeCookieValue,
   readCookieValues,
   SESSION_TOKEN_SHAPE,
@@ -187,7 +188,7 @@ router.post("/logout", async (req: Request, res: Response) => {
         .delete(sessionsTable)
         .where(inArray(sessionsTable.tokenHash, tokenHashes));
     }
-    res.clearCookie(SESSION_COOKIE, { path: "/" });
+    res.clearCookie(SESSION_COOKIE, sessionCookieClearOptions());
     res.status(204).end();
   } catch (err) {
     req.log.error({ err }, "Logout failed");

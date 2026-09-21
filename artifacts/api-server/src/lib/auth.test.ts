@@ -6,6 +6,7 @@ import {
   newSessionToken,
   hashToken,
   sessionCookieOptions,
+  sessionCookieClearOptions,
   readCookie,
   readCookieValues,
   decodeCookieValue,
@@ -61,6 +62,12 @@ describe("sessionCookieOptions", () => {
     expect(opts.secure).toBe(true);
     expect(opts.path).toBe("/");
     expect(opts).not.toHaveProperty("domain");
+  });
+
+  it("clears with the same attributes, minus the lifetime", () => {
+    const { maxAge: _ttl, ...set } = sessionCookieOptions();
+    expect(sessionCookieClearOptions()).toEqual(set);
+    expect(sessionCookieClearOptions()).not.toHaveProperty("maxAge");
   });
 });
 
