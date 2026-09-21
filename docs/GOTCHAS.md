@@ -1943,6 +1943,8 @@ placement around `upload.single` is load-bearing and the docblock says why.
 What the count can and cannot see, and the trigger it feeds, are in
 [ADR 0003](adr/0003-an-interrupted-upload-restarts-until-measured.md).
 
+<a id="the-origin-fence"></a>
+
 ## The origin fence and the places a hostname lives
 
 **A state-changing request is refused unless its `Origin` is a host the app
@@ -1987,6 +1989,8 @@ behalf; the writes a GET does reach (the PDF re-render's stamp, the derived
 media files, the expired-session sweep) are idempotent materialisations of
 something the caller is already entitled to. A GET that mutates on the
 caller's behalf must not be added while GET is exempt.
+
+<a id="two-session-cookies-are-refused"></a>
 
 ## Two session cookies are refused, and only one scope is cleared
 
@@ -2043,6 +2047,8 @@ sign out ends a session for every token the request presented rather than the
 first: the requester already holds them all, so it grants nothing, and ending
 only one would leave the other alive for its 30 day TTL while the screen says
 signed out.
+
+<a id="the-migrate-script-bounds-lock-timeout"></a>
 
 ## The migrate script bounds lock_timeout through the URL
 
