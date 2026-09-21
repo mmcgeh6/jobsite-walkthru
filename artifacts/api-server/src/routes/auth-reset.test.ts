@@ -31,7 +31,12 @@ const logged: unknown[] = [];
 function asWritten(entries: unknown[]): string {
   return JSON.stringify(entries, (_key, value) =>
     value instanceof Error
-      ? { name: value.name, message: value.message, cause: value.cause }
+      ? {
+          name: value.name,
+          message: value.message,
+          stack: value.stack,
+          cause: value.cause,
+        }
       : value,
   );
 }
@@ -40,12 +45,23 @@ let redeemedRows: { userId: number }[] = [];
 let accountRows: { id: number }[] = [];
 let updateCalls = 0;
 let deliveryHangs = false;
+let deliveryRejects = false;
 let throwWithParams = false;
 const deletedSessionUserIds: number[] = [];
 // Ordered, because the grant clear must happen BEFORE the new grant is written.
 const grantOps: string[] = [];
+// The grant's own values, because the expiry the row is given is what decides
+// whether a delivered link works at all, and nothing could see it before.
+const grantValues: { expiresAt?: Date }[] = [];
+let grantInsertThrowsWithParams = false;
+let lookupThrows = false;
 
-vi.mock("../lib/reset-delivery", () => ({
+vi.mock("../lib/reset-delivery", async (importOriginal) => ({
+  // The grant's lifetime comes from the real module: a value invented here would
+  // let the expiry the row is given and the expiry the message states drift.
+  RESET_TOKEN_TTL_MS: (
+    await importOriginal<typeof import("../lib/reset-delivery")>()
+  ).RESET_TOKEN_TTL_MS,
   resolveResetDelivery: () =>
     process.env.PASSWORD_RESET_DELIVERY
       ? {
@@ -53,6 +69,11 @@ vi.mock("../lib/reset-delivery", () => ({
           send: async (to: string, link: string) => {
             sent.push({ to, link });
             if (deliveryHangs) await new Promise(() => {});
+            if (deliveryRejects) {
+              throw new Error(
+                "Resend refused the password reset email: 403 (validation_error)",
+              );
+            }
           },
         }
       : null,
@@ -66,12 +87,21 @@ vi.mock("@workspace/db", () => {
     from: () => select,
     where: () => select,
     limit: () => select,
-    then: (resolve: (v: unknown) => void) =>
-      resolve(knownEmails.length > 0 ? [{ id: 1 }] : []),
+    then: (resolve: (v: unknown) => void, reject: (e: unknown) => void) => {
+      if (lookupThrows) {
+        const e = new Error(
+          "Failed query: select id from users where email = $1\nparams: pm@tmeco.com",
+        );
+        e.name = "DrizzleQueryError";
+        return reject(e);
+      }
+      return resolve(knownEmails.length > 0 ? [{ id: 1 }] : []);
+    },
   };
   const insert = {
-    values: async () => {
+    values: async (v: { expiresAt?: Date }) => {
       grantOps.push("insert");
+      grantValues.push(v);
     },
   };
   // Two updates run in the reset transaction and they must be told apart, or a
@@ -115,8 +145,19 @@ vi.mock("@workspace/db", () => {
       },
     }),
     insert: () => ({
-      values: async () => {
+      values: async (v: { expiresAt?: Date }) => {
         grantOps.push("insert");
+        grantValues.push(v);
+        if (grantInsertThrowsWithParams) {
+          // Shaped like this ORM's own query error: the bound parameters, the
+          // grant's hash included, are inside the MESSAGE.
+          const e = new Error(
+            "Failed query: insert into password_reset_tokens\nparams: 9f2c1b, 1, refused@tmeco.com",
+          );
+          e.name = "DrizzleQueryError";
+          (e as Error & { cause?: unknown }).cause = { code: "23505" };
+          throw e;
+        }
       },
     }),
   };
@@ -158,6 +199,7 @@ vi.mock("../lib/auth", async (importOriginal) => {
   };
 });
 
+const { RESET_TOKEN_TTL_MS } = await import("../lib/reset-delivery");
 const authRouter = (await import("./auth")).default;
 
 function app() {
@@ -185,10 +227,14 @@ beforeEach(() => {
   deletedSessionUserIds.length = 0;
   knownEmails = [];
   grantOps.length = 0;
+  grantValues.length = 0;
+  grantInsertThrowsWithParams = false;
+  lookupThrows = false;
   redeemedRows = [];
   accountRows = [{ id: 1 }];
   updateCalls = 0;
   deliveryHangs = false;
+  deliveryRejects = false;
   throwWithParams = false;
   hashSpy.mockClear();
   logged.length = 0;
@@ -327,6 +373,105 @@ describe("POST /api/auth/forgot-password, armed", () => {
       .send({ email: "pm@tmeco.com" });
 
     expect(res.status).toBe(202);
+  });
+
+  it("records a send that FAILED and answers the requester identically", async () => {
+    // The provider is the first thing in this flow that can fail after the
+    // response has gone. Two things have to hold at once: the requester cannot
+    // be told, because "your link failed to send" says the address has an
+    // account, and the failure cannot be lost either, because nothing else in
+    // the product would ever report it.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const ok = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "delivered@tmeco.com" });
+
+    sent.length = 0;
+    logged.length = 0;
+    deliveryRejects = true;
+    const failed = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "refused@tmeco.com" });
+
+    expect(failed.status).toBe(ok.status);
+    expect(failed.body).toEqual(ok.body);
+    expect(sent).toHaveLength(1);
+
+    await vi.waitFor(() => expect(logged.length).toBeGreaterThan(0));
+    const written = asWritten(logged);
+    expect(written).toContain("403");
+    // The line the route writes is the error whole, so the link that was in
+    // the request the provider refused must not be reachable from it.
+    const token = sent[0].link.split("token=")[1];
+    expect(token.length).toBeGreaterThan(20);
+    expect(written).not.toContain(token);
+    expect(written).not.toContain("/reset-password?token=");
+  });
+
+  it("gives the grant the lifetime the message states", async () => {
+    // The TTL crosses a module boundary now, and an unresolved import here is
+    // silent: `Date.now() + undefined` is an Invalid Date, every link is dead
+    // on arrival, and nothing else in this file would notice.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const before = Date.now();
+
+    await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "lifetime@tmeco.com" });
+
+    await vi.waitFor(() => expect(grantValues).toHaveLength(1));
+    const expiresAt = grantValues[0].expiresAt;
+    expect(expiresAt).toBeInstanceOf(Date);
+    expect(Number.isNaN(expiresAt!.getTime())).toBe(false);
+    expect(expiresAt!.getTime()).toBeGreaterThanOrEqual(
+      before + RESET_TOKEN_TTL_MS,
+    );
+    expect(expiresAt!.getTime()).toBeLessThan(
+      Date.now() + RESET_TOKEN_TTL_MS + 5_000,
+    );
+  });
+
+  it("does NOT write the query's bound parameters when the grant write fails", async () => {
+    // The other error source in this block. Arming delivery is what makes it
+    // reachable in production at all, and this ORM puts every bound parameter
+    // into the message of the error it throws.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    grantInsertThrowsWithParams = true;
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "refused@tmeco.com" });
+
+    expect(res.status).toBe(202);
+    await vi.waitFor(() => expect(logged.length).toBeGreaterThan(0));
+    const written = asWritten(logged);
+    expect(written).toContain("DrizzleQueryError");
+    expect(written).not.toContain("params:");
+    expect(written).not.toContain("refused@tmeco.com");
+    expect(written).not.toContain("9f2c1b");
+  });
+
+  it("ANSWERS when the account lookup itself fails", async () => {
+    // The lookup is the one statement in the block that runs BEFORE the 202,
+    // so a database blip there is the case where the response has not gone.
+    // Swallowed, the handler resolves having written nothing and the caller
+    // waits on a socket that will never answer.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    lookupThrows = true;
+
+    // Its own address: the throttle is module state and every other test in
+    // this file spends attempts on the shared one.
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "lookup-fails@tmeco.com" });
+
+    expect(res.status).toBe(503);
+    expect(JSON.stringify(res.body)).not.toContain("params:");
+    expect(asWritten(logged)).not.toContain("params:");
   });
 
   it("rejects a malformed address before doing any work", async () => {

@@ -18,7 +18,11 @@ import {
   readCookie,
   hashPassword,
 } from "../lib/auth";
-import { resolveResetDelivery, resetLinkBase } from "../lib/reset-delivery";
+import {
+  resolveResetDelivery,
+  resetLinkBase,
+  RESET_TOKEN_TTL_MS,
+} from "../lib/reset-delivery";
 import { requireAuth } from "../middlewares/require-auth";
 
 const router = Router();
@@ -182,9 +186,6 @@ router.get("/me", requireAuth, (req: Request, res: Response) => {
 // unknown ones, so neither the armed nor the disarmed state can be used to
 // find out who has an account.
 
-// An hour is long enough for somebody to walk back to a signal and short
-// enough that a link left in an inbox stops working the same day.
-const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 // The delivery seam takes a deadline and, until this, nothing passed one, which
 // is worse than not having the parameter: it reads as done. The request has
 // already been answered by the time a send starts, so this bounds a background
@@ -317,17 +318,50 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
           expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
         });
       });
-      await delivery.send(
-        email,
-        `${base}/reset-password?token=${token}`,
-        AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
-      );
+      try {
+        await delivery.send(
+          email,
+          `${base}/reset-password?token=${token}`,
+          AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
+        );
+      } catch (err) {
+        // Two scalars, never the error object. `reset-delivery.ts` owes this
+        // catch a message that is safe to publish, which is the only reason
+        // the provider's status can be written out at all, but pino also
+        // copies an error's own enumerable properties, and a provider added
+        // later through an SDK carries the request it sent on them: the key in
+        // a header and a live link in the body.
+        req.log.error(
+          {
+            kind: err instanceof Error ? err.name : typeof err,
+            reason: err instanceof Error ? err.message : "",
+          },
+          "Password reset send failed",
+        );
+      }
     }
   } catch (err) {
     // The response has already gone, so this can only be recorded. A send
     // failure must not reach the caller anyway: telling somebody their link
     // failed to send tells them the address has an account.
-    req.log.error({ err }, "Password reset request failed");
+    //
+    // Everything reaching HERE is a database failure, and drizzle renders
+    // bound parameters into the message of the error it throws. The select
+    // binds the address that was typed in and the transaction binds the
+    // grant's hash, so this takes the same scrubbing the redeem below does.
+    req.log.error(safeResetFailure(err), "Password reset request failed");
+
+    // EXCEPT that the lookup runs before the 202, so "already gone" is not
+    // true of the likeliest failure here. Swallowed, this handler resolves
+    // having written nothing at all and the caller holds a socket until it
+    // gives up. The same answer a disarmed deployment gives, because a lookup
+    // that failed says nothing about whether the address has an account.
+    if (!res.headersSent) {
+      res.status(503).json({
+        error:
+          "Password reset is not available yet. Ask your administrator to reset it for you.",
+      });
+    }
   }
 });
 

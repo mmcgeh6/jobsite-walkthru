@@ -134,15 +134,39 @@ change and a deploy), then the seed run creates the account.
   handing the password over; both files are gitignored and dockerignored.
 - **Self-service reset is shipped disarmed.** The forgot-password page
   (linked from sign-in) answers that reset is not available yet, for every
-  address, because
-  `artifacts/api-server/src/lib/reset-delivery.ts` has only a `log` delivery
-  mode and refuses it unless `NODE_ENV` is exactly `development`. Arming it
-  needs a real email provider added as a new branch in that file, plus
-  `PASSWORD_RESET_DELIVERY` naming it and `PASSWORD_RESET_LINK_BASE` set to
-  `https://app.tmeco.com` (`.env.example`). The app answers on two hostnames,
-  so that variable is what decides which one a reset link sends a person to.
-  The boot log states which state the
-  deployment is in (`artifacts/api-server/src/index.ts`).
+  address, and it answers that identically for an address with an account and
+  one without, so a disarmed deployment cannot be used to find out who has an
+  account. `artifacts/api-server/src/lib/reset-delivery.ts` decides this, and
+  it now has two delivery modes. `log` writes the link to the log and is
+  refused unless `NODE_ENV` is exactly `development`, so it can never arm a
+  deployed environment. `resend` sends the message.
+- **Arming it** needs four variables on the API service, none of which are set:
+  `PASSWORD_RESET_DELIVERY=resend`, `RESEND_API_KEY`, `PASSWORD_RESET_FROM`
+  (an address on the domain verified with Resend, bare or as `Name <address>`)
+  and `PASSWORD_RESET_LINK_BASE=https://app.tmeco.com`. The app answers on two
+  hostnames, so that last one is what decides which one a reset link sends a
+  person to, and it is refused unless it is an absolute `https` address with no
+  credentials, query or fragment. Any of them missing keeps the flow disarmed, and the boot log
+  states which state the deployment is in. A missing key, or a sender that is
+  not shaped like an address, says why there once and not again; a link base
+  that is simply wrong says nothing at any point, which is why it is worth
+  reading against the hostname the PMs use. All four are
+  declared in `render.yaml` as `sync: false`, so a blueprint apply prompts for
+  them; the blueprint has never synced, so today they are set in the Render
+  dashboard and the service is restarted.
+- **Prove it armed by sending one message, not by reading the boot log.** The
+  boot line reports only that the variables parsed. Resend refuses a sender on
+  a domain it has not verified with a 403 at send time, and nothing before the
+  first real request can tell you: the requester still sees the same answer,
+  and the only record is one API log line naming the status. So after arming,
+  request a reset for an address with an account, open the link from the
+  inbox, set a password, and sign in with it. If nothing arrives, read the API
+  log for `Resend refused the password reset email` and the status beside it,
+  and check the domain's verification in the Resend dashboard. The boot log
+  states which state the deployment is in
+  (`artifacts/api-server/src/index.ts`).
+- **The link works once and expires 60 minutes after it is issued**, and the
+  message says so. Asking again invalidates the previous link.
 
 ## Monitoring
 

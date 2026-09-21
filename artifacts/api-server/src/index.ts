@@ -54,6 +54,12 @@ const server = startServer(app, port, (err) => {
   {
     const delivery = resolveResetDelivery(logger);
     const base = resetLinkBase();
+    // A base that was REFUSED and one that was never set both resolve to null,
+    // and the runbook sends whoever is wondering why no link arrived to this
+    // line. Reporting a typo as an omission sends them after the wrong thing.
+    const baseState = process.env["PASSWORD_RESET_LINK_BASE"]
+      ? "set but refused, it is not an absolute https address"
+      : "unset";
     if (delivery && base) {
       logger.info(
         { delivery: delivery.describe, base },
@@ -63,7 +69,7 @@ const server = startServer(app, port, (err) => {
       logger.info(
         {
           delivery: delivery ? delivery.describe : "none",
-          base: base ?? "unset",
+          base: base ?? baseState,
         },
         "Password reset is DISARMED, the route will refuse every address",
       );
