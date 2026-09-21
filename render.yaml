@@ -195,7 +195,8 @@ services:
         #
         # `resend` is the only value that arms anything here. It needs both
         # RESEND_API_KEY and PASSWORD_RESET_FROM below, and PASSWORD_RESET_LINK_BASE;
-        # any of them missing keeps the flow disarmed and says so once at boot.
+        # a missing key or sender keeps the flow disarmed and says so once, at
+        # boot, rather than once per request.
         # `log` writes the link to the log and is refused unless NODE_ENV is
         # explicitly `development`, so it can never arm here.
         #

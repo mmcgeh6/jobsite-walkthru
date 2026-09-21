@@ -1,4 +1,5 @@
 import type { Logger } from "pino";
+import { z } from "zod";
 
 /**
  * How a password reset link reaches the person who asked for it.
@@ -74,7 +75,7 @@ const RESEND_SEND_URL = "https://api.resend.com/emails";
  */
 const RESEND_ERROR_BODY_LIMIT = 2_000;
 
-const SENDER_ADDRESS = /^[^\s<>@,]+@[^\s<>@,]+$/;
+const SENDER_ADDRESS = z.string().email();
 
 /**
  * Whether a configured sender is SHAPED like something an email can leave from.
@@ -83,20 +84,17 @@ const SENDER_ADDRESS = /^[^\s<>@,]+@[^\s<>@,]+$/;
  * with the provider is the provider's answer to give, at send time, and it is
  * the client's domain rather than ours: a check here that knew the expected
  * domain would turn the client changing it into a code change.
+ *
+ * The address half is zod's, which is what the route already asks the same
+ * question with on the requester's address. Hand-rolling it here would let the
+ * sender we accept and the requester we accept drift apart one file apart.
+ * Only the display-name form is ours, because an address is all zod judges.
  */
 function isDeliverableSender(raw: string): boolean {
   const value = raw.trim();
   if (!value) return false;
   const named = /^(.+?)\s+<([^<>]*)>$/.exec(value);
-  const address = named ? named[2] : value;
-  if (!SENDER_ADDRESS.test(address)) return false;
-  const domain = address.slice(address.indexOf("@") + 1);
-  return (
-    domain.includes(".") &&
-    !domain.startsWith(".") &&
-    !domain.endsWith(".") &&
-    !domain.includes("..")
-  );
+  return SENDER_ADDRESS.safeParse(named ? named[2] : value).success;
 }
 
 async function readBoundedText(res: Response, limit: number): Promise<string> {
@@ -109,7 +107,12 @@ async function readBoundedText(res: Response, limit: number): Promise<string> {
     while (text.length < limit) {
       const { done, value } = await reader.read();
       if (done) break;
-      text += decoder.decode(value, { stream: true });
+      // Trimmed BEFORE it is appended. Testing the length afterwards bounds
+      // the loop and not the allocation: the peak would be the limit plus one
+      // whole chunk, and how big a chunk is belongs to whatever answered.
+      text += decoder
+        .decode(value, { stream: true })
+        .slice(0, limit - text.length);
     }
   } catch {
     // A body that stops mid-read still leaves the status worth reporting.
@@ -173,6 +176,12 @@ function resetMessage(link: string): string {
  * the status and the provider's error NAME, with no cause, no response and no
  * link: the request it describes carries the key in a header and a live reset
  * link in its body.
+ *
+ * NOTHING RETRIES. A refusal is terminal however transient it was, so a 429 or
+ * a 503 is one lost message, and the person sees the same answer either way.
+ * That is the shape the flow already had: the response has gone by the time a
+ * send starts, and the grant it would have carried is invalidated by asking
+ * again.
  */
 function resendDelivery(
   key: string,
@@ -202,7 +211,13 @@ function resendDelivery(
         throw new Error(describeTransportFailure(err));
       }
 
-      if (res.ok) return;
+      if (res.ok) {
+        // Drained, not dropped. An unconsumed body holds its connection until
+        // the response is collected, and `dropbox-client.ts` drains every
+        // success path here for that reason.
+        await readBoundedText(res, RESEND_ERROR_BODY_LIMIT);
+        return;
+      }
 
       // The status first and unconditionally, the provider's word for it
       // second. Reaching for the parsed body before the status is recorded is
@@ -226,12 +241,18 @@ function resendDelivery(
 }
 
 /**
- * Said once per process rather than once per request.
+ * Said once per process rather than once per request, for THIS branch.
  *
  * The resolver runs on every forgot-password attempt, before the throttle, so
  * an unlatched refusal writes a line per attempt. The first call is the boot
  * probe in `index.ts`, which is where somebody asking why no link arrived will
  * read it.
+ *
+ * The two refusals above are deliberately left unlatched. Both are reachable
+ * only from a machine somebody is working on: `log` mode is refused outside
+ * development, and an unknown mode is a typo being iterated on. Going quiet
+ * after the first line is what a deployment wants and the opposite of what a
+ * developer changing the variable between requests wants.
  */
 let resendRefusalSaid = false;
 

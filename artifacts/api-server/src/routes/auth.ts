@@ -318,17 +318,31 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
           expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
         });
       });
-      await delivery.send(
-        email,
-        `${base}/reset-password?token=${token}`,
-        AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
-      );
+      try {
+        await delivery.send(
+          email,
+          `${base}/reset-password?token=${token}`,
+          AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
+        );
+      } catch (err) {
+        // Logged WHOLE, and only here. `reset-delivery.ts` owes this catch an
+        // error that is safe to publish, which is the only reason the
+        // provider's status can be written out at all. Nothing else in this
+        // block may be logged that way, which is why this is its own catch
+        // rather than a branch in the one below.
+        req.log.error({ err }, "Password reset send failed");
+      }
     }
   } catch (err) {
     // The response has already gone, so this can only be recorded. A send
     // failure must not reach the caller anyway: telling somebody their link
     // failed to send tells them the address has an account.
-    req.log.error({ err }, "Password reset request failed");
+    //
+    // Everything reaching HERE is a database failure, and drizzle renders
+    // bound parameters into the message of the error it throws. The select
+    // binds the address that was typed in and the transaction binds the
+    // grant's hash, so this takes the same scrubbing the redeem below does.
+    req.log.error(safeResetFailure(err), "Password reset request failed");
   }
 });
 

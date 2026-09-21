@@ -390,3 +390,143 @@ describe("the resend delivery's send", () => {
     expect(tlsErr?.message).not.toBe(dnsErr?.message);
   });
 });
+
+describe("the sender shapes that decide whether resend arms", () => {
+  it.each([
+    "noreply@.com",
+    "noreply@tmeco.com.",
+    "noreply@tmeco..com",
+    "Texas Metal <noreply@tmeco..com>",
+  ])("stays disarmed for a malformed domain: %s", async (bad) => {
+    // One fixture per rule. A domain that is empty, that ends in a dot or that
+    // carries an empty label is refused by the provider at send time, which is
+    // after the person has already been told a link is on its way.
+    process.env.PASSWORD_RESET_DELIVERY = "resend";
+    process.env.RESEND_API_KEY = KEY;
+    process.env.PASSWORD_RESET_FROM = bad;
+    const log = fakeLog();
+
+    expect((await freshResolve())(log)).toBeNull();
+    expect(log.error).toHaveBeenCalled();
+  });
+});
+
+describe("what the resend delivery does with a body it did not write", () => {
+  it("stops reading a refusal body at the limit and cancels the rest", async () => {
+    let chunks = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunks += 1;
+        controller.enqueue(new TextEncoder().encode("x".repeat(1_000)));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const { impl } = recordingFetch(new Response(body, { status: 500 }));
+    const delivery = await armedResend(impl);
+
+    await expect(delivery.send("pm@tmeco.com", LINK)).rejects.toThrow(/500/);
+
+    expect(cancelled).toBe(true);
+    // Without the bound this pulls until the stream ends, which it never does.
+    expect(chunks).toBeLessThanOrEqual(3);
+  });
+
+  it("names the status when the refusal carries no body at all", async () => {
+    const { impl } = recordingFetch(new Response(null, { status: 503 }));
+    const delivery = await armedResend(impl);
+
+    await expect(delivery.send("pm@tmeco.com", LINK)).rejects.toThrow(/503/);
+  });
+
+  it("releases the body of a send that SUCCEEDED", async () => {
+    // An unconsumed body holds its connection until the response is collected.
+    // A stream that never closes can only end by being cancelled, and only
+    // something that actually consumed it cancels: a ReadableStream pulls its
+    // first chunk on its own, so counting reads would pass either way.
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode("x".repeat(1_000)));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const { impl } = recordingFetch(new Response(body, { status: 200 }));
+    const delivery = await armedResend(impl);
+
+    await delivery.send("pm@tmeco.com", LINK);
+
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe("how a transport failure is named", () => {
+  it("reports an ABORTED send as a deadline, the same as a timeout", async () => {
+    const { impl } = recordingFetch(() =>
+      Promise.reject(
+        new DOMException("This operation was aborted", "AbortError"),
+      ),
+    );
+    const delivery = await armedResend(impl);
+
+    const err = await delivery.send("pm@tmeco.com", LINK).then(
+      () => null,
+      (e: Error) => e,
+    );
+
+    expect(err?.message).toMatch(/deadline/i);
+  });
+
+  it("falls back to the cause's NAME when it carries no code", async () => {
+    // The ordinary undici shape for several socket errors. Reporting it as
+    // "unknown" puts three different faults under one sentence.
+    const { impl } = recordingFetch(() =>
+      Promise.reject(
+        Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(new Error("socket hang up"), {
+            name: "SocketError",
+          }),
+        }),
+      ),
+    );
+    const delivery = await armedResend(impl);
+
+    const err = await delivery.send("pm@tmeco.com", LINK).then(
+      () => null,
+      (e: Error) => e,
+    );
+
+    expect(err?.message).toContain("SocketError");
+    expect(err?.message).not.toContain("unknown");
+  });
+});
+
+describe("the fetch the resolver reaches for when none is injected", () => {
+  it("sends through the global fetch, which is the only one production uses", async () => {
+    // Both callers pass one argument, so the default parameter is the only
+    // path that ever runs live and the only one every other test skips.
+    const spy = vi.fn(
+      async () => new Response('{"id":"abc"}', { status: 200 }),
+    );
+    vi.stubGlobal("fetch", spy);
+    try {
+      process.env.PASSWORD_RESET_DELIVERY = "resend";
+      process.env.RESEND_API_KEY = KEY;
+      process.env.PASSWORD_RESET_FROM = FROM;
+
+      const delivery = (await freshResolve())(fakeLog());
+      await delivery?.send("pm@tmeco.com", LINK);
+
+      expect(spy).toHaveBeenCalledWith(
+        "https://api.resend.com/emails",
+        expect.anything(),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
