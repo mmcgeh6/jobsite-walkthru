@@ -295,6 +295,13 @@ describe("CONCURRENTLY, which cannot run in a migration here", () => {
     ).toEqual([]);
   });
 
+  it("reports the right line after a block comment spanning lines", () => {
+    const contents = '/*\n  a header\n*/\nDROP INDEX CONCURRENTLY "x_idx";\n';
+    expect(checkConcurrently("0031_x.sql", contents)[0]!.message).toContain(
+      "0031_x.sql:4",
+    );
+  });
+
   it("does not match a word that merely contains it", () => {
     expect(
       checkConcurrently(
