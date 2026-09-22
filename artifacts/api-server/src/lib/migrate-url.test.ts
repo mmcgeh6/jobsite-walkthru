@@ -6,15 +6,21 @@ import {
   DRIZZLE_CONFIG_PATH,
   LOCK_TIMEOUT_MS,
   LOCK_TIMEOUT_PARAM,
-  LOCK_TIMEOUT_READBACK_SQL,
+  MIGRATE_STATEMENT_TIMEOUT_MS,
   PREFLIGHT_ENV,
   PREFLIGHT_OFF,
+  REQUIRED_SETTING_NAMES,
+  REQUIRED_SETTINGS,
+  SETTINGS_READBACK_SQL,
+  STATEMENT_TIMEOUT_PARAM,
   buildChildEnv,
   buildDrizzleKitArgv,
   buildMigrateUrl,
   classifyPreflight,
-  isExpectedLockTimeout,
+  describeSettings,
+  isExpectedSetting,
   isRefusalSkipped,
+  settingsFromRows,
 } from "@workspace/db/migrate-url";
 import { STATEMENT_TIMEOUT_MS } from "@workspace/db";
 
@@ -28,6 +34,15 @@ import { STATEMENT_TIMEOUT_MS } from "@workspace/db";
 const BASE = "postgresql://user:pw@host:5432/dbname";
 
 /**
+ * Both settings, spelled out rather than read from `REQUIRED_SETTINGS`, so the
+ * assertions below still say something if that record changes.
+ */
+const SETTINGS: Record<string, number> = {
+  [LOCK_TIMEOUT_PARAM]: 5000,
+  [STATEMENT_TIMEOUT_PARAM]: 30000,
+};
+
+/**
  * The name is pinned to its LITERAL, on its own, because every other assertion
  * in this file reaches for it through the constant and therefore moves with it.
  * A mutation battery found that: renaming it to `statement_timeout` left all 33
@@ -36,8 +51,27 @@ const BASE = "postgresql://user:pw@host:5432/dbname";
  * The value has had this pin since it was written; the name had not.
  */
 describe("the names, pinned to their literals", () => {
-  it("puts the bound under lock_timeout", () => {
+  it("puts the wait bound under lock_timeout", () => {
     expect(LOCK_TIMEOUT_PARAM).toBe("lock_timeout");
+  });
+
+  it("puts the run bound under statement_timeout", () => {
+    expect(STATEMENT_TIMEOUT_PARAM).toBe("statement_timeout");
+  });
+
+  /**
+   * Both, and only these two. A setting added to the record without a pin here
+   * would travel in the startup packet with nothing saying what it is for.
+   */
+  it("requires exactly the two settings it knows how to verify", () => {
+    expect(REQUIRED_SETTING_NAMES.slice().sort()).toEqual([
+      "lock_timeout",
+      "statement_timeout",
+    ]);
+    expect(REQUIRED_SETTINGS[LOCK_TIMEOUT_PARAM]).toBe(LOCK_TIMEOUT_MS);
+    expect(REQUIRED_SETTINGS[STATEMENT_TIMEOUT_PARAM]).toBe(
+      MIGRATE_STATEMENT_TIMEOUT_MS,
+    );
   });
 
   it("names the config drizzle-kit is pointed at", () => {
@@ -51,30 +85,35 @@ describe("the names, pinned to their literals", () => {
    * green and both local harnesses broken.
    */
   it("names the opt-out the callers spell out", () => {
-    expect(PREFLIGHT_ENV).toBe("MIGRATE_LOCK_TIMEOUT_PREFLIGHT");
+    // Renamed with the second setting: the switch governs the refusal for
+    // every setting the connection carries, and a name saying `LOCK` on a
+    // switch that also waives the statement bound is a name that lies about
+    // what it turns off.
+    expect(PREFLIGHT_ENV).toBe("MIGRATE_TIMEOUT_PREFLIGHT");
     expect(PREFLIGHT_OFF).toBe("off");
   });
 });
 
 describe("buildMigrateUrl", () => {
-  it("puts the bound on the URL as an integer of milliseconds", () => {
-    const built = new URL(buildMigrateUrl(BASE, 5000));
+  it("puts both bounds on the URL as integers of milliseconds", () => {
+    const built = new URL(buildMigrateUrl(BASE, SETTINGS));
     expect(built.searchParams.get(LOCK_TIMEOUT_PARAM)).toBe("5000");
+    expect(built.searchParams.get(STATEMENT_TIMEOUT_PARAM)).toBe("30000");
   });
 
   /**
    * Spelled out rather than read through the constant, so this one still fails
    * if the constant is renamed. `pg` reads this exact key.
    */
-  it("puts it under the key pg reads, spelled out", () => {
-    expect(new URL(buildMigrateUrl(BASE, 5000)).search).toBe(
-      "?lock_timeout=5000",
+  it("puts them under the keys pg reads, spelled out", () => {
+    expect(new URL(buildMigrateUrl(BASE, SETTINGS)).search).toBe(
+      "?lock_timeout=5000&statement_timeout=30000",
     );
   });
 
   it("keeps query parameters the URL already carried", () => {
     const built = new URL(
-      buildMigrateUrl(`${BASE}?sslmode=require&application_name=x`, 5000),
+      buildMigrateUrl(`${BASE}?sslmode=require&application_name=x`, SETTINGS),
     );
     expect(built.searchParams.get("sslmode")).toBe("require");
     expect(built.searchParams.get("application_name")).toBe("x");
@@ -91,7 +130,7 @@ describe("buildMigrateUrl", () => {
     const built = new URL(
       buildMigrateUrl(
         `${BASE}?${new URLSearchParams({ options: "-c search_path=app" })}`,
-        5000,
+        SETTINGS,
       ),
     );
     expect(built.searchParams.get("options")).toBe("-c search_path=app");
@@ -99,7 +138,7 @@ describe("buildMigrateUrl", () => {
 
   it("keeps a password whose characters must stay encoded", () => {
     const hostile = "postgresql://u:p%24a%2Bs%25s@host:5432/db";
-    const built = new URL(buildMigrateUrl(hostile, 5000));
+    const built = new URL(buildMigrateUrl(hostile, SETTINGS));
     expect(built.password).toBe(new URL(hostile).password);
     expect(decodeURIComponent(built.password)).toBe("p$a+s%s");
     expect(built.username).toBe("u");
@@ -111,12 +150,15 @@ describe("buildMigrateUrl", () => {
    * The value belongs to this repository, not to whatever the deployment set.
    * A URL that already names it is overruled rather than left alone.
    */
-  it("replaces a lock_timeout the URL already named", () => {
-    const built = new URL(
-      buildMigrateUrl(`${BASE}?${LOCK_TIMEOUT_PARAM}=0`, 5000),
-    );
-    expect(built.searchParams.getAll(LOCK_TIMEOUT_PARAM)).toEqual(["5000"]);
-  });
+  it.each([LOCK_TIMEOUT_PARAM, STATEMENT_TIMEOUT_PARAM])(
+    "replaces a %s the URL already named",
+    (param) => {
+      const built = new URL(buildMigrateUrl(`${BASE}?${param}=0`, SETTINGS));
+      expect(built.searchParams.getAll(param)).toEqual([
+        String(SETTINGS[param]),
+      ]);
+    },
+  );
 
   /**
    * `pg` transmits this as `String(parseInt(value, 10))`, so a duration string
@@ -133,19 +175,39 @@ describe("buildMigrateUrl", () => {
     ["Infinity", Number.POSITIVE_INFINITY],
     ["undefined", undefined as unknown as number],
   ])("refuses %s rather than sending it", (_label, value) => {
-    expect(() => buildMigrateUrl(BASE, value)).toThrow(/positive integer/);
+    expect(() =>
+      buildMigrateUrl(BASE, { [LOCK_TIMEOUT_PARAM]: value }),
+    ).toThrow(/positive integer/);
+    // The SECOND setting is validated too. Checking only the first would let a
+    // bad statement bound through, which `pg` would transmit as a truncated
+    // integer and the readback would then refuse on every deploy.
+    expect(() =>
+      buildMigrateUrl(BASE, {
+        [LOCK_TIMEOUT_PARAM]: 5000,
+        [STATEMENT_TIMEOUT_PARAM]: value,
+      }),
+    ).toThrow(/positive integer/);
+  });
+
+  /**
+   * An empty record would build a URL with no bound on it at all, and the
+   * preflight downstream iterates the REQUIRED record rather than what came
+   * back, so nothing later would notice that nothing was asked for.
+   */
+  it("refuses a settings record with nothing in it", () => {
+    expect(() => buildMigrateUrl(BASE, {})).toThrow(/at least one/);
   });
 
   it("refuses a DATABASE_URL that is not a URL at all", () => {
-    expect(() => buildMigrateUrl("host=localhost dbname=db", 5000)).toThrow(
+    expect(() => buildMigrateUrl("host=localhost dbname=db", SETTINGS)).toThrow(
       /Invalid URL/i,
     );
   });
 });
 
-describe("isExpectedLockTimeout", () => {
+describe("isExpectedSetting", () => {
   it("accepts the reading pg_settings gives for the bound", () => {
-    expect(isExpectedLockTimeout("5000", 5000)).toBe(true);
+    expect(isExpectedSetting("5000", 5000)).toBe(true);
   });
 
   /**
@@ -160,7 +222,7 @@ describe("isExpectedLockTimeout", () => {
     ["the row was null", null],
     ["an empty reading", ""],
   ])("rejects %s", (_label, reported) => {
-    expect(isExpectedLockTimeout(reported, 5000)).toBe(false);
+    expect(isExpectedSetting(reported, 5000)).toBe(false);
   });
 });
 
@@ -172,19 +234,34 @@ describe("the readback query", () => {
    * which is why the query must read `pg_settings`.
    */
   it("reads pg_settings rather than SHOW or current_setting", () => {
-    expect(LOCK_TIMEOUT_READBACK_SQL).toContain("pg_settings");
-    expect(LOCK_TIMEOUT_READBACK_SQL).not.toMatch(/\bshow\b/i);
-    expect(LOCK_TIMEOUT_READBACK_SQL).not.toContain("current_setting");
+    expect(SETTINGS_READBACK_SQL).toContain("pg_settings");
+    expect(SETTINGS_READBACK_SQL).not.toMatch(/\bshow\b/i);
+    expect(SETTINGS_READBACK_SQL).not.toContain("current_setting");
   });
 
-  it("asks for the same setting the URL sets", () => {
-    expect(LOCK_TIMEOUT_READBACK_SQL).toContain(`'${LOCK_TIMEOUT_PARAM}'`);
-    // `toContain("setting")` was satisfied by `pg_settings` itself, so the half
-    // of this that checks WHICH COLUMN is selected was vacuous: `select name`
-    // would have passed while `rows[0].setting` was undefined for ever.
-    expect(LOCK_TIMEOUT_READBACK_SQL).toMatch(
-      /^\s*select\s+setting\s+from\s+pg_settings\b/i,
+  /**
+   * BOTH columns. `toContain("setting")` was satisfied by `pg_settings` itself,
+   * so the half of this that checks WHICH COLUMN is selected was vacuous:
+   * `select name` would have passed while `rows[0].setting` was undefined for
+   * ever. It now reads two settings in one round trip, so the NAME has to come
+   * back as well or the two readings cannot be told apart.
+   */
+  it("selects the name and the reading, in that order", () => {
+    expect(SETTINGS_READBACK_SQL).toMatch(
+      /^\s*select\s+name,\s*setting\s+from\s+pg_settings\b/i,
     );
+  });
+
+  /**
+   * The names are BOUND, not interpolated. The previous query pasted the
+   * setting name into the string, which was safe only because the name was a
+   * constant; the list is now derived from a record, and a record is the kind
+   * of thing a later change makes dynamic.
+   */
+  it("binds the setting names as a parameter", () => {
+    expect(SETTINGS_READBACK_SQL).toContain("$1");
+    expect(SETTINGS_READBACK_SQL).not.toContain(LOCK_TIMEOUT_PARAM);
+    expect(SETTINGS_READBACK_SQL).not.toContain(STATEMENT_TIMEOUT_PARAM);
   });
 });
 
@@ -227,6 +304,37 @@ describe("the bound itself", () => {
   });
 });
 
+describe("the bound on how long a migration statement may RUN", () => {
+  it("is thirty seconds", () => {
+    expect(MIGRATE_STATEMENT_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it("is an integer of milliseconds, which is the only shape pg transmits", () => {
+    expect(Number.isInteger(MIGRATE_STATEMENT_TIMEOUT_MS)).toBe(true);
+    expect(MIGRATE_STATEMENT_TIMEOUT_MS).toBeGreaterThan(0);
+  });
+
+  /**
+   * The same budget a project manager's request lives under, through the REAL
+   * constant rather than a copy of the number. There is no argument for a
+   * migration statement being allowed to run longer than a request, and tying
+   * them means lowering one lowers both rather than leaving a stale pair.
+   */
+  it("is the budget the runtime pool already lives under", () => {
+    expect(MIGRATE_STATEMENT_TIMEOUT_MS).toBe(STATEMENT_TIMEOUT_MS);
+  });
+
+  /**
+   * NOT the sum of the two. Postgres measures `statement_timeout` from the
+   * moment the command arrives at the server, so the lock wait is INSIDE it
+   * rather than beside it: a statement that waits the full five seconds has
+   * twenty-five left, not thirty.
+   */
+  it("contains the lock wait rather than sitting beside it", () => {
+    expect(MIGRATE_STATEMENT_TIMEOUT_MS).toBeGreaterThan(LOCK_TIMEOUT_MS);
+  });
+});
+
 /**
  * THE PROPERTY THE WHOLE CHANGE RESTS ON. Everything else is pointless if the
  * bounded URL does not reach the process that opens the migration connection:
@@ -237,18 +345,20 @@ describe("the bound itself", () => {
  */
 describe("the environment the migration child runs with", () => {
   it("hands the child the bounded URL", () => {
-    const built = buildMigrateUrl(BASE, LOCK_TIMEOUT_MS);
+    const built = buildMigrateUrl(BASE, REQUIRED_SETTINGS);
     const env = buildChildEnv({ PATH: "/usr/bin" }, built);
     expect(env.DATABASE_URL).toBe(built);
-    expect(
-      new URL(env.DATABASE_URL ?? "").searchParams.get(LOCK_TIMEOUT_PARAM),
-    ).toBe(String(LOCK_TIMEOUT_MS));
+    const params = new URL(env.DATABASE_URL ?? "").searchParams;
+    expect(params.get(LOCK_TIMEOUT_PARAM)).toBe(String(LOCK_TIMEOUT_MS));
+    expect(params.get(STATEMENT_TIMEOUT_PARAM)).toBe(
+      String(MIGRATE_STATEMENT_TIMEOUT_MS),
+    );
   });
 
   it("does not hand it the unbounded one it was given", () => {
     const env = buildChildEnv(
       { DATABASE_URL: BASE },
-      buildMigrateUrl(BASE, 5000),
+      buildMigrateUrl(BASE, SETTINGS),
     );
     expect(env.DATABASE_URL).not.toBe(BASE);
   });
@@ -260,7 +370,7 @@ describe("the environment the migration child runs with", () => {
   it("keeps the rest of the environment", () => {
     const env = buildChildEnv(
       { PATH: "/usr/bin", HOME: "/root" },
-      buildMigrateUrl(BASE, 5000),
+      buildMigrateUrl(BASE, SETTINGS),
     );
     expect(env.PATH).toBe("/usr/bin");
     expect(env.HOME).toBe("/root");
@@ -274,15 +384,83 @@ describe("the environment the migration child runs with", () => {
  * `if (isExpected(...))` from `if (true)`. All six cells are asserted here.
  */
 describe("classifyPreflight", () => {
+  const both = (lock: string | undefined, statement: string | undefined) => {
+    const map = new Map<string, string>();
+    if (lock !== undefined) map.set(LOCK_TIMEOUT_PARAM, lock);
+    if (statement !== undefined) map.set(STATEMENT_TIMEOUT_PARAM, statement);
+    return map;
+  };
+
   it.each([
-    ["the bound arrived", "5000", false, "ok"],
-    ["the bound arrived and the opt-out is set anyway", "5000", true, "ok"],
-    ["it never arrived and nobody accepted that", "0", false, "fail"],
-    ["it never arrived and the opt-out accepts it", "0", true, "warn"],
-    ["there was no such setting", undefined, false, "fail"],
-    ["SHOW was used and nobody accepted that", "5s", false, "fail"],
+    ["both bounds arrived", both("5000", "30000"), false, "ok"],
+    [
+      "both arrived and the opt-out is set anyway",
+      both("5000", "30000"),
+      true,
+      "ok",
+    ],
+    ["neither arrived and nobody accepted that", both("0", "0"), false, "fail"],
+    [
+      "neither arrived and the opt-out accepts it",
+      both("0", "0"),
+      true,
+      "warn",
+    ],
+    [
+      "the wait bound arrived and the run bound did not",
+      both("5000", "0"),
+      false,
+      "fail",
+    ],
+    [
+      "the run bound arrived and the wait bound did not",
+      both("0", "30000"),
+      false,
+      "fail",
+    ],
+    ["the run bound has no row at all", both("5000", undefined), false, "fail"],
+    [
+      "the wait bound has no row at all",
+      both(undefined, "30000"),
+      false,
+      "fail",
+    ],
+    ["nothing came back at all", new Map<string, string>(), false, "fail"],
+    [
+      "SHOW was used and nobody accepted that",
+      both("5s", "30s"),
+      false,
+      "fail",
+    ],
   ])("%s", (_label, reported, skip, expected) => {
-    expect(classifyPreflight(reported, 5000, skip)).toBe(expected);
+    expect(classifyPreflight(reported, SETTINGS, skip)).toBe(expected);
+  });
+
+  /**
+   * IT ITERATES WHAT IS REQUIRED, NEVER WHAT CAME BACK. Reading the map instead
+   * makes an empty result zero iterations, and zero failed iterations is `ok`:
+   * a server that answered with nothing at all would report a bounded
+   * connection. That is the exact shape of a gate passing because it checked
+   * nothing, and here it would pass a production migration with no bound.
+   */
+  it("refuses an empty answer rather than finding nothing to object to", () => {
+    expect(classifyPreflight(new Map(), SETTINGS, false)).toBe("fail");
+  });
+
+  /**
+   * A reading for something nobody asked about is not a reason to refuse, and
+   * more importantly it is not a substitute for the ones that are missing.
+   */
+  it("ignores a setting that was not required", () => {
+    const extra = new Map([
+      [LOCK_TIMEOUT_PARAM, "5000"],
+      [STATEMENT_TIMEOUT_PARAM, "30000"],
+      ["work_mem", "4096"],
+    ]);
+    expect(classifyPreflight(extra, SETTINGS, false)).toBe("ok");
+    expect(
+      classifyPreflight(new Map([["work_mem", "4096"]]), SETTINGS, false),
+    ).toBe("fail");
   });
 
   /**
@@ -291,9 +469,72 @@ describe("classifyPreflight", () => {
    * migration.
    */
   it("refuses by default on every wrong reading", () => {
-    for (const reported of ["0", "", "5s", "1000", null, undefined]) {
-      expect(classifyPreflight(reported, 5000, false)).toBe("fail");
+    for (const reported of ["0", "", "5s", "1000"]) {
+      expect(classifyPreflight(both(reported, "30000"), SETTINGS, false)).toBe(
+        "fail",
+      );
     }
+  });
+});
+
+/**
+ * What the deploy log gets to say, which is the only evidence this command
+ * leaves behind.
+ */
+describe("describeSettings", () => {
+  it("names every required setting and what the server reported", () => {
+    const reported = new Map([
+      [LOCK_TIMEOUT_PARAM, "5000"],
+      [STATEMENT_TIMEOUT_PARAM, "30000"],
+    ]);
+    expect(describeSettings(reported, SETTINGS)).toBe(
+      "lock_timeout=5000ms, statement_timeout=30000ms",
+    );
+  });
+
+  /**
+   * An absent row is its own reading and has to appear as one. Printing only
+   * what came back would report a connection carrying one bound as though it
+   * carried the one it was asked about.
+   */
+  it("says so when a required setting has no row at all", () => {
+    expect(
+      describeSettings(new Map([[LOCK_TIMEOUT_PARAM, "5000"]]), SETTINGS),
+    ).toBe("lock_timeout=5000ms, statement_timeout=no such setting");
+  });
+
+  it("describes what was required even when nothing came back", () => {
+    expect(describeSettings(new Map(), SETTINGS)).toBe(
+      "lock_timeout=no such setting, statement_timeout=no such setting",
+    );
+  });
+});
+
+describe("settingsFromRows", () => {
+  it("keys the readings by the name the row carries", () => {
+    const map = settingsFromRows([
+      { name: "lock_timeout", setting: "5000" },
+      { name: "statement_timeout", setting: "30000" },
+    ]);
+    expect(map.get("lock_timeout")).toBe("5000");
+    expect(map.get("statement_timeout")).toBe("30000");
+  });
+
+  /**
+   * NOT by position. `any($1)` makes no promise about row order, so reading
+   * `rows[0]` for the first required setting is a coin toss that a passing
+   * deploy would never expose.
+   */
+  it("does not depend on the order the rows came back in", () => {
+    const map = settingsFromRows([
+      { name: "statement_timeout", setting: "30000" },
+      { name: "lock_timeout", setting: "5000" },
+    ]);
+    expect(map.get("lock_timeout")).toBe("5000");
+  });
+
+  it("is empty for an empty result", () => {
+    expect(settingsFromRows([]).size).toBe(0);
   });
 });
 
@@ -495,7 +736,37 @@ describe("the runner's source", () => {
     // The old inline forms, which are what a regex could not distinguish from
     // a hard-coded decision.
     expect(code).not.toMatch(/const skip\s*=\s*(true|false)/);
-    expect(code).not.toMatch(/if\s*\(\s*isExpectedLockTimeout\(/);
+    expect(code).not.toMatch(/if\s*\(\s*isExpectedSetting\(/);
+  });
+
+  /**
+   * THE ACCEPTANCE CRITERION THAT ONLY THE LOG CAN SATISFY. The readback is
+   * the only evidence the migration connection was bounded, and it is read by
+   * somebody looking at a deploy weeks later, so both readings have to be in
+   * the line rather than a verdict derived from them.
+   */
+  it("prints both readings rather than a verdict derived from them", () => {
+    expect(code).toMatch(/describeSettings\(/);
+  });
+
+  /**
+   * The names are bound as a parameter and come from the same record the
+   * classifier iterates. Asking for one list and verifying another is how a
+   * setting stops being checked without anything saying so.
+   */
+  it("asks the server about exactly the settings it requires", () => {
+    expect(code).toMatch(
+      /pool\.query[\s\S]{0,120}SETTINGS_READBACK_SQL,\s*\[REQUIRED_SETTING_NAMES\]/,
+    );
+    expect(code).toMatch(/settingsFromRows\(/);
+  });
+
+  /**
+   * Reading `rows[0]` worked while one setting was asked for and is a coin
+   * toss for two: `any($1)` promises nothing about row order.
+   */
+  it("does not read a setting out of the result by position", () => {
+    expect(code).not.toMatch(/rows\[0\]/);
   });
 
   it("connects the preflight on the bounded URL, not the raw one", () => {
@@ -531,5 +802,15 @@ describe("the runner's source", () => {
     expect(code).toContain("PREFLIGHT_ENV");
     expect(code).not.toContain(`"${PREFLIGHT_ENV}"`);
     expect(code).not.toContain(`"${PREFLIGHT_OFF}"`);
+  });
+
+  /**
+   * The old name, on the switch and on the URL builder alike. A rename that
+   * leaves one caller behind is a caller that silently stops opting out, and
+   * the two harnesses that need it fail with a refusal naming a variable that
+   * no longer exists.
+   */
+  it("carries no trace of the name this switch used to have", () => {
+    expect(runner).not.toContain("MIGRATE_LOCK_TIMEOUT_PREFLIGHT");
   });
 });

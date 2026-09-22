@@ -3,7 +3,8 @@
  *
  * Render runs `pnpm --filter @workspace/db run migrate` against the live
  * database before the new image goes live. This wraps drizzle-kit so that
- * connection carries a `lock_timeout`, and so the deploy log records whether it
+ * connection carries a bound on how long it may wait for a lock and on how long
+ * any one statement may run, and so the deploy log records whether they
  * actually arrived.
  *
  * WHY THIS FILE EXISTS RATHER THAN A LINE OF CONFIGURATION. The blueprint file
@@ -27,16 +28,18 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import {
   DRIZZLE_CONFIG_PATH,
-  LOCK_TIMEOUT_MS,
-  LOCK_TIMEOUT_PARAM,
-  LOCK_TIMEOUT_READBACK_SQL,
   PREFLIGHT_ENV,
   PREFLIGHT_OFF,
+  REQUIRED_SETTING_NAMES,
+  REQUIRED_SETTINGS,
+  SETTINGS_READBACK_SQL,
   buildChildEnv,
   buildDrizzleKitArgv,
   buildMigrateUrl,
   classifyPreflight,
+  describeSettings,
   isRefusalSkipped,
+  settingsFromRows,
 } from "./migrate-url";
 
 /**
@@ -96,8 +99,12 @@ function fail(message: string): never {
  * Ask the server what it applied, and say so.
  *
  * NOTHING HERE PRINTS THE URL. It carries the database password and a deploy
- * log is kept for ever. What is printed is what the SERVER reported, which is a
- * number.
+ * log is kept for ever. What is printed is what the SERVER reported, which is
+ * a list of numbers.
+ *
+ * BOTH READINGS GO IN THE LINE, not a verdict derived from them. This log is
+ * the only evidence the migration connection was bounded, and it is read weeks
+ * later by somebody who cannot re-run the deploy to find out.
  */
 async function preflight(migrateUrl: string): Promise<void> {
   const pool = new pg.Pool({
@@ -127,12 +134,16 @@ async function preflight(migrateUrl: string): Promise<void> {
     console.error("migrate: preflight client errored", err);
   });
 
-  let reported: string | undefined;
+  let reported = new Map<string, string>();
   try {
-    const result = await pool.query<{ setting: string }>(
-      LOCK_TIMEOUT_READBACK_SQL,
+    // The names are BOUND and come from the same record the verdict iterates.
+    // Asking about one list and verifying another is how a setting stops being
+    // checked with nothing saying so.
+    const result = await pool.query<{ name: string; setting: string }>(
+      SETTINGS_READBACK_SQL,
+      [REQUIRED_SETTING_NAMES],
     );
-    reported = result.rows[0]?.setting;
+    reported = settingsFromRows(result.rows);
   } finally {
     // Cleanup must not REPLACE the failure that brought us here. `pool.end()`
     // rejecting inside a `finally` discards the original error, which is the
@@ -147,32 +158,40 @@ async function preflight(migrateUrl: string): Promise<void> {
   // regex cannot tell this apart from `if (true)`.
   const verdict = classifyPreflight(
     reported,
-    LOCK_TIMEOUT_MS,
+    REQUIRED_SETTINGS,
     isRefusalSkipped(process.env),
   );
-  const said = reported === undefined ? "no such setting" : `${reported}`;
+  const said = describeSettings(reported, REQUIRED_SETTINGS);
+  const wanted = describeSettings(
+    new Map(
+      Object.entries(REQUIRED_SETTINGS).map(([name, value]) => [
+        name,
+        String(value),
+      ]),
+    ),
+    REQUIRED_SETTINGS,
+  );
 
   if (verdict === "ok") {
-    console.log(
-      `migrate: ${LOCK_TIMEOUT_PARAM} is ${said}ms on the migration connection`,
-    );
+    console.log(`migrate: the migration connection carries ${said}`);
     return;
   }
 
   if (verdict === "warn") {
     console.warn(
-      `migrate: server reported ${LOCK_TIMEOUT_PARAM}=${said}, expected ` +
-        `${LOCK_TIMEOUT_MS}. Proceeding UNBOUNDED because ${PREFLIGHT_ENV}=` +
+      `migrate: server reported ${said}, expected ${wanted}. ` +
+        `Proceeding UNBOUNDED because ${PREFLIGHT_ENV}=` +
         `${PREFLIGHT_OFF} is set. This must never be set in production.`,
     );
     return;
   }
 
   fail(
-    `server reported ${LOCK_TIMEOUT_PARAM}=${said}, expected ${LOCK_TIMEOUT_MS}. ` +
+    `server reported ${said}, expected ${wanted}. ` +
       `The migration would run with no bound on how long it waits for a lock, ` +
-      `so it is refused. Set ${PREFLIGHT_ENV}=${PREFLIGHT_OFF} only for a ` +
-      `server that cannot honour the parameter.`,
+      `or on how long a single statement may then run, so it is refused. Set ` +
+      `${PREFLIGHT_ENV}=${PREFLIGHT_OFF} only for a server that cannot honour ` +
+      `the parameters.`,
   );
 }
 
@@ -293,10 +312,10 @@ async function main(): Promise<void> {
 
   let migrateUrl: string;
   try {
-    migrateUrl = buildMigrateUrl(raw, LOCK_TIMEOUT_MS);
+    migrateUrl = buildMigrateUrl(raw, REQUIRED_SETTINGS);
   } catch (err) {
     fail(
-      `could not put ${LOCK_TIMEOUT_PARAM} on the migration URL: ` +
+      `could not put the bounds on the migration URL: ` +
         `${err instanceof Error ? err.message : String(err)}`,
     );
   }

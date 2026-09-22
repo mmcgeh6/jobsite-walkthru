@@ -1,12 +1,19 @@
 /**
- * The pure half of the preDeploy migration command: how long that connection
- * may wait for a lock, how the value reaches the server, and how the server is
- * asked to confirm it arrived.
+ * The pure half of the preDeploy migration command: what the migration
+ * connection is bounded by, how those bounds reach the server, and how the
+ * server is asked to confirm they arrived.
  *
  * It is separate from `migrate.ts` so all of this can be tested without a
  * database, and it deliberately imports NOTHING from this package. `./index`
  * opens the runtime pool at module load, which is the last thing a migration
  * command should do.
+ *
+ * TWO BOUNDS, ASKING DIFFERENT QUESTIONS, and conflating them is the mistake
+ * this header exists to prevent. `lock_timeout` bounds how long a statement may
+ * WAIT to acquire a lock. `statement_timeout` bounds how long the whole
+ * statement may take, waiting included. Neither bounds how long a lock is HELD,
+ * which is decided by what the statement does once it has it, and is what the
+ * migration SQL gate reads the SQL for.
  */
 
 /**
@@ -34,13 +41,11 @@
  *   legitimate work is at risk of being refused.
  *
  *   The ceiling is on the OTHER side of the lock, which is the part that is
- *   easy to get backwards. There is no statement bound on THIS connection:
- *   `STATEMENT_TIMEOUT_MS` is set on the runtime pool, and the migrate
- *   connection is not affected by it. The readers queued behind our lock
- *   request are on that pool, and each is spending its own 30 second statement
- *   budget while it waits. Our wait has to be short enough that a blocked
- *   reader does not exhaust that budget and fail a project manager's request.
- *   This leaves 25 seconds of it.
+ *   easy to get backwards. The readers queued behind our lock request are on
+ *   the runtime pool, and each is spending its own 30 second statement budget
+ *   while it waits. Our wait has to be short enough that a blocked reader does
+ *   not exhaust that budget and fail a project manager's request. This leaves
+ *   25 seconds of it.
  *
  *   It is above `deadlock_timeout`, measured at 1000ms on the live instance,
  *   which is Postgres's own guidance for this setting: deadlock detection still
@@ -56,25 +61,78 @@
 export const LOCK_TIMEOUT_MS = 5_000;
 
 /**
- * The Postgres name of the setting, in one place, because it appears in the URL
- * we build and in the query we verify with and those two must agree.
+ * How long any ONE migration statement may run on this connection.
+ *
+ * IT BOUNDS A STATEMENT, NOT THE MIGRATION. drizzle applies every pending
+ * migration inside one transaction, so a run of k statements can hold what it
+ * has taken for up to k times this. There is no setting that bounds the
+ * transaction; what this removes is the statement that never ends at all, which
+ * before this was the one failure mode the connection had no answer to: the
+ * wait was bounded and the work that followed was not, so a rewrite of a large
+ * table held `ACCESS EXCLUSIVE` for as long as it took.
+ *
+ * WHY 30000: it is the budget a project manager's own request already lives
+ * under, through the runtime pool's `STATEMENT_TIMEOUT_MS`. There is no
+ * argument for a migration statement being allowed to run longer than a
+ * request, and tying the two means lowering one lowers both rather than leaving
+ * a stale pair. The tests read the real constant rather than a copy of the
+ * number, so the relationship is checked rather than remembered.
+ *
+ * IT IS NOT THE SUM OF THIS AND THE WAIT. Postgres measures this from the
+ * moment the command arrives at the server, so the lock wait is INSIDE it: a
+ * statement that waits the full five seconds has twenty-five left to do its
+ * work, not thirty.
+ *
+ * A migration that genuinely needs longer, a backfill over a large table, says
+ * so in its own file with a `SET LOCAL` and hands it back the way migration
+ * 0021 does for `lock_timeout`. Handing it back matters for the same reason it
+ * does there: the transaction is shared with every migration applied after it
+ * in the same run.
  */
-export const LOCK_TIMEOUT_PARAM = "lock_timeout";
+export const MIGRATE_STATEMENT_TIMEOUT_MS = 30_000;
 
 /**
- * Ask the server what it actually applied.
- *
- * NOT `SHOW lock_timeout`, and not `current_setting`. Both render a millisecond
- * GUC in the largest exact unit, so a setting of 5000 answers `5s`, 5500
- * answers `5500ms` and 60000 answers `1min`. Measured on the live instance. A
- * comparison against the raw number would refuse a correct connection, and a
- * comparison against the literal `5s` would break silently the day this value
- * stops being a whole number of seconds.
- *
- * `pg_settings.setting` answers in the declared unit, which for this setting is
- * milliseconds, so it compares directly against the constant above.
+ * The Postgres names of the settings, in one place, because each appears in the
+ * URL we build and in the query we verify with and those two must agree.
  */
-export const LOCK_TIMEOUT_READBACK_SQL = `select setting from pg_settings where name = '${LOCK_TIMEOUT_PARAM}'`;
+export const LOCK_TIMEOUT_PARAM = "lock_timeout";
+export const STATEMENT_TIMEOUT_PARAM = "statement_timeout";
+
+/**
+ * What the migration connection must carry, and what the server has to report
+ * back for each.
+ *
+ * ONE RECORD, READ BY ALL THREE STEPS: it is what the URL sets, what the
+ * readback asks for, and what the verdict iterates. A setting added here is
+ * sent, asked about and verified without a fourth place to remember.
+ */
+export const REQUIRED_SETTINGS: Readonly<Record<string, number>> = {
+  [LOCK_TIMEOUT_PARAM]: LOCK_TIMEOUT_MS,
+  [STATEMENT_TIMEOUT_PARAM]: MIGRATE_STATEMENT_TIMEOUT_MS,
+};
+
+export const REQUIRED_SETTING_NAMES = Object.keys(REQUIRED_SETTINGS);
+
+/**
+ * Ask the server what it actually applied, for every setting at once.
+ *
+ * NOT `SHOW`, and not `current_setting`. Both render a millisecond GUC in the
+ * largest exact unit, so a setting of 5000 answers `5s`, 5500 answers `5500ms`
+ * and 60000 answers `1min`. Measured on the live instance. A comparison against
+ * the raw number would refuse a correct connection, and a comparison against
+ * the literal `5s` would break silently the day a value stops being a whole
+ * number of seconds.
+ *
+ * `pg_settings.setting` answers in the declared unit, which for both of these
+ * is milliseconds, so each compares directly against its constant.
+ *
+ * THE NAME COMES BACK TOO, and the names go out as a BOUND PARAMETER. Two
+ * settings in one round trip cannot be told apart by position, because
+ * `any($1)` promises nothing about row order, and the list is now derived from
+ * a record rather than being a single constant that could be pasted in safely.
+ */
+export const SETTINGS_READBACK_SQL =
+  "select name, setting from pg_settings where name = any($1)";
 
 /**
  * The one way to switch the preflight's REFUSAL off, for the local stack.
@@ -84,47 +142,64 @@ export const LOCK_TIMEOUT_READBACK_SQL = `select setting from pg_settings where 
  * the local QA loop cannot migrate at all.
  *
  * It must be exactly `off`, and a skip is never quiet: the preflight still
- * reads the setting, still prints it, and says that it is proceeding anyway.
+ * reads the settings, still prints them, and says that it is proceeding anyway.
  * Nothing sets this in production and nothing should.
+ *
+ * IT GOVERNS EVERY SETTING, which is why it is not named after one of them.
  */
-export const PREFLIGHT_ENV = "MIGRATE_LOCK_TIMEOUT_PREFLIGHT";
+export const PREFLIGHT_ENV = "MIGRATE_TIMEOUT_PREFLIGHT";
 export const PREFLIGHT_OFF = "off";
 
 /**
- * Put the bound on the URL drizzle-kit will connect with.
+ * Put the bounds on the URL drizzle-kit will connect with.
  *
  * WHY THE URL IS THE CHANNEL. drizzle-kit, given a `url`, does
  * `new Pool({ connectionString: url, max: 1 })` and passes the string through
  * untouched: its own schema for the credentials treats it as an opaque string.
- * `pg` copies every search param onto its config and reads `lock_timeout` as a
- * first-class key, so it travels in the startup packet exactly the way
+ * `pg` copies every search param onto its config and reads both of these as
+ * first-class keys, so they travel in the startup packet exactly the way
  * `statement_timeout` already does for the runtime pool. That is the whole of
  * the route, and it is specifically drizzle-kit's URL branch: the discrete-host
  * branch beside it builds its pool from separate fields, so a `drizzle.config`
- * that ever stops using `url` takes this bound off the connection silently.
+ * that ever stops using `url` takes these bounds off the connection silently.
  *
- * IT TRAVELS IN THE STARTUP PACKET, which is worth knowing before
+ * THEY TRAVEL IN THE STARTUP PACKET, which is worth knowing before
  * `DATABASE_URL` is ever repointed. A connection pooler in front of Postgres
- * has to accept the parameter at handshake, and one that filters it would leave
- * the migration unbounded. That is exactly why the readback exists rather than
- * trusting the string.
+ * has to accept the parameters at handshake, and one that filters them would
+ * leave the migration unbounded. That is exactly why the readback exists rather
+ * than trusting the string.
  *
  * `new URL` rather than string concatenation, because `DATABASE_URL` may
  * already carry an SSL mode or an `options` and may hold a password with
- * characters that must stay encoded. An existing `lock_timeout` is REPLACED:
- * this value belongs to the repository, not to the environment.
+ * characters that must stay encoded. An existing value is REPLACED: these
+ * belong to the repository, not to the environment.
  *
- * Throws rather than degrading. A migration command that cannot bound its own
- * lock wait should fail the deploy, not proceed unbounded and say nothing.
+ * Throws rather than degrading. A migration command that cannot bound itself
+ * should fail the deploy, not proceed unbounded and say nothing. An EMPTY
+ * record throws for the same reason: it would build a URL carrying no bound at
+ * all, and nothing downstream iterates what was sent.
  */
-export function buildMigrateUrl(rawUrl: string, lockTimeoutMs: number): string {
-  if (!Number.isInteger(lockTimeoutMs) || lockTimeoutMs <= 0) {
-    throw new Error(
-      `${LOCK_TIMEOUT_PARAM} must be a positive integer of milliseconds, got ${String(lockTimeoutMs)}`,
-    );
+export function buildMigrateUrl(
+  rawUrl: string,
+  settings: Readonly<Record<string, number>>,
+): string {
+  const names = Object.keys(settings);
+  if (names.length === 0) {
+    throw new Error("the migration connection needs at least one bound");
   }
+  for (const name of names) {
+    const value = settings[name];
+    if (!Number.isInteger(value) || (value as number) <= 0) {
+      throw new Error(
+        `${name} must be a positive integer of milliseconds, got ${String(value)}`,
+      );
+    }
+  }
+
   const url = new URL(rawUrl);
-  url.searchParams.set(LOCK_TIMEOUT_PARAM, String(lockTimeoutMs));
+  for (const name of names) {
+    url.searchParams.set(name, String(settings[name]));
+  }
   return url.toString();
 }
 
@@ -137,11 +212,18 @@ export function buildMigrateUrl(rawUrl: string, lockTimeoutMs: number): string {
  * something asked with `SHOW` instead of `pg_settings`, and an absent row means
  * the query found no such setting at all.
  */
-export function isExpectedLockTimeout(
+export function isExpectedSetting(
   reported: string | null | undefined,
-  lockTimeoutMs: number,
+  expectedMs: number,
 ): boolean {
-  return reported === String(lockTimeoutMs);
+  return reported === String(expectedMs);
+}
+
+/** The readback rows, keyed by name rather than read by position. */
+export function settingsFromRows(
+  rows: readonly { name: string; setting: string }[],
+): Map<string, string> {
+  return new Map(rows.map((row) => [row.name, row.setting]));
 }
 
 /**
@@ -163,10 +245,11 @@ export function buildDrizzleKitArgv(): string[] {
  *
  * THE ONE THING THIS FILE EXISTS TO GUARANTEE. Everything above is pointless if
  * the bounded URL does not reach the process that opens the migration
- * connection: the preflight would connect on the bounded URL, report 5000, pass,
- * and the child would then migrate on the raw one with no bound at all. That
- * failure is invisible from every other angle, which is why this is a function
- * with its own test rather than an object literal at the call site.
+ * connection: the preflight would connect on the bounded URL, report the
+ * settings, pass, and the child would then migrate on the raw one with no bound
+ * at all. That failure is invisible from every other angle, which is why this
+ * is a function with its own test rather than an object literal at the call
+ * site.
  *
  * The base SPREADS. A bare `{ DATABASE_URL }` drops `PATH`, and the child dies
  * with ENOENT before it reaches the database.
@@ -188,19 +271,49 @@ export function buildChildEnv(
  * decision itself was not, so the refusal could be removed with every test
  * green. This returns the decision instead, and every cell of it is asserted.
  *
- * `ok` means the bound arrived. `warn` means it did not and the caller has
- * explicitly accepted that. `fail` means it did not and nobody said that was
+ * IT ITERATES WHAT IS REQUIRED, NEVER WHAT CAME BACK. Walking the reported map
+ * makes an empty answer zero iterations, and zero failed iterations reads as
+ * `ok`: a server that answered with nothing would report a bounded connection.
+ * That is a gate passing because it checked nothing, with a production
+ * migration behind it.
+ *
+ * `ok` means every bound arrived. `warn` means one did not and the caller has
+ * explicitly accepted that. `fail` means one did not and nobody said that was
  * acceptable, which must stop the deploy.
  */
 export type PreflightVerdict = "ok" | "warn" | "fail";
 
 export function classifyPreflight(
-  reported: string | null | undefined,
-  lockTimeoutMs: number,
+  reported: ReadonlyMap<string, string>,
+  required: Readonly<Record<string, number>>,
   skipRefusal: boolean,
 ): PreflightVerdict {
-  if (isExpectedLockTimeout(reported, lockTimeoutMs)) return "ok";
+  const names = Object.keys(required);
+  const allArrived = names.every((name) =>
+    isExpectedSetting(reported.get(name), required[name] as number),
+  );
+  if (allArrived) return "ok";
   return skipRefusal ? "warn" : "fail";
+}
+
+/**
+ * The readings, for the deploy log, which is this command's only evidence.
+ *
+ * Built from what was REQUIRED rather than from what came back, for the same
+ * reason the verdict is: printing only the rows that arrived would describe a
+ * connection carrying one bound as though it carried the one somebody is
+ * looking for. An absent row is a reading and says so.
+ */
+export function describeSettings(
+  reported: ReadonlyMap<string, string>,
+  required: Readonly<Record<string, number>>,
+): string {
+  return Object.keys(required)
+    .map((name) => {
+      const value = reported.get(name);
+      return `${name}=${value === undefined ? "no such setting" : `${value}ms`}`;
+    })
+    .join(", ");
 }
 
 /**
