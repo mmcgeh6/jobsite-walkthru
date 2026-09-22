@@ -72,6 +72,7 @@ export interface Violation {
     | "ignore-names-no-rule"
     | "ignore-separator"
     | "ignore-placement"
+    | "ignore-malformed"
     | "concurrently"
     | "unreadable"
     | "positive-control";
@@ -134,17 +135,34 @@ export function createSquawk(): SquawkAccess {
   const config = path.join(moduleDir, "../..", ".squawk.toml");
   return {
     lint(absolutePath) {
-      const result = spawnSync(
-        bin,
-        ["--reporter", "json", "-c", config, absolutePath],
-        { encoding: "utf8", timeout: 60_000 },
+      return lintOutput(
+        spawnSync(bin, ["--reporter", "json", "-c", config, absolutePath], {
+          encoding: "utf8",
+          timeout: 60_000,
+          // The default is 1MB, and a file with enough findings would overflow
+          // it and read as a linter that did not answer.
+          maxBuffer: 64 * 1024 * 1024,
+        }),
       );
-      if (result.error)
-        return `could not run the linter: ${result.error.message}`;
-      if (result.signal) return `the linter was killed by ${result.signal}`;
-      return `${result.stdout}${result.stderr}`;
     },
   };
+}
+
+/**
+ * What one invocation said. Findings come from stdout alone, so a notice a
+ * later release prints on stderr cannot make every run unparseable; when stdout
+ * is not findings, both streams are carried so the refusal can say why.
+ */
+export function lintOutput(result: {
+  stdout: string;
+  stderr: string;
+  error?: Error;
+  signal: NodeJS.Signals | null;
+}): string {
+  if (result.error) return `could not run the linter: ${result.error.message}`;
+  if (result.signal) return `the linter was killed by ${result.signal}`;
+  const stdout = result.stdout.trim();
+  return stdout.startsWith("[") ? stdout : `${result.stdout}${result.stderr}`;
 }
 
 interface Finding {
@@ -198,6 +216,7 @@ export function positiveControl(squawk: SquawkAccess): Violation[] {
 }
 
 const MARKER = /^--\s*squawk-ignore(-file)?\b(.*)$/;
+const RULE_LIST = /^\s+[a-z0-9-]+(\s*,\s*[a-z0-9-]+)*\s*$/;
 
 /**
  * The rules about opt-out markers, which the linter itself cannot enforce.
@@ -264,6 +283,18 @@ export function checkIgnoreMarkers(
           `  That reads as a narrow exception and is not one: what it covers is no longer\n` +
           `  checked for anything, including a rule written after the marker was added.\n` +
           `  Fix: name the rules, as in '-- squawk-ignore ${POSITIVE_CONTROL_RULE}'.`,
+      });
+      return;
+    }
+
+    if (!RULE_LIST.test(rest)) {
+      violations.push({
+        check: "ignore-malformed",
+        message:
+          `${where} carries something after the marker that is not a list of rule names.\n` +
+          `  The linter cuts a marker at a trailing '--' and reads what is left, so\n` +
+          `  '-- squawk-ignore-file -- <rule>' is, to it, the bare marker that silences everything.\n` +
+          `  Fix: rule names only, comma separated; the reason goes on the line above.`,
       });
       return;
     }

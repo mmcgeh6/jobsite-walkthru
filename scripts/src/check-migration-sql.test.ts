@@ -23,6 +23,7 @@ import {
   checkMigrationSql,
   createSquawk,
   exitCodeFor,
+  lintOutput,
   migrationFileSet,
   positiveControl,
   type SquawkAccess,
@@ -98,6 +99,45 @@ describe("the opt-out marker rules", () => {
     // message has to say which one it is looking at.
     expect(violations[0]!.message).toContain("the next statement");
     expect(violations[0]!.message).not.toContain("this file");
+  });
+
+  /**
+   * The linter cuts a marker at a trailing `--` and reads what is left, so
+   * `-- squawk-ignore-file -- <rule>` is the bare whole-file marker to it,
+   * measured: two findings became none. Anything after the marker that is not a
+   * plain list of rule names is refused rather than guessed at.
+   */
+  it.each([
+    [
+      "a trailing comment after the marker",
+      "-- squawk-ignore-file -- require-concurrent-index-creation",
+    ],
+    [
+      "prose after the rule",
+      "-- squawk-ignore require-concurrent-index-creation because small",
+    ],
+    [
+      "a trailing comment after the rule",
+      "-- squawk-ignore require-concurrent-index-creation -- note",
+    ],
+  ])("refuses %s", (_label, marker) => {
+    const contents = [
+      REASON,
+      marker,
+      'CREATE INDEX "x_idx" ON "x" ("y");',
+    ].join("\n");
+    expect(
+      checkIgnoreMarkers("0031_x.sql", contents).map((v) => v.check),
+    ).toEqual(["ignore-malformed"]);
+  });
+
+  it("accepts two rule names separated by a comma", () => {
+    const contents = [
+      REASON,
+      "-- squawk-ignore require-concurrent-index-creation, adding-required-field",
+      'CREATE INDEX "x_idx" ON "x" ("y");',
+    ].join("\n");
+    expect(checkIgnoreMarkers("0031_x.sql", contents)).toEqual([]);
   });
 
   /**
@@ -335,6 +375,34 @@ describe("exitCodeFor", () => {
 
   it("exits 0 when there is nothing to report", () => {
     expect(exitCodeFor([])).toBe(0);
+  });
+});
+
+/**
+ * Only what the linter wrote to stdout is findings. A notice on stderr from a
+ * later release would otherwise make every run unparseable, which fails
+ * closed but reds every open pull request at once.
+ */
+describe("lintOutput", () => {
+  const ok = { stdout: "[]", stderr: "", error: undefined, signal: null };
+
+  it("reads findings from stdout even with a notice on stderr", () => {
+    expect(lintOutput({ ...ok, stderr: "a newer version is available" })).toBe(
+      "[]",
+    );
+  });
+
+  it("carries both streams when stdout is not findings", () => {
+    expect(
+      lintOutput({ ...ok, stdout: "", stderr: "Failed to find files" }),
+    ).toContain("Failed to find files");
+  });
+
+  it("says so when the linter could not run or was killed", () => {
+    expect(lintOutput({ ...ok, error: new Error("ENOENT") })).toContain(
+      "could not run",
+    );
+    expect(lintOutput({ ...ok, signal: "SIGKILL" })).toContain("SIGKILL");
   });
 });
 
