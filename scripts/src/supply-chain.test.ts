@@ -1,9 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
+import { listTracked } from "./check-docs-hygiene.js";
 
 /**
  * What stands between a compromised release, of an npm package or of a
@@ -63,6 +63,7 @@ interface Step {
   "continue-on-error"?: unknown;
 }
 interface Job {
+  if?: unknown;
   "continue-on-error"?: unknown;
   steps?: Step[];
 }
@@ -84,6 +85,8 @@ function auditProblems(text: string): string[] {
   if (step["continue-on-error"] !== undefined) {
     problems.push("the step has continue-on-error");
   }
+  // A required job skipped by its own condition reports as passing.
+  if (job.if !== undefined) problems.push("the job has an if:");
   if (job["continue-on-error"] !== undefined) {
     problems.push("the job has continue-on-error");
   }
@@ -96,50 +99,110 @@ function auditProblems(text: string): string[] {
   return problems;
 }
 
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /**
- * Each ignored advisory, with the reason written beside it. Parsed for the
- * list pnpm will act on, then matched to the raw line for the comment the
- * parser discards.
+ * Each item of a parsed list, with the comment written beside it. The parser
+ * gives the list pnpm will act on and discards comments, so the reason is
+ * read from the item's raw line.
  */
-function ignoreEntries(text: string): { id: string; reason: string }[] {
-  const doc = parse(text) as { auditConfig?: { ignoreGhsas?: unknown } };
-  const ids = doc.auditConfig?.ignoreGhsas;
-  if (ids === undefined) return [];
-  if (!Array.isArray(ids)) throw new Error("ignoreGhsas is not a list");
+function withReasons(
+  text: string,
+  items: unknown,
+): { item: string; reason: string }[] {
+  if (items === undefined) return [];
+  if (!Array.isArray(items)) throw new Error("expected a list");
   const lines = text.split("\n");
-  return ids.map((id: unknown) => {
+  return items.map((value: unknown) => {
+    const item = String(value);
     const raw = lines.find((l) =>
-      new RegExp(`^\\s*-\\s*["']?${String(id)}["']?(\\s|$)`).test(l),
+      new RegExp(`^\\s*-\\s*["']?${escapeRegExp(item)}["']?(\\s|$)`).test(l),
     );
-    return {
-      id: String(id),
-      reason: /#\s*(.*?)\s*$/.exec(raw ?? "")?.[1] ?? "",
-    };
+    return { item, reason: /#\s*(.*?)\s*$/.exec(raw ?? "")?.[1] ?? "" };
   });
+}
+
+function ignoreEntries(text: string): { item: string; reason: string }[] {
+  const doc = parse(text) as { auditConfig?: { ignoreGhsas?: unknown } };
+  return withReasons(text, doc.auditConfig?.ignoreGhsas);
 }
 
 const GHSA = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
 
 function ignoreProblems(text: string): string[] {
-  const problems: string[] = [];
+  const doc = parse(text) as { auditConfig?: Record<string, unknown> };
+  const problems = Object.keys(doc.auditConfig ?? {})
+    .filter((k) => k !== "ignoreGhsas")
+    .map((k) => `auditConfig.${k} ignores advisories with no reason rule`);
   const seen = new Set<string>();
-  for (const { id, reason } of ignoreEntries(text)) {
+  for (const { item: id, reason } of ignoreEntries(text)) {
     if (!GHSA.test(id)) problems.push(`${id} is not an advisory id`);
     if (seen.has(id)) problems.push(`${id} is listed twice`);
     seen.add(id);
-    if (!/\d+\.\d+\.\d+/.test(reason)) {
+    if (!/\bfixed in \S+ \d+\.\d+\.\d+/i.test(reason)) {
       problems.push(`${id} has no reason naming the version that fixes it`);
     }
   }
   return problems;
 }
 
+/** pnpm also reads settings from the root manifest, where no rule here looks. */
+function manifestProblems(json: string): string[] {
+  const pnpm = (JSON.parse(json) as { pnpm?: Record<string, unknown> }).pnpm;
+  return ["auditConfig", "minimumReleaseAge", "minimumReleaseAgeExclude"]
+    .filter((k) => pnpm?.[k] !== undefined)
+    .map((k) => `package.json sets pnpm.${k}`);
+}
+
+function releaseAgeProblems(text: string): string[] {
+  const doc = parse(text) as {
+    minimumReleaseAge?: unknown;
+    minimumReleaseAgeExclude?: unknown;
+  };
+  const problems: string[] = [];
+  if (doc.minimumReleaseAge !== 4320) {
+    problems.push(`minimumReleaseAge is ${String(doc.minimumReleaseAge)}`);
+  }
+  for (const { item, reason } of withReasons(
+    text,
+    doc.minimumReleaseAgeExclude,
+  )) {
+    if (item.includes("*")) problems.push(`${item} excludes by wildcard`);
+    if (reason === "") problems.push(`${item} is excluded with no reason`);
+  }
+  return problems;
+}
+
+/**
+ * Packages the repository says must move only in a change of their own: the
+ * genai uploader is pinned by gemini.test.ts, multer's fix changes how uploads
+ * are received, prettier moves the PDF layout digest, and react/react-dom are
+ * exact catalog pins. Inside the group, one red bump (a genai release fails
+ * gemini.test.ts) holds back every other update; excluded, each arrives as a
+ * pull request of its own.
+ */
+const DELIBERATE = [
+  "@google/genai",
+  "multer",
+  "prettier",
+  "react",
+  "react-dom",
+];
+
 interface Update {
   "package-ecosystem"?: string;
   directory?: string;
   schedule?: { interval?: string };
-  cooldown?: { "default-days"?: number };
-  groups?: Record<string, { "applies-to"?: string; "update-types"?: string[] }>;
+  cooldown?: Record<string, unknown>;
+  "open-pull-requests-limit"?: number;
+  groups?: Record<
+    string,
+    {
+      "applies-to"?: string;
+      "update-types"?: string[];
+      "exclude-patterns"?: string[];
+    }
+  >;
   "commit-message"?: { prefix?: string };
 }
 
@@ -157,16 +220,32 @@ function dependabotProblems(text: string): string[] {
     }
     if (u.schedule?.interval !== "weekly")
       problems.push(`${ecosystem}: not weekly`);
-    if (u.cooldown?.["default-days"] !== 3) {
-      problems.push(`${ecosystem}: cooldown is not 3 days`);
+    // Any other key (a per-semver period, include, exclude) narrows the cooldown.
+    if (
+      Object.keys(u.cooldown ?? {}).join() !== "default-days" ||
+      u.cooldown?.["default-days"] !== 3
+    ) {
+      problems.push(`${ecosystem}: cooldown is not exactly 3 days`);
     }
-    const grouped = Object.values(u.groups ?? {}).some(
+    // Zero turns version updates off.
+    const limit = u["open-pull-requests-limit"];
+    if (limit !== undefined && !(limit > 0)) {
+      problems.push(`${ecosystem}: open-pull-requests-limit is ${limit}`);
+    }
+    const groups = Object.values(u.groups ?? {}).filter(
       (g) =>
         g["applies-to"] === "version-updates" &&
         [...(g["update-types"] ?? [])].sort().join() === "minor,patch",
     );
-    if (!grouped)
+    if (groups.length === 0)
       problems.push(`${ecosystem}: minor and patch are not grouped`);
+    if (ecosystem === "npm") {
+      for (const name of DELIBERATE) {
+        if (!groups.some((g) => g["exclude-patterns"]?.includes(name))) {
+          problems.push(`npm: ${name} is not excluded from the group`);
+        }
+      }
+    }
     // pr-title.yml lints every PR title as a conventional commit.
     if (u["commit-message"]?.prefix !== "chore(deps)") {
       problems.push(`${ecosystem}: commit prefix is not chore(deps)`);
@@ -218,10 +297,26 @@ describe("the rules, against fixtures that must fail them", () => {
       auditProblems(base(`      - if: false\n        run: ${AUDIT}\n`)),
     ).not.toEqual([]);
     expect(auditProblems(base(""))).not.toEqual([]);
+    expect(
+      auditProblems(base(`      - run: ${AUDIT}\n`, "    if: false\n")),
+    ).not.toEqual([]);
+    expect(
+      auditProblems(
+        `jobs:\n  verify:\n    steps:\n      - run: ${AUDIT}\n      - run: pnpm install --frozen-lockfile\n`,
+      ),
+    ).not.toEqual([]);
+    expect(
+      auditProblems(
+        `jobs:\n  verify:\n    steps:\n      - run: pnpm install\n      - run: ${AUDIT}\n`,
+      ),
+    ).not.toEqual([]);
+    expect(
+      auditProblems(`jobs:\n  test:\n    steps:\n      - run: ${AUDIT}\n`),
+    ).not.toEqual([]);
   });
 
   it("an ignored advisory without a reason, or with a malformed id, is refused", () => {
-    const ok = `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # fixed in 0.35.4\n`;
+    const ok = `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # fixed in sharp 0.35.4\n`;
     expect(ignoreProblems(ok)).toEqual([]);
     expect(
       ignoreProblems(
@@ -238,21 +333,81 @@ describe("the rules, against fixtures that must fail them", () => {
         `auditConfig:\n  ignoreGhsas:\n    - CVE-2026-1 # fixed in 1.0.0\n`,
       ),
     ).not.toEqual([]);
+    // Naming only the affected version is not naming the fix.
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp 0.35.3, accepted\n`,
+      ),
+    ).not.toEqual([]);
+    // Any other ignore list skips the reason rule entirely.
+    expect(
+      ignoreProblems(`auditConfig:\n  ignoreCves:\n    - CVE-2026-0001\n`),
+    ).not.toEqual([]);
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-(rgj7 # fixed in sharp 0.35.4\n`,
+      ),
+    ).not.toEqual([]);
   });
 
-  it("a dependabot file missing an ecosystem or the cooldown is refused", () => {
+  it("the root manifest cannot carry its own audit or age settings", () => {
+    expect(manifestProblems(`{"name":"x"}`)).toEqual([]);
+    expect(
+      manifestProblems(`{"pnpm":{"auditConfig":{"ignoreCves":["CVE-1"]}}}`),
+    ).not.toEqual([]);
+    expect(manifestProblems(`{"pnpm":{"minimumReleaseAge":0}}`)).not.toEqual(
+      [],
+    );
+  });
+
+  it("a lower age, or an exclusion that is a wildcard or has no reason, is refused", () => {
+    expect(releaseAgeProblems("minimumReleaseAge: 4320\n")).toEqual([]);
+    expect(
+      releaseAgeProblems(
+        "minimumReleaseAge: 4320\nminimumReleaseAgeExclude:\n  - react # urgent fix, remove after 2026-10-01\n",
+      ),
+    ).toEqual([]);
+    expect(releaseAgeProblems("minimumReleaseAge: 1440\n")).not.toEqual([]);
+    expect(
+      releaseAgeProblems(
+        "minimumReleaseAge: 4320\nminimumReleaseAgeExclude:\n  - react\n",
+      ),
+    ).not.toEqual([]);
+    expect(
+      releaseAgeProblems(
+        "minimumReleaseAge: 4320\nminimumReleaseAgeExclude:\n  - '@types/*' # noise\n",
+      ),
+    ).not.toEqual([]);
+  });
+
+  it("every way of weakening the dependabot file is refused", () => {
+    const committed = read(".github/dependabot.yml");
+    expect(dependabotProblems(committed)).toEqual([]);
     expect(dependabotProblems("version: 2\nupdates: []\n")).toHaveLength(2);
+    const mutants: [string, string][] = [
+      ["version: 2", "version: 1"],
+      ["interval: weekly", "interval: monthly"],
+      ["default-days: 3", "default-days: 1"],
+      ["default-days: 3", "default-days: 3\n      semver-patch-days: 0"],
+      ["default-days: 3", "default-days: 3\n      exclude:\n        - '*'"],
+      ["applies-to: version-updates", "applies-to: security-updates"],
+      ["          - patch\n", ""],
+      ["prefix: chore(deps)", "prefix: deps"],
+      ["    schedule:", "    open-pull-requests-limit: 0\n    schedule:"],
+      ['          - "@google/genai"\n', ""],
+    ];
+    for (const [from, to] of mutants) {
+      const mutated = committed.replace(from, to);
+      expect(mutated, `mutant did not apply: ${from}`).not.toBe(committed);
+      expect(dependabotProblems(mutated), `${from} -> ${to}`).not.toEqual([]);
+    }
   });
 });
 
 describe("the committed configuration", () => {
-  const workflows = execFileSync(
-    "git",
-    ["ls-files", "--full-name", "--", ":/.github/workflows"],
-    { cwd: repoRoot, encoding: "utf8" },
-  )
-    .split("\n")
-    .filter((f) => /\.ya?ml$/.test(f));
+  const workflows = listTracked(repoRoot).filter((f) =>
+    /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f),
+  );
 
   it("reads the workflows it is meant to read", () => {
     expect(workflows.length).toBeGreaterThan(0);
@@ -277,10 +432,8 @@ describe("the committed configuration", () => {
   });
 
   it("a release must be three days old before pnpm resolves to it", () => {
-    const doc = parse(read("pnpm-workspace.yaml")) as {
-      minimumReleaseAge?: number;
-    };
-    expect(doc.minimumReleaseAge).toBe(4320);
+    expect(releaseAgeProblems(read("pnpm-workspace.yaml"))).toEqual([]);
+    expect(manifestProblems(read("package.json"))).toEqual([]);
   });
 
   it("dependabot proposes grouped updates after a cooldown", () => {

@@ -238,7 +238,10 @@ jobs:
       # A known high or critical advisory in a production dependency blocks the
       # merge. Last in the job because it asks the registry about code this PR
       # may not have touched: a new advisory against an existing dependency
-      # should not hide the categories above.
+      # should not hide the categories above. Its answer comes from the
+      # registry's audit service and can change without a commit, so a red run
+      # that reports a registry error rather than an advisory is an outage:
+      # re-run it.
       #
       # To unblock one: bump the dependency, or add its GHSA id to
       # `auditConfig.ignoreGhsas` in pnpm-workspace.yaml with a reason on the

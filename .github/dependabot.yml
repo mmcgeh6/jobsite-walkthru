@@ -24,6 +24,17 @@ updates:
         update-types:
           - minor
           - patch
+        # Each of these moves only in a change of its own, so each arrives as
+        # its own pull request rather than holding the group back: the genai
+        # uploader is pinned by gemini.test.ts, a multer bump changes how
+        # uploads are received, prettier moves the PDF layout digest, and react
+        # and react-dom are exact catalog pins.
+        exclude-patterns:
+          - "@google/genai"
+          - multer
+          - prettier
+          - react
+          - react-dom
     commit-message:
       prefix: chore(deps)
 

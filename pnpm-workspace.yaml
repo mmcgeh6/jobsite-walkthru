@@ -44,10 +44,10 @@ minimumReleaseAge: 4320
 # change of its own, tested on the upload flow, not a line in this list.
 auditConfig:
   ignoreGhsas:
-    - GHSA-wc9g-mqfw-jrwm # multer 2.2.0, crafted field names can stall the API; upload routes need a signed-in session. Fixed in multer 2.3.0
-    - GHSA-535w-7cp7-47q4 # multer 2.2.0, an oversized array index in a field name, same exposure as above. Fixed in multer 2.3.0
-    - GHSA-qfvm-cv95-jqjf # multer 2.2.0, each aborted upload to disk storage leaks a file descriptor; signed-in uploads only. Fixed in multer 2.3.0
-    - GHSA-rgj7-g3m4-5g8c # sharp 0.35.3, libheif flaws; sharp only receives photos already sniffed as JPEG or PNG, HEIC is converted first. Fixed in sharp 0.35.4
+    - GHSA-wc9g-mqfw-jrwm # multer 2.2.0, one request with crafted field names crashes the API process; upload routes need a signed-in session. Fixed in multer 2.3.0
+    - GHSA-535w-7cp7-47q4 # multer 2.2.0, an oversized array index in a field name blocks the API process; signed-in session needed as above. Fixed in multer 2.3.0
+    - GHSA-qfvm-cv95-jqjf # multer 2.2.0, every interrupted upload leaks a descriptor that holds its partial file's disk space until the API restarts. Fixed in multer 2.3.0
+    - GHSA-rgj7-g3m4-5g8c # sharp 0.35.3, libheif flaws; sharp decodes only JPEG and PNG here (uploads are sniffed, HEIC converted first, frames come from ffmpeg). Fixed in sharp 0.35.4
 
 packages:
   - artifacts/*
