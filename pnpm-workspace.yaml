@@ -3,21 +3,27 @@
 # ============================================================================
 #
 # This setting requires that any npm package version must have been published
-# for at least 1 day (1440 minutes) before pnpm will allow installing it.
+# for at least 3 days (4320 minutes) before pnpm will allow installing it.
 # This is a critical defense against supply-chain attacks. In most cases,
-# malicious npm releases are discovered and pulled within hours, so a 1-day
+# malicious npm releases are discovered and pulled within hours, so a 3-day
 # delay provides a strong safety buffer.
+#
+# It binds when pnpm RESOLVES a version: `pnpm add`, `pnpm update`, or an
+# install that has to change the lockfile. A `--frozen-lockfile` install, which
+# is what CI and the deploy run, installs exactly what the lockfile names and
+# does not re-check ages, so the check happens when a version first enters the
+# lockfile, on a developer's machine or in a dependency update pull request.
 #
 # DO NOT DISABLE THIS SETTING. Removing or setting it to 0 is considered
 # extremely dangerous and leaves the entire workspace vulnerable to supply-
 # chain attacks, which have been the #1 vector for npm ecosystem compromises.
 #
-# If you absolutely need to install a package before the 1-day window has
+# If you absolutely need to install a package before the 3-day window has
 # passed (e.g. an urgent security bugfix), you can add it to the
 # `minimumReleaseAgeExclude` allowlist below. Only consider doing this for
 # packages released by trusted organizations with an impeccable security
 # posture (e.g. Replit packsges, react from Meta, typescript from Microsoft). Even then,
-# remove the exclusion once the 1-day window has passed.
+# remove the exclusion once the 3-day window has passed.
 #
 # Example:
 #   minimumReleaseAgeExclude:
@@ -25,7 +31,23 @@
 #     - typescript
 #
 # ============================================================================
-minimumReleaseAge: 1440
+minimumReleaseAge: 4320
+
+# Advisories `pnpm audit --prod --audit-level=high` in CI knowingly tolerates.
+# Every entry carries its reason on the same line, naming the version that
+# fixes it, and supply-chain.test.ts fails on an entry without one. `pnpm add`
+# rewrites this file and strips comments: check the diff after it. Remove an
+# entry as soon as the dependency is at or past the fixed version.
+#
+# multer's fix also changes how uploads are received (a file exactly at the
+# size limit is accepted, filenames are decoded differently), so its bump is a
+# change of its own, tested on the upload flow, not a line in this list.
+auditConfig:
+  ignoreGhsas:
+    - GHSA-wc9g-mqfw-jrwm # multer 2.2.0, crafted field names can stall the API; upload routes need a signed-in session. Fixed in multer 2.3.0
+    - GHSA-535w-7cp7-47q4 # multer 2.2.0, an oversized array index in a field name, same exposure as above. Fixed in multer 2.3.0
+    - GHSA-qfvm-cv95-jqjf # multer 2.2.0, each aborted upload to disk storage leaks a file descriptor; signed-in uploads only. Fixed in multer 2.3.0
+    - GHSA-rgj7-g3m4-5g8c # sharp 0.35.3, libheif flaws; sharp only receives photos already sniffed as JPEG or PNG, HEIC is converted first. Fixed in sharp 0.35.4
 
 packages:
   - artifacts/*

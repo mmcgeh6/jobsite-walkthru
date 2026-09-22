@@ -1,0 +1,43 @@
+# Weekly dependency updates for the pnpm workspace and for the pinned Actions.
+#
+# The cooldown holds a new release back for three days before an update is
+# proposed, matching `minimumReleaseAge` in pnpm-workspace.yaml, which would
+# refuse a younger version anyway. It applies to version updates only; GitHub
+# never delays a security update with it.
+#
+# Minor and patch releases arrive as one grouped pull request per ecosystem, a
+# major release as its own. The `chore(deps)` prefix is there because
+# pr-title.yml lints every pull request title as a conventional commit.
+#
+# supply-chain.test.ts fails if any of this is dropped.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      npm-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: chore(deps)
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      actions-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: chore(deps)

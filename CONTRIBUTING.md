@@ -123,7 +123,7 @@ commits on your branch can be scratch — they get collapsed.
 - **Never commit secrets.** `.env`, tokens, API keys, and credentials stay out
   of git. Use `.env.example` (values blanked) to document required variables.
 - **Do not weaken the supply-chain guard.** `pnpm-workspace.yaml` sets
-  `minimumReleaseAge: 1440` (a 24-hour quarantine on new npm releases). Do not
+  `minimumReleaseAge: 4320` (a 3-day quarantine on new npm releases). Do not
   lower it, disable it, or add packages to the exclude list to route around it.
   If a security fix is genuinely blocked by the window, raise it in review.
 - The upload and report endpoints are behind `requireAuth`, which
