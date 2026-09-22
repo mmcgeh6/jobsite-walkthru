@@ -162,15 +162,9 @@ async function preflight(migrateUrl: string): Promise<void> {
     isRefusalSkipped(process.env),
   );
   const said = describeSettings(reported, REQUIRED_SETTINGS);
-  const wanted = describeSettings(
-    new Map(
-      Object.entries(REQUIRED_SETTINGS).map(([name, value]) => [
-        name,
-        String(value),
-      ]),
-    ),
-    REQUIRED_SETTINGS,
-  );
+  const wanted = Object.entries(REQUIRED_SETTINGS)
+    .map(([name, value]) => `${name}=${value}ms`)
+    .join(", ");
 
   if (verdict === "ok") {
     console.log(`migrate: the migration connection carries ${said}`);

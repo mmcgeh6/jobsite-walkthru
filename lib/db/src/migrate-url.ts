@@ -72,11 +72,11 @@ export const LOCK_TIMEOUT_MS = 5_000;
  * table held `ACCESS EXCLUSIVE` for as long as it took.
  *
  * WHY 30000: it is the budget a project manager's own request already lives
- * under, through the runtime pool's `STATEMENT_TIMEOUT_MS`. There is no
- * argument for a migration statement being allowed to run longer than a
- * request, and tying the two means lowering one lowers both rather than leaving
- * a stale pair. The tests read the real constant rather than a copy of the
- * number, so the relationship is checked rather than remembered.
+ * under, the runtime pool's `STATEMENT_TIMEOUT_MS`. There is no argument for a
+ * migration statement being allowed to run longer than a request. It is a
+ * COPY, because this file imports nothing from the package, and a test requires
+ * the two to be equal, so changing one fails the suite until the other follows
+ * rather than leaving a stale pair.
  *
  * IT IS NOT THE SUM OF THIS AND THE WAIT. Postgres measures this from the
  * moment the command arrives at the server, so the lock wait is INSIDE it: a
@@ -311,7 +311,8 @@ export function describeSettings(
   return Object.keys(required)
     .map((name) => {
       const value = reported.get(name);
-      return `${name}=${value === undefined ? "no such setting" : `${value}ms`}`;
+      if (value === undefined) return `${name}=no such setting`;
+      return `${name}=${/^\d+$/.test(value) ? `${value}ms` : value}`;
     })
     .join(", ");
 }

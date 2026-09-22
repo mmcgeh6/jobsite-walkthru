@@ -18,12 +18,15 @@ import {
   IGNORE_REASON_PREFIX,
   POSITIVE_CONTROL_RULE,
   addedJournalTags,
+  checkConcurrently,
   checkIgnoreMarkers,
   checkMigrationSql,
   createSquawk,
+  exitCodeFor,
   migrationFileSet,
   positiveControl,
   type SquawkAccess,
+  type Violation,
 } from "./check-migration-sql.js";
 import { createGit } from "./check-migrations.js";
 import { scrubbedGitEnv, spawnGate, withFixtureRepo } from "./test-support.js";
@@ -34,6 +37,23 @@ const REPO_ROOT = path.resolve(
 );
 
 const REASON = `${IGNORE_REASON_PREFIX} the table holds nine rows, so the build is microseconds`;
+
+const journalOf = (...tags: string[]) =>
+  JSON.stringify(
+    {
+      version: "7",
+      dialect: "postgresql",
+      entries: tags.map((tag, idx) => ({
+        idx,
+        version: "7",
+        when: 1784863221672 + idx,
+        tag,
+        breakpoints: true,
+      })),
+    },
+    null,
+    2,
+  );
 
 describe("the opt-out marker rules", () => {
   it("accepts a marker that names a rule and carries a reason above it", () => {
@@ -74,6 +94,42 @@ describe("the opt-out marker rules", () => {
     const violations = checkIgnoreMarkers("0031_x.sql", contents);
     expect(violations).toHaveLength(1);
     expect(violations[0]!.check).toBe("ignore-names-no-rule");
+    // The statement form covers the next statement, not the file, and the
+    // message has to say which one it is looking at.
+    expect(violations[0]!.message).toContain("the next statement");
+    expect(violations[0]!.message).not.toContain("this file");
+  });
+
+  /**
+   * THE LINTER HONOURS MORE SPELLINGS THAN A WHOLE-LINE COMMENT, measured
+   * against the real binary: a block comment, a block comment split over
+   * lines, and a marker trailing a statement all silence their rules. A bare
+   * `/* squawk-ignore-file *\/` silences every rule in the file with no rule
+   * named and no reason given, so every other spelling is refused outright
+   * rather than parsed: the one this gate can hold to a rule and a reason is
+   * the only one it accepts.
+   */
+  it.each([
+    ["a block comment", "/* squawk-ignore-file */"],
+    [
+      "a block comment naming a rule",
+      "/* squawk-ignore require-concurrent-index-creation */",
+    ],
+    [
+      "a marker trailing a statement",
+      'CREATE INDEX "x_idx" ON "x" ("y"); -- squawk-ignore require-concurrent-index-creation',
+    ],
+    ["a block comment split over lines", "/*\n  squawk-ignore-file\n*/"],
+  ])("refuses %s, which the linter honours", (_label, marker) => {
+    const contents = [
+      REASON,
+      marker,
+      'CREATE INDEX "x_idx" ON "x" ("y");',
+    ].join("\n");
+    const checks = checkIgnoreMarkers("0031_x.sql", contents).map(
+      (v) => v.check,
+    );
+    expect(checks).toEqual(["ignore-placement"]);
   });
 
   /**
@@ -166,31 +222,19 @@ describe("the opt-out marker rules", () => {
 });
 
 describe("which files the gate lints", () => {
-  const entry = (idx: number, tag: string) => ({
-    idx,
-    version: "7",
-    when: 1784863221672 + idx,
-    tag,
-    breakpoints: true,
-  });
-  const journal = (...tags: string[]) =>
-    JSON.stringify({
-      version: "7",
-      dialect: "postgresql",
-      entries: tags.map((t, i) => entry(i, t)),
-    });
-
   it("names the tags this branch added to the journal", () => {
     expect(
       addedJournalTags(
-        journal("0000_a", "0001_b"),
-        journal("0000_a", "0001_b", "0002_c"),
+        journalOf("0000_a", "0001_b"),
+        journalOf("0000_a", "0001_b", "0002_c"),
       ),
     ).toEqual(["0002_c"]);
   });
 
   it("names nothing when the journal did not grow", () => {
-    expect(addedJournalTags(journal("0000_a"), journal("0000_a"))).toEqual([]);
+    expect(addedJournalTags(journalOf("0000_a"), journalOf("0000_a"))).toEqual(
+      [],
+    );
   });
 
   /**
@@ -207,6 +251,83 @@ describe("which files the gate lints", () => {
     expect(migrationFileSet(["lib/db/drizzle/0031_a.sql"], ["0031_a"])).toEqual(
       ["lib/db/drizzle/0031_a.sql"],
     );
+  });
+});
+
+/**
+ * drizzle applies every pending migration inside ONE transaction, and
+ * CONCURRENTLY cannot run inside one. Measured against the real binary, the
+ * linter reports nothing for a one-statement `CREATE INDEX CONCURRENTLY IF NOT
+ * EXISTS` file or for any `DROP INDEX CONCURRENTLY`, so without this a green
+ * gate would pass exactly the SQL that fails every deploy, and it is the fix
+ * the linter's own hint suggests.
+ */
+describe("CONCURRENTLY, which cannot run in a migration here", () => {
+  it.each([
+    [
+      "an index built concurrently",
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS "x_idx" ON "x" ("y");',
+    ],
+    ["an index dropped concurrently", 'DROP INDEX CONCURRENTLY "x_idx";'],
+    ["a reindex run concurrently", 'REINDEX INDEX CONCURRENTLY "x_idx";'],
+    ["lower case", 'create index concurrently "x_idx" on "x" ("y");'],
+  ])("refuses %s", (_label, sql) => {
+    const violations = checkConcurrently("0031_x.sql", `-- header\n${sql}\n`);
+    expect(violations.map((v) => v.check)).toEqual(["concurrently"]);
+    expect(violations[0]!.message).toContain("0031_x.sql:2");
+    expect(violations[0]!.message).toContain("one transaction");
+  });
+
+  /**
+   * A header explaining why CONCURRENTLY is not used, which is exactly what
+   * migration 0030 carries, is prose rather than SQL.
+   */
+  it.each([
+    ["a line comment", "-- CREATE INDEX CONCURRENTLY is not available here"],
+    ["a block comment", "/* CONCURRENTLY cannot run in a transaction */"],
+    ["a block comment over lines", "/*\n CONCURRENTLY\n*/"],
+  ])("says nothing about %s", (_label, comment) => {
+    expect(
+      checkConcurrently(
+        "0031_x.sql",
+        `${comment}\nCREATE TABLE "x" ("a" text);`,
+      ),
+    ).toEqual([]);
+  });
+
+  it("does not match a word that merely contains it", () => {
+    expect(
+      checkConcurrently(
+        "0031_x.sql",
+        'ALTER TABLE "x" ADD COLUMN "concurrently_seen" text;',
+      ),
+    ).toEqual([]);
+  });
+});
+
+/**
+ * 2 for a run that checked less than it was asked to, 1 for a finding. A run
+ * carrying both is still blind for part of its set, and that is the answer
+ * that needs a different fix.
+ */
+describe("exitCodeFor", () => {
+  const v = (...checks: Violation["check"][]): Violation[] =>
+    checks.map((check) => ({ check, message: "" }));
+
+  it.each<[Violation["check"][], number]>([
+    [["positive-control"], 2],
+    [["unreadable"], 2],
+    [["lint", "unreadable"], 2],
+    [["lint"], 1],
+    [["concurrently"], 1],
+    [["ignore-placement"], 1],
+    [["ignore-without-reason"], 1],
+  ])("%j exits %i", (checks, code) => {
+    expect(exitCodeFor(v(...checks))).toBe(code);
+  });
+
+  it("exits 0 when there is nothing to report", () => {
+    expect(exitCodeFor([])).toBe(0);
   });
 });
 
@@ -307,23 +428,6 @@ function withMigrationRepo(
   });
 }
 
-const journalOf = (...tags: string[]) =>
-  JSON.stringify(
-    {
-      version: "7",
-      dialect: "postgresql",
-      entries: tags.map((tag, idx) => ({
-        idx,
-        version: "7",
-        when: 1784863221672 + idx,
-        tag,
-        breakpoints: true,
-      })),
-    },
-    null,
-    2,
-  );
-
 const CLEAN_SQL =
   'CREATE TABLE "widgets" (\n\t"id" serial PRIMARY KEY NOT NULL,\n\t"name" text\n);\n';
 const INDEX_SQL = 'CREATE INDEX "widgets_name_idx" ON "widgets" ("name");\n';
@@ -371,8 +475,9 @@ describe("the gate against a real repository", () => {
       (root, baseRef) => {
         const { violations } = run(root, baseRef);
         expect(violations.map((v) => v.check)).toContain("lint");
+        // The linter counts lines from 0; the statement is on line 1.
         expect(violations.map((v) => v.message).join("\n")).toContain(
-          "require-concurrent-index-creation",
+          "0001_idx.sql:1 [require-concurrent-index-creation]",
         );
       },
     );
@@ -425,7 +530,7 @@ describe("the gate against a real repository", () => {
   });
 
   /**
-   * The acceptance criterion this repository could not otherwise satisfy: 22 of
+   * The acceptance criterion this repository could not otherwise satisfy: nine of
    * its 32 existing migrations produce findings, so a gate that linted the
    * whole directory could never be green.
    */
@@ -523,6 +628,69 @@ describe("the gate against a real repository", () => {
       (root, baseRef) => {
         expect(run(root, baseRef).violations.map((v) => v.check)).toEqual([
           "ignore-names-no-rule",
+        ]);
+      },
+    );
+  });
+
+  /**
+   * A file on disk the linter gave no findings answer for. Treating that as
+   * an empty answer would put the file in the linted list having read nothing.
+   */
+  it("refuses when the linter does not answer for a file in the set", () => {
+    withMigrationRepo(
+      { "lib/db/drizzle/meta/_journal.json": journalOf() },
+      {
+        "lib/db/drizzle/meta/_journal.json": journalOf("0000_widgets"),
+        "lib/db/drizzle/0000_widgets.sql": CLEAN_SQL,
+      },
+      (root, baseRef) => {
+        const real = createSquawk();
+        const squawk: SquawkAccess = {
+          lint: (p) =>
+            p.includes("positive-control")
+              ? real.lint(p)
+              : "Failed to find files for provided patterns",
+        };
+        const { violations, linted } = checkMigrationSql({
+          repoRoot: root,
+          baseRef,
+          git: createGit(root),
+          squawk,
+        });
+        expect(violations.map((v) => v.check)).toEqual(["unreadable"]);
+        expect(violations[0]!.message).toContain("0000_widgets.sql");
+        expect(linted).toEqual([]);
+      },
+    );
+  });
+
+  it("refuses a concurrent index the linter itself lets through", () => {
+    withMigrationRepo(
+      { "lib/db/drizzle/meta/_journal.json": journalOf() },
+      {
+        "lib/db/drizzle/meta/_journal.json": journalOf("0000_idx"),
+        "lib/db/drizzle/0000_idx.sql":
+          'CREATE INDEX CONCURRENTLY IF NOT EXISTS "widgets_name_idx" ON "widgets" ("name");\n',
+      },
+      (root, baseRef) => {
+        expect(run(root, baseRef).violations.map((v) => v.check)).toEqual([
+          "concurrently",
+        ]);
+      },
+    );
+  });
+
+  it("refuses a block-comment opt-out through the real linter", () => {
+    withMigrationRepo(
+      { "lib/db/drizzle/meta/_journal.json": journalOf() },
+      {
+        "lib/db/drizzle/meta/_journal.json": journalOf("0000_idx"),
+        "lib/db/drizzle/0000_idx.sql": `/* squawk-ignore-file */\n${INDEX_SQL}`,
+      },
+      (root, baseRef) => {
+        expect(run(root, baseRef).violations.map((v) => v.check)).toEqual([
+          "ignore-placement",
         ]);
       },
     );

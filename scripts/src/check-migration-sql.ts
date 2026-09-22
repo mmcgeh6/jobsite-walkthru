@@ -1,6 +1,6 @@
 /**
- * Reads the migration SQL this branch adds, and refuses the shapes that hold a
- * lock on a live table.
+ * Reads the migration SQL this branch adds, and refuses the lock-taking shapes
+ * the linter recognises, plus one it lets through.
  *
  * WHY A LINTER AND NOT A REVIEW. Migrations run at Render's preDeploy step,
  * against the live database, before the new image serves. A queued
@@ -10,6 +10,11 @@
  * long the connection may WAIT for a lock and how long any one statement may
  * run; neither of those can say anything about what the statement then does
  * once it holds the lock. That is what this reads.
+ *
+ * WHAT IT DOES NOT SEE. The linter's rules are about DDL. It reports nothing
+ * for `LOCK TABLE`, an `UPDATE` or `DELETE` over a whole table, `TRUNCATE`, or
+ * DDL inside a `DO $$` body, all measured, so a green run says the DDL shapes
+ * it knows are absent and nothing more.
  *
  * IT READS THE CHANGE SET, NOT THE DIRECTORY, and that is a requirement rather
  * than an optimisation. Nine of the thirty-two migrations already applied here
@@ -66,6 +71,8 @@ export interface Violation {
     | "ignore-without-reason"
     | "ignore-names-no-rule"
     | "ignore-separator"
+    | "ignore-placement"
+    | "concurrently"
     | "unreadable"
     | "positive-control";
   message: string;
@@ -195,12 +202,20 @@ const MARKER = /^--\s*squawk-ignore(-file)?\b(.*)$/;
 /**
  * The rules about opt-out markers, which the linter itself cannot enforce.
  *
- * Two of the three are about a marker that suppresses MORE than it appears to.
+ * Most of them are about a marker that suppresses MORE than it appears to.
  * A bare `-- squawk-ignore-file` silences every rule in the file, measured: two
  * violations became zero findings. The colon spelling silences nothing at all
  * while reading like a suppression, also measured: the linter reads the rule
  * name as part of an unparseable list, raises `unused-ignore`, and still raises
  * the rule.
+ *
+ * ONLY ONE SPELLING IS ACCEPTED: the marker alone on its own `--` line. The
+ * linter also honours it inside a block comment, split over the lines of one,
+ * and trailing a statement, all measured, and a bare `/* squawk-ignore-file *\/`
+ * silences the whole file. Parsing every form the linter reads would be a
+ * second parser to keep in step with the first, so any other occurrence of the
+ * marker word is refused, including one in prose, which is the safe direction
+ * to be wrong in.
  */
 export function checkIgnoreMarkers(
   file: string,
@@ -210,11 +225,24 @@ export function checkIgnoreMarkers(
   const violations: Violation[] = [];
 
   lines.forEach((line, index) => {
-    const match = MARKER.exec(line.trim());
-    if (!match) return;
-
     const where = `${file}:${index + 1}`;
-    const [, , rest] = match;
+    const match = MARKER.exec(line.trim());
+    if (!match) {
+      if (line.includes("squawk-ignore")) {
+        violations.push({
+          check: "ignore-placement",
+          message:
+            `${where} carries the opt-out marker somewhere other than alone on its own '--' line.\n` +
+            `  The linter honours it there too, in a block comment or after a statement, and\n` +
+            `  this gate cannot hold that form to a named rule and a stated reason.\n` +
+            `  Fix: put '-- squawk-ignore <rule>' on its own line directly above the statement,\n` +
+            `  with '${IGNORE_REASON_PREFIX} <why>' on the line above that.`,
+        });
+      }
+      return;
+    }
+
+    const [, wholeFile, rest] = match;
 
     if (rest.startsWith(":")) {
       violations.push({
@@ -232,8 +260,8 @@ export function checkIgnoreMarkers(
       violations.push({
         check: "ignore-names-no-rule",
         message:
-          `${where} names no rule, so it silences every rule in this file.\n` +
-          `  That reads as a narrow exception and is not one: a file carrying it is no longer\n` +
+          `${where} names no rule, so it silences every rule ${wholeFile ? "in this file" : "on the next statement"}.\n` +
+          `  That reads as a narrow exception and is not one: what it covers is no longer\n` +
           `  checked for anything, including a rule written after the marker was added.\n` +
           `  Fix: name the rules, as in '-- squawk-ignore ${POSITIVE_CONTROL_RULE}'.`,
       });
@@ -256,6 +284,42 @@ export function checkIgnoreMarkers(
     }
   });
 
+  return violations;
+}
+
+/**
+ * CONCURRENTLY, refused here because the linter lets it through.
+ *
+ * drizzle applies every pending migration inside ONE transaction, and
+ * CONCURRENTLY cannot run inside one, so a migration using it fails the deploy
+ * at the preDeploy step, every time. Measured against the real binary with
+ * `assume_in_transaction` on: a one-statement `CREATE INDEX CONCURRENTLY IF NOT
+ * EXISTS` file and any `DROP INDEX CONCURRENTLY` produce no finding at all. It
+ * is also the fix the linter's own hint names for a plain CREATE INDEX, which
+ * is how somebody would write one.
+ *
+ * Comments are removed first, keeping line numbers, because a header saying
+ * why CONCURRENTLY is not used is prose rather than SQL.
+ */
+export function checkConcurrently(file: string, contents: string): Violation[] {
+  const code = contents
+    .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\n]/g, " "))
+    .split("\n")
+    .map((line) => line.replace(/--.*$/, ""));
+
+  const violations: Violation[] = [];
+  code.forEach((line, index) => {
+    if (!/\bconcurrently\b/i.test(line)) return;
+    violations.push({
+      check: "concurrently",
+      message:
+        `${file}:${index + 1} uses CONCURRENTLY, which cannot run inside a transaction.\n` +
+        `  Every pending migration here runs inside one transaction, so this fails the deploy\n` +
+        `  at the preDeploy step. The linter does not report it.\n` +
+        `  Fix: the plain statement, with '${IGNORE_REASON_PREFIX} <why the table is small enough>'\n` +
+        `  and '-- squawk-ignore <rule>' above it, the way migration 0030 reasons about its index.`,
+    });
+  });
   return violations;
 }
 
@@ -340,7 +404,10 @@ export function checkMigrationSql(options: CheckOptions): CheckResult {
       continue;
     }
 
-    violations.push(...checkIgnoreMarkers(file, contents));
+    violations.push(
+      ...checkIgnoreMarkers(file, contents),
+      ...checkConcurrently(file, contents),
+    );
 
     // ONE FILE PER INVOCATION. Given several paths the linter drops the ones
     // that match nothing as long as one matches, and reports success; alone, a
@@ -362,8 +429,12 @@ export function checkMigrationSql(options: CheckOptions): CheckResult {
         check: "lint",
         message:
           `${file}:${finding.line + 1} [${finding.rule_name}] ${finding.message}\n` +
-          `  This runs at the preDeploy step against the live database, where the lock it takes\n` +
-          `  blocks readers as well as writers until the whole migration run commits.\n` +
+          `  This runs at the preDeploy step against the live database, and the lock it takes\n` +
+          `  is held until the whole migration run commits.\n` +
+          (/concurrent/.test(finding.rule_name)
+            ? `  CONCURRENTLY is not the fix here: every pending migration runs in one transaction,\n` +
+              `  where it cannot run.\n`
+            : "") +
           `  If it is safe here, say why: put '${IGNORE_REASON_PREFIX} <reason>' above\n` +
           `  '-- squawk-ignore ${finding.rule_name}'.`,
       });
@@ -371,6 +442,12 @@ export function checkMigrationSql(options: CheckOptions): CheckResult {
   }
 
   return { violations, linted };
+}
+
+/** 0 clean, 1 a finding, 2 when any part of the set was not checked. */
+export function exitCodeFor(violations: readonly Violation[]): number {
+  if (violations.length === 0) return 0;
+  return violations.some((v) => BLIND_CHECKS.has(v.check)) ? 2 : 1;
 }
 
 function refuse(message: string): never {
@@ -442,9 +519,7 @@ function main(): void {
   for (const violation of result.violations) {
     console.error(`[${violation.check}] ${violation.message}\n`);
   }
-  process.exit(
-    result.violations.some((v) => BLIND_CHECKS.has(v.check)) ? 2 : 1,
-  );
+  process.exit(exitCodeFor(result.violations));
 }
 
 // Only run when invoked directly, so the test file can import the checks. The

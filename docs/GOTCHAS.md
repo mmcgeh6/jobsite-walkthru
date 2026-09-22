@@ -2018,14 +2018,15 @@ statement, with values filtered by token shape before anything is hashed.
 
 <a id="the-migrate-script-bounds-lock-timeout"></a>
 
-## The migrate script bounds lock_timeout through the URL
+## The migrate script bounds lock_timeout and statement_timeout through the URL
 
 **The `migrate` script is not `drizzle-kit` any more, and the reason is the
 only lever this repository has over that connection.** It runs
-`lib/db/src/migrate.ts`, which puts `lock_timeout` on the URL, asks the server
-what it applied, and only then spawns drizzle-kit. Migration DDL needs
-`ACCESS EXCLUSIVE`, and a QUEUED `ACCESS EXCLUSIVE` blocks every later reader
-as well as every writer, so the risk is the WAIT rather than the DDL.
+`lib/db/src/migrate.ts`, which puts `lock_timeout` and `statement_timeout` on
+the URL, asks the server what it applied, and only then spawns drizzle-kit.
+Migration DDL needs `ACCESS EXCLUSIVE`, and a QUEUED `ACCESS EXCLUSIVE` blocks
+every later reader as well as every writer, so the first risk is the WAIT; the
+second bound, below, is for the statement that gets its lock and then runs.
 
 **The URL is the channel because nothing else is.** drizzle-kit, given a
 `url`, does `new Pool({ connectionString: url, max: 1 })` and treats that
@@ -2053,8 +2054,9 @@ wait that long several times over while holding what it already took.
 one cannot.** `lock_timeout` bounds the WAIT; `statement_timeout` bounds the
 whole statement, waiting included, so it is the one that ends a statement that
 got its lock and then ran for ever. It is 30000, the budget a project manager's
-own request already lives under, read from the runtime pool's constant rather
-than copied. It is NOT the sum of the two: Postgres measures it from when the
+own request already lives under. It is a copy of the runtime pool's
+`STATEMENT_TIMEOUT_MS`, and a test requires the two to be equal, so changing
+one fails the suite until the other follows. It is NOT the sum of the two: Postgres measures it from when the
 command arrives, so a statement that waits the full five seconds has
 twenty-five left rather than thirty. Neither bounds how long a lock is HELD,
 which is decided by what the statement does and is what the migration SQL gate

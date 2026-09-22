@@ -381,7 +381,7 @@ describe("the environment the migration child runs with", () => {
  * The DECISION, not the flag that feeds it. A battery removed the refusal and
  * every test stayed green, because the runner self-executes and the only
  * instrument available was a regex over its text, which cannot tell
- * `if (isExpected(...))` from `if (true)`. All six cells are asserted here.
+ * `if (isExpected(...))` from `if (true)`. Every cell is asserted here.
  */
 describe("classifyPreflight", () => {
   const both = (lock: string | undefined, statement: string | undefined) => {
@@ -501,6 +501,23 @@ describe("describeSettings", () => {
     expect(
       describeSettings(new Map([[LOCK_TIMEOUT_PARAM, "5000"]]), SETTINGS),
     ).toBe("lock_timeout=5000ms, statement_timeout=no such setting");
+  });
+
+  /**
+   * The reading is printed as the server gave it. A `SHOW`-style answer
+   * already carries its unit, and `5sms` in a deploy log reads as a typo
+   * rather than as the evidence it is.
+   */
+  it("does not add a unit to a reading that carries its own", () => {
+    expect(
+      describeSettings(
+        new Map([
+          [LOCK_TIMEOUT_PARAM, "5s"],
+          [STATEMENT_TIMEOUT_PARAM, "30000"],
+        ]),
+        SETTINGS,
+      ),
+    ).toBe("lock_timeout=5s, statement_timeout=30000ms");
   });
 
   it("describes what was required even when nothing came back", () => {
