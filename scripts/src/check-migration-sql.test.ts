@@ -326,6 +326,7 @@ describe("CONCURRENTLY, which cannot run in a migration here", () => {
     ["a line comment", "-- CREATE INDEX CONCURRENTLY is not available here"],
     ["a block comment", "/* CONCURRENTLY cannot run in a transaction */"],
     ["a block comment over lines", "/*\n CONCURRENTLY\n*/"],
+    ["a nested block comment", "/* outer /* inner */ CONCURRENTLY */"],
   ])("says nothing about %s", (_label, comment) => {
     expect(
       checkConcurrently(
@@ -349,6 +350,43 @@ describe("CONCURRENTLY, which cannot run in a migration here", () => {
         'ALTER TABLE "x" ADD COLUMN "concurrently_seen" text;',
       ),
     ).toEqual([]);
+  });
+
+  /**
+   * Refusing valid SQL here has no way out: the opt-out markers belong to the
+   * linter, and this check is not the linter.
+   */
+  it.each([
+    [
+      "a string literal",
+      "COMMENT ON TABLE \"x\" IS 'Rows may be edited concurrently';",
+    ],
+    ["a quoted identifier", 'ALTER TABLE "x" ADD COLUMN "concurrently" text;'],
+    [
+      "a materialized view refresh, which Postgres runs inside a transaction",
+      'REFRESH MATERIALIZED VIEW CONCURRENTLY "x_mv";',
+    ],
+  ])("says nothing about %s", (_label, sql) => {
+    expect(checkConcurrently("0031_x.sql", `${sql}\n`)).toEqual([]);
+  });
+
+  it.each([
+    [
+      "after a string holding a comment marker",
+      'SELECT \'--\';\nSELECT \'--\'; CREATE INDEX CONCURRENTLY "x_idx" ON "x" ("y");',
+    ],
+    [
+      "after a string holding a block comment opener",
+      "SELECT '/*';\nDROP INDEX CONCURRENTLY \"x_idx\";",
+    ],
+    [
+      "inside a dollar-quoted body, which executes",
+      'DO $$\nBEGIN CREATE INDEX CONCURRENTLY "x_idx" ON "x" ("y"); END $$;',
+    ],
+  ])("still refuses it %s", (_label, sql) => {
+    const violations = checkConcurrently("0031_x.sql", `${sql}\n`);
+    expect(violations.map((v) => v.check)).toEqual(["concurrently"]);
+    expect(violations[0]!.message).toContain("0031_x.sql:2");
   });
 });
 

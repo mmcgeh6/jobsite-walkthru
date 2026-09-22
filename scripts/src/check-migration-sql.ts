@@ -329,18 +329,24 @@ export function checkIgnoreMarkers(
  * is also the fix the linter's own hint names for a plain CREATE INDEX, which
  * is how somebody would write one.
  *
- * Comments are removed first, keeping line numbers, because a header saying
- * why CONCURRENTLY is not used is prose rather than SQL.
+ * Comments, string literals and quoted identifiers are blanked first, keeping
+ * line numbers, because a header saying why CONCURRENTLY is not used is prose
+ * rather than SQL. A dollar-quoted body is kept whole: a DO block executes it.
+ * REFRESH MATERIALIZED VIEW CONCURRENTLY is the one form Postgres allows in a
+ * transaction.
  */
 export function checkConcurrently(file: string, contents: string): Violation[] {
-  const code = contents
-    .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\n]/g, " "))
-    .split("\n")
-    .map((line) => line.replace(/--.*$/, ""));
+  const code = blankNonCode(contents);
+  const lines = new Set<number>();
+  for (const match of code.matchAll(/\bconcurrently\b/gi)) {
+    const before = code.slice(0, match.index);
+    if (/\brefresh\s+materialized\s+view\s+$/i.test(before)) continue;
+    lines.add(before.split("\n").length);
+  }
 
   const violations: Violation[] = [];
-  code.forEach((line, index) => {
-    if (!/\bconcurrently\b/i.test(line)) return;
+  lines.forEach((line) => {
+    const index = line - 1;
     violations.push({
       check: "concurrently",
       message:
@@ -352,6 +358,55 @@ export function checkConcurrently(file: string, contents: string): Violation[] {
     });
   });
   return violations;
+}
+
+/** Postgres nests block comments, so a depth rather than a regex. */
+function blankNonCode(sql: string): string {
+  const out = sql.split("");
+  const blank = (from: number, to: number) => {
+    for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  let i = 0;
+  while (i < sql.length) {
+    const rest = sql.slice(i);
+    if (rest.startsWith("--")) {
+      const end = sql.indexOf("\n", i);
+      const stop = end === -1 ? sql.length : end;
+      blank(i, stop);
+      i = stop;
+    } else if (rest.startsWith("/*")) {
+      let depth = 0;
+      let j = i;
+      while (j < sql.length) {
+        if (sql.startsWith("/*", j)) (depth++, (j += 2));
+        else if (sql.startsWith("*/", j)) {
+          j += 2;
+          if (--depth === 0) break;
+        } else j++;
+      }
+      blank(i, j);
+      i = j;
+    } else if (sql[i] === "'" || sql[i] === '"') {
+      const quote = sql[i]!;
+      const escapes = quote === "'" && /[eE]$/.test(sql.slice(0, i));
+      let j = i + 1;
+      while (j < sql.length) {
+        if (escapes && sql[j] === "\\") j += 2;
+        else if (sql[j] === quote && sql[j + 1] === quote) j += 2;
+        else if (sql[j] === quote) break;
+        else j++;
+      }
+      blank(i, j + 1);
+      i = j + 1;
+    } else {
+      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(rest);
+      if (tag && !/[A-Za-z0-9_$]$/.test(sql.slice(0, i))) {
+        const close = sql.indexOf(tag[0], i + tag[0].length);
+        i = close === -1 ? sql.length : close + tag[0].length;
+      } else i++;
+    }
+  }
+  return out.join("");
 }
 
 /** The journal tags present on this branch and not on the base branch. */
