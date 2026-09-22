@@ -59,10 +59,11 @@ required. The dev scripts export their own `PORT` regardless (from `API_PORT` /
 | `./scripts/dev-api.sh`                                        | Build + run the API locally                                                                                                                                                               | yes                                                   |
 | `./scripts/dev-web.sh`                                        | Run the Vite dev server                                                                                                                                                                   | yes                                                   |
 | `./scripts/db-push.sh`                                        | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                                                                                                                    | yes                                                   |
-| `./scripts/db-migrate.sh`                                     | Apply versioned SQL migrations, through `lib/db/src/migrate.ts`, which bounds `lock_timeout`                                                                                              | yes                                                   |
+| `./scripts/db-migrate.sh`                                     | Apply versioned SQL migrations, through `lib/db/src/migrate.ts`, which bounds `lock_timeout` and `statement_timeout`                                                                      | yes                                                   |
 | `pnpm --filter @workspace/db run generate`                    | Generate a new SQL migration from schema changes                                                                                                                                          | yes (`drizzle.config.ts` reads `DATABASE_URL`)        |
 | `pnpm --filter @workspace/api-spec run codegen`               | Regenerate api-zod + api-client-react from openapi.yaml                                                                                                                                   | no                                                    |
 | `pnpm --filter @workspace/scripts run check:migrations`       | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)                                                                                             | no                                                    |
+| `pnpm --filter @workspace/scripts run check:migration-sql`    | Lint the migration SQL this branch adds for statements that lock a live table (same base ref; refuses rather than passing when it cannot determine one)                                   | no                                                    |
 | `pnpm --filter @workspace/scripts run check:render-config`    | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)                                                                                                        | no                                                    |
 | `pnpm --filter @workspace/scripts run check:docs-hygiene`     | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file                                                                                            | no                                                    |
 | `pnpm --filter @workspace/scripts run check:pr-hygiene`       | The same rules, over commit messages, the PR title and body, and the branch name. Needs `PR_TITLE`/`PR_BODY`/`PR_BRANCH` in the environment to see all four                               | no                                                    |
@@ -152,8 +153,11 @@ passes on a file that has drifted from production; whether the two agree is
 answered by reading the Render dashboard.
 
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
-every PR, then seven gates for artifacts a compiler cannot check: the committed
+every PR, then a set of gates for artifacts a compiler cannot check, named here
+rather than counted because two earlier copies of this sentence carried a count
+that had gone stale: the committed
 API clients must match `openapi.yaml`, migrations must be ordered and immutable,
+the migration SQL this branch adds must not take a lock that stalls readers,
 `render.yaml` must be structurally sound, committed documentation must be
 readable off the machine that wrote it (no path into somebody's home directory,
 no relative link that resolves to nothing tracked), the same must hold for the
@@ -293,7 +297,7 @@ the long entries were 65% of it when the split was made.
   to apply it. Render runs `migrate` as its preDeploy step. `db push` is for fast
   local iteration only, not the versioned path.
 
-- **The `migrate` script is not `drizzle-kit` any more: it bounds `lock_timeout` through the URL, which is the only channel there is.** [Full entry](docs/GOTCHAS.md#the-migrate-script-bounds-lock-timeout)
+- **The `migrate` script is not `drizzle-kit` any more: it bounds `lock_timeout` and `statement_timeout` through the URL, which is the only channel there is. Neither bounds how long a lock is HELD, which is what `check:migration-sql` reads the SQL for.** [Full entry](docs/GOTCHAS.md#the-migrate-script-bounds-lock-timeout)
 
 - **Drizzle picks migrations by timestamp, never by hash.** [Full entry](docs/GOTCHAS.md#drizzle-picks-migrations-by-timestamp)
 

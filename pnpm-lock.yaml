@@ -516,6 +516,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 25.6.2
+      squawk-cli:
+        specifier: 2.65.0
+        version: 2.65.0
       tsx:
         specifier: 'catalog:'
         version: 4.21.0
@@ -1997,6 +2000,31 @@ packages:
   '@sindresorhus/merge-streams@4.0.0':
     resolution: {integrity: sha512-tlqY9xq5ukxTUZBmoOp+m61cqwQD5pHJtFY3Mn8CA8ps6yghLH/Hw8UPdqg4OLmFW3IFlcXnQNmo/dh8HzXYIQ==}
     engines: {node: '>=18'}
+
+  '@squawk-cli/darwin-arm64@2.65.0':
+    resolution: {integrity: sha512-Zz9wMfAkfiCiDbmtzP/cCZTfETAnAcOoN1HzKe3tlshXAEw50sVupKAK/181oM9j1WPC1VIb9hm7pqYYje34ZQ==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@squawk-cli/darwin-x64@2.65.0':
+    resolution: {integrity: sha512-2etV6WaUFADqMcC4uMa365rQhvgwxUY43zRS+5+p4kwLTsZCci9WL5VsMHnvsdstKf2vOICfQ2L6E/N/8L7/UQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@squawk-cli/linux-arm64@2.65.0':
+    resolution: {integrity: sha512-7MyHDi84VtKIed3SB9/svc9Rpvr/f4taTjAVFTp83qyZIuQ7sa7216XpuAXP2Nbt0cCeBjgdwVD2qF5JrJ0j0w==}
+    cpu: [arm64]
+    os: [linux]
+
+  '@squawk-cli/linux-x64@2.65.0':
+    resolution: {integrity: sha512-ZUdtZTatsOKAmT3I03I3RUyNiKLr3l5VdmDPi4b2xpioNSyIEuj2rjzOTRD1mP4ivw34KD/A8uapOsYrKf7lrg==}
+    cpu: [x64]
+    os: [linux]
+
+  '@squawk-cli/win32-x64@2.65.0':
+    resolution: {integrity: sha512-w/Qg3RimCN7OxYRe9H4QLryb4Qi+4b5UJxNgFfegv5GtJPd2mIrP8xdAo3PSIfB2qnBXHVI3CmcNkplz2gMvHw==}
+    cpu: [x64]
+    os: [win32]
 
   '@swc/helpers@0.5.23':
     resolution: {integrity: sha512-5lSsMOTXURePglDfvuAQUqkGek9Hg2kksOYay2m0+XR++b2NWYL/4sWyuvVBIs8oKnJaxkdi9whaL/sqN13afw==}
@@ -4022,6 +4050,10 @@ packages:
   split2@4.2.0:
     resolution: {integrity: sha512-UcjcJOWknrNkF6PLX83qcHM6KHgVKNkV62Y8a5uYDVv9ydGQVwAHMKqHdJje1VTWpljG0WYpCDhrCdAOYH4TWg==}
     engines: {node: '>= 10.x'}
+
+  squawk-cli@2.65.0:
+    resolution: {integrity: sha512-ctkXl9mf1RLfahNiGFLYAsl1Zxp/uFVvSZEvdGyn5eylgPbU4gG8Htn1D/jD6fxKqIKzMD7UaqdqWQE07+jH4w==}
+    hasBin: true
 
   stackback@0.0.2:
     resolution: {integrity: sha512-1XMJE5fQo1jGH6Y/7ebnwPOBEkIEnT4QF32d5R1+VXdXveM0IBMJt8zfaxX1P3QhVwrYe+576+jkANtSS2mBbw==}
@@ -6085,6 +6117,21 @@ snapshots:
 
   '@sindresorhus/merge-streams@4.0.0': {}
 
+  '@squawk-cli/darwin-arm64@2.65.0':
+    optional: true
+
+  '@squawk-cli/darwin-x64@2.65.0':
+    optional: true
+
+  '@squawk-cli/linux-arm64@2.65.0':
+    optional: true
+
+  '@squawk-cli/linux-x64@2.65.0':
+    optional: true
+
+  '@squawk-cli/win32-x64@2.65.0':
+    optional: true
+
   '@swc/helpers@0.5.23':
     dependencies:
       tslib: 2.8.1
@@ -8067,6 +8114,14 @@ snapshots:
   source-map@0.6.1: {}
 
   split2@4.2.0: {}
+
+  squawk-cli@2.65.0:
+    optionalDependencies:
+      '@squawk-cli/darwin-arm64': 2.65.0
+      '@squawk-cli/darwin-x64': 2.65.0
+      '@squawk-cli/linux-arm64': 2.65.0
+      '@squawk-cli/linux-x64': 2.65.0
+      '@squawk-cli/win32-x64': 2.65.0
 
   stackback@0.0.2: {}
 

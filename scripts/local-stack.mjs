@@ -249,7 +249,7 @@ async function migrate() {
     env: {
       ...process.env,
       DATABASE_URL,
-      MIGRATE_LOCK_TIMEOUT_PREFLIGHT: "off",
+      MIGRATE_TIMEOUT_PREFLIGHT: "off",
     },
   }).catch((err) =>
     die(`migrations failed:\n${err.stdout ?? ""}${err.stderr ?? err.message}`),

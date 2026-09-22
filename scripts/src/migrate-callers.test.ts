@@ -30,7 +30,7 @@ const REPO_ROOT = path.resolve(
 );
 
 /** The opt-out, spelled as `lib/db/src/migrate-url.ts` spells it. */
-const OPT_OUT = "MIGRATE_LOCK_TIMEOUT_PREFLIGHT";
+const OPT_OUT = "MIGRATE_TIMEOUT_PREFLIGHT";
 
 /**
  * Callers that talk to PGlite. These MUST pass the opt-out.
@@ -266,5 +266,47 @@ describe("the migrate script", () => {
   it("leaves generate and push on drizzle-kit", () => {
     expect(manifest.scripts.generate).toContain("drizzle-kit generate");
     expect(manifest.scripts.push).toContain("drizzle-kit push");
+  });
+});
+
+/**
+ * THE LAST HOP, which no other test in this repository covers.
+ *
+ * The runner builds a URL carrying the connection's bounds and hands it to the
+ * child as `DATABASE_URL`. From there it is `drizzle.config.ts` that decides
+ * what reaches the pool, and that file is shared with `generate` and `push`, so
+ * it is edited for reasons that have nothing to do with the deploy.
+ *
+ * Two edits would take the bounds off the migration connection and break
+ * nothing else: rebuilding the URL here, and moving to the discrete host, port
+ * and database fields, which drizzle-kit reads through a different branch that
+ * never sees a query string. Both leave every test in this repository green,
+ * both leave the preflight passing, because the preflight connects on the URL
+ * it built, and the migration then runs unbounded against production.
+ */
+describe("the config the migration child connects through", () => {
+  const config = readFileSync(
+    path.join(REPO_ROOT, "lib/db/drizzle.config.ts"),
+    "utf8",
+  );
+  const code = config.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+
+  it("passes DATABASE_URL through without rewriting it", () => {
+    expect(code).toMatch(/url:\s*process\.env\.DATABASE_URL\s*,/);
+  });
+
+  it("does not rebuild the URL on the way through", () => {
+    expect(code).not.toContain("new URL(");
+    expect(code).not.toContain("searchParams");
+  });
+
+  /**
+   * The discrete-host branch builds the pool from separate fields, so a query
+   * string never reaches it and the startup packet carries neither bound.
+   */
+  it("does not use the discrete host fields instead of the URL", () => {
+    for (const field of ["host:", "port:", "database:", "password:"]) {
+      expect(code).not.toContain(field);
+    }
   });
 });

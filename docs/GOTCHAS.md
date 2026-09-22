@@ -2018,14 +2018,15 @@ statement, with values filtered by token shape before anything is hashed.
 
 <a id="the-migrate-script-bounds-lock-timeout"></a>
 
-## The migrate script bounds lock_timeout through the URL
+## The migrate script bounds lock_timeout and statement_timeout through the URL
 
 **The `migrate` script is not `drizzle-kit` any more, and the reason is the
 only lever this repository has over that connection.** It runs
-`lib/db/src/migrate.ts`, which puts `lock_timeout` on the URL, asks the server
-what it applied, and only then spawns drizzle-kit. Migration DDL needs
-`ACCESS EXCLUSIVE`, and a QUEUED `ACCESS EXCLUSIVE` blocks every later reader
-as well as every writer, so the risk is the WAIT rather than the DDL.
+`lib/db/src/migrate.ts`, which puts `lock_timeout` and `statement_timeout` on
+the URL, asks the server what it applied, and only then spawns drizzle-kit.
+Migration DDL needs `ACCESS EXCLUSIVE`, and a QUEUED `ACCESS EXCLUSIVE` blocks
+every later reader as well as every writer, so the first risk is the WAIT; the
+second bound, below, is for the statement that gets its lock and then runs.
 
 **The URL is the channel because nothing else is.** drizzle-kit, given a
 `url`, does `new Pool({ connectionString: url, max: 1 })` and treats that
@@ -2042,9 +2043,24 @@ every migration fails instantly: the constant is integer milliseconds and
 `buildMigrateUrl` refuses anything else. **The readback reads `pg_settings`,
 never `SHOW`**, because Postgres renders a millisecond setting in the largest
 exact unit and `SHOW lock_timeout` answers `5s` for a setting of 5000.
-**`MIGRATE_LOCK_TIMEOUT_PREFLIGHT=off` is what keeps the local stack
-working**, since PGlite accepts the startup parameter and reports it back as
-`0`; it is loud when used and must never be set on a deployed environment.
+**`MIGRATE_TIMEOUT_PREFLIGHT=off` is what keeps the local stack
+working**, since PGlite accepts both startup parameters and reports each back
+as `0`; it is loud when used and must never be set on a deployed environment.
 And **the bound is per lock ACQUISITION, not per deploy**: drizzle runs every
 pending migration in one transaction, so a migration taking several locks can
 wait that long several times over while holding what it already took.
+
+**The connection carries a second bound, and it answers the question the first
+one cannot.** `lock_timeout` bounds the WAIT; `statement_timeout` bounds the
+whole statement, waiting included, so it is the one that ends a statement that
+got its lock and then ran for ever. It is 30000, the budget a project manager's
+own request already lives under. It is a copy of the runtime pool's
+`STATEMENT_TIMEOUT_MS`, and a test requires the two to be equal, so changing
+one fails the suite until the other follows. It is NOT the sum of the two: Postgres measures it from when the
+command arrives, so a statement that waits the full five seconds has
+twenty-five left rather than thirty. Neither bounds how long a lock is HELD,
+which is decided by what the statement does and is what the migration SQL gate
+reads the SQL for. A migration that genuinely needs longer raises it in its own
+file with a `SET LOCAL` and hands it back, the way `0021` does for
+`lock_timeout`, because the transaction is shared with every migration applied
+after it in the same run.

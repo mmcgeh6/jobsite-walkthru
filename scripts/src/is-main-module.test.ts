@@ -155,6 +155,7 @@ const GUARDED_ENTRY_POINTS = [
   "check-docs-hygiene.ts",
   "check-pr-hygiene.ts",
   "check-env-example.ts",
+  "check-migration-sql.ts",
   "check-migrations.ts",
   "check-render-config.ts",
 ] as const;
