@@ -37,7 +37,7 @@ import path from "node:path";
  * measure the wrong thing, while `git add -A` staged the developer's working
  * tree as a side effect of running tests.
  */
-function scrubbedGitEnv(): NodeJS.ProcessEnv {
+export function scrubbedGitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of [
     "GIT_DIR",

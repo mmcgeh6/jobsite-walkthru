@@ -1,0 +1,46 @@
+# What the migration SQL linter checks, and what it deliberately does not.
+#
+# The question this file answers is narrow: can applying this migration hold a
+# lock long enough to stall the product? Migrations run at Render's preDeploy
+# step, and a queued ACCESS EXCLUSIVE request blocks every later reader as well
+# as every writer, so the cost of getting one wrong is an outage rather than a
+# slow deploy.
+#
+# EVERY EXCLUSION BELOW CARRIES ITS REASON. An excluded rule is a decision this
+# repository has already taken, and a list of rule names with no reasons is
+# indistinguishable from a list of rules somebody found annoying.
+#
+# Rules are NOT excluded for being noisy on migrations already applied. The gate
+# reads the change set, not the directory, so an old file is never linted.
+
+# Every pending migration runs inside ONE transaction: drizzle-orm opens it in
+# pg-core/dialect.js and commits after the last file. Without this the linter
+# reports each file as if it ran on its own, which suppresses nothing useful and
+# adds a finding about robustness to every statement in the repository.
+#
+# It is also the reason CREATE INDEX CONCURRENTLY is not simply the answer to
+# the index rule below: CONCURRENTLY cannot run inside a transaction at all.
+assume_in_transaction = true
+
+excluded_rules = [
+  # Both are set on the migration CONNECTION instead, in lib/db/src/migrate.ts,
+  # which is stronger than a SET inside one file: it covers every statement of
+  # every pending migration in the run, including ones written later by someone
+  # who never read this file. A per-file SET LOCAL also leaks into the next
+  # migration in the same transaction, which migration 0021 documents at length.
+  "require-lock-timeout",
+  "require-statement-timeout",
+
+  # Every timestamp column here is naive and the convention is UTC, enforced by
+  # db-time.test.ts over the schema and the migrations. Migration 0027 corrected
+  # all thirteen defaults to hold it. This rule asks for the opposite.
+  "prefer-timestamp-tz",
+
+  # Column type opinions about brand new tables. They are about storage and
+  # identity style rather than about locking, and the fix for any of them is in
+  # the drizzle schema, which generates these files: acting on them here would
+  # mean editing generated SQL that the next `generate` overwrites.
+  "prefer-bigint-over-int",
+  "prefer-bigint-over-smallint",
+  "prefer-identity",
+]

@@ -123,6 +123,27 @@ jobs:
           MIGRATION_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: pnpm --filter @workspace/scripts run check:migrations
 
+      # The sibling of the step above, asking the other question about the same
+      # files. That one asks whether a migration will RUN; this one asks what it
+      # does to a live table when it does. Migrations are applied at the hosting
+      # service's preDeploy step, before the new image serves, and a queued
+      # ACCESS EXCLUSIVE request blocks readers as well as writers, so the
+      # difference between a safe statement and an outage is not visible in a
+      # type, a test or a review of the schema diff.
+      #
+      # It reads the CHANGE SET, not the directory: nine of the migrations
+      # already applied here produce findings, all historical and all unfixable,
+      # because an applied migration is a record rather than source.
+      #
+      # Same base ref as the step above, for the same reason. An all-zero SHA is
+      # a branch's first push and the script refuses it rather than falling back
+      # to the integration branch: on a push to that branch the fallback is HEAD
+      # against itself, which finds no changed files and passes having read none.
+      - name: New migration SQL cannot lock a live table
+        env:
+          MIGRATION_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: pnpm --filter @workspace/scripts run check:migration-sql
+
       # render.yaml describes production infrastructure and nothing verified it
       # for seventeen days, during which it declared six of the fifteen
       # environment variables that actually existed and named a deprecated

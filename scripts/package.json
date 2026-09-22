@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "check:deploy-freshness": "tsx ./src/check-deploy-freshness.ts",
+    "check:migration-sql": "tsx ./src/check-migration-sql.ts",
     "check:migrations": "tsx ./src/check-migrations.ts",
     "check:render-config": "tsx ./src/check-render-config.ts",
     "check:docs-hygiene": "tsx ./src/check-docs-hygiene.ts",
@@ -16,6 +17,7 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "squawk-cli": "2.65.0",
     "tsx": "catalog:",
     "vitest": "catalog:",
     "yaml": "^2.9.0"

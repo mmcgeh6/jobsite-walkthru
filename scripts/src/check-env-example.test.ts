@@ -644,6 +644,7 @@ describe("the check scripts are wired into the required job", () => {
       "check:deploy-workflow",
       "check:docs-hygiene",
       "check:env-example",
+      "check:migration-sql",
       "check:migrations",
       "check:pr-hygiene",
       "check:render-config",
