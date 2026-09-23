@@ -540,7 +540,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.32.0
+  version: 0.33.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -673,9 +673,10 @@ paths:
       summary: Ask for a password reset link
       description: >-
         Answers identically for an address that has an account and one that does
-        not, so it cannot be used to find out who has an account. A deployment
-        with no delivery configured refuses every address alike, for the same
-        reason.
+        not, so it cannot be used to find out who has an account. At most five
+        links are sent to one account each hour; a request past that is answered
+        the same way and sends nothing. A deployment with no delivery configured
+        refuses every address alike, for the same reason.
       security: []
       requestBody:
         required: true
@@ -685,19 +686,16 @@ paths:
               $ref: "#/components/schemas/ForgotPasswordInput"
       responses:
         "202":
-          description: Accepted, whether or not the address has an account
+          description: >-
+            Accepted, whether or not the address has an account and whether or
+            not its hourly limit is reached: "If that address has an account, a
+            reset link is on its way. At most five are sent each hour."
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResponse"
         "400":
           description: Missing or malformed address
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "429":
-          description: Too many reset requests for this account
           content:
             application/json:
               schema:

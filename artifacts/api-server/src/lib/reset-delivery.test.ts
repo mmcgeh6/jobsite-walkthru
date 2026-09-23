@@ -715,3 +715,47 @@ describe("senders that would arm a flow the provider then refuses", () => {
     expect(log.error).toHaveBeenCalled();
   });
 });
+
+describe("which failures say the provider refused", () => {
+  // The route gives a request back to the throttle only when the provider
+  // answered and said no. A deadline or a dropped connection can still have
+  // delivered the email, so those must NOT carry the refusal type.
+  it("types a non-2xx answer as a refusal, whatever the status", async () => {
+    for (const status of [403, 429, 502]) {
+      const { impl } = recordingFetch(new Response("", { status }));
+      const delivery = await armedResend(impl);
+      const { ResetSendRefused } = await import("./reset-delivery");
+
+      const err = await delivery.send("pm@tmeco.com", LINK).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(err).toBeInstanceOf(ResetSendRefused);
+      expect((err as Error).name).toBe("ResetSendRefused");
+      expect((err as Error).message).toContain(String(status));
+    }
+  });
+
+  it("does NOT type a transport failure as a refusal", async () => {
+    for (const fail of [
+      () =>
+        Promise.reject(
+          new DOMException("The operation timed out", "TimeoutError"),
+        ),
+      () => Promise.reject(new TypeError("fetch failed")),
+    ]) {
+      const { impl } = recordingFetch(fail);
+      const delivery = await armedResend(impl);
+      const { ResetSendRefused } = await import("./reset-delivery");
+
+      const err = await delivery.send("pm@tmeco.com", LINK).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(ResetSendRefused);
+    }
+  });
+});

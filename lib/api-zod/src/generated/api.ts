@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.32.0
+ * OpenAPI spec version: 0.33.0
  */
 import * as zod from 'zod';
 
@@ -53,7 +53,7 @@ export const LoginResponse = zod.object({
 
 
 /**
- * Answers identically for an address that has an account and one that does not, so it cannot be used to find out who has an account. A deployment with no delivery configured refuses every address alike, for the same reason.
+ * Answers identically for an address that has an account and one that does not, so it cannot be used to find out who has an account. At most five links are sent to one account each hour; a request past that is answered the same way and sends nothing. A deployment with no delivery configured refuses every address alike, for the same reason.
  * @summary Ask for a password reset link
  */
 export const RequestPasswordResetBody = zod.object({

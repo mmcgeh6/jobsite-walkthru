@@ -14,8 +14,6 @@ const UNAVAILABLE =
   "Password reset is not switched on yet. Ask your administrator to reset it for you.";
 const SIGNAL = "Could not reach the server. Check your signal and try again.";
 const SERVER = "Something went wrong at our end. Try again in a moment.";
-const TOO_MANY =
-  "Too many reset requests for that address. Try again in an hour.";
 
 export function ForgotPassword() {
   const [email, setEmail] = useState("");
@@ -56,10 +54,6 @@ export function ForgotPassword() {
             setProblem(UNAVAILABLE);
             return;
           }
-          if (status === 429) {
-            setProblem(TOO_MANY);
-            return;
-          }
           if (status === 400) {
             setFieldError("That does not look like an email address.");
             emailRef.current?.focus();
@@ -75,8 +69,9 @@ export function ForgotPassword() {
     return (
       <AuthShell title="Check your email" subtitle="Password reset">
         <p className="font-mono text-sm leading-relaxed">
-          If that address has an account, a reset link is on its way. The link
-          works once and stops working after an hour.
+          If that address has an account, a reset link is on its way. At most
+          five are sent each hour. The link works once and stops working after
+          an hour.
         </p>
         <p className="font-mono text-xs text-muted-foreground mt-4 leading-relaxed">
           Nothing arrived? It may not be the address on your account. Your

@@ -166,7 +166,12 @@ change and a deploy), then the seed run creates the account.
   states which state the deployment is in
   (`artifacts/api-server/src/index.ts`).
 - **The link works once and expires 60 minutes after it is issued**, and the
-  message says so. Asking again invalidates the previous link.
+  message says so. An account holds one link at a time: a new one replaces
+  the previous link only once it has been sent, so a send the provider
+  refuses leaves the previous link working and does not count toward the
+  limit. At most five are sent to an account each hour; a request past that
+  gets the same answer and sends nothing. The count is kept in memory, so a
+  restart clears it. Somebody locked out can be reset by an administrator.
 
 ## Monitoring
 

@@ -66,6 +66,17 @@ export const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 const RESEND_SEND_URL = "https://api.resend.com/emails";
 
 /**
+ * The provider answered and said no, so nothing was delivered.
+ *
+ * Distinct from a transport failure on purpose: after a deadline or a dropped
+ * connection the provider may still have sent the message, and the route gives
+ * a request back to the hourly limit only when it is certain nothing went out.
+ */
+export class ResetSendRefused extends Error {
+  override readonly name = "ResetSendRefused";
+}
+
+/**
  * How much of a refused response to read before deciding what it says.
  *
  * The body is only ever used to name the failure, and the thing on the other
@@ -230,16 +241,16 @@ function resetMessage(link: string): string {
  * WHAT IT THROWS IS PUBLISHED. The route logs the caught error whole, and
  * pino's serializer walks message, stack and `cause`, so anything attached here
  * is written into a log that outlives the request and is read by more people
- * than the environment is. That is why the failure is a plain `Error` carrying
- * the status and the provider's error NAME, with no cause, no response and no
- * link: the request it describes carries the key in a header and a live reset
- * link in its body.
+ * than the environment is. That is why the failure carries only the status and
+ * the provider's error NAME, with no cause, no response and no link: the
+ * request it describes carries the key in a header and a live reset link in
+ * its body.
  *
  * NOTHING RETRIES. A refusal is terminal however transient it was, so a 429 or
  * a 503 is one lost message, and the person sees the same answer either way.
- * That is the shape the flow already had: the response has gone by the time a
- * send starts, and the grant it would have carried is invalidated by asking
- * again.
+ * The response has gone by the time a send starts, and the grant is written
+ * only after a send succeeds, so a lost message leaves the previous link
+ * working.
  */
 function resendDelivery(
   key: string,
@@ -294,7 +305,7 @@ function resendDelivery(
         // Not JSON. The status is the whole report.
       }
 
-      throw new Error(
+      throw new ResetSendRefused(
         `Resend refused the password reset email: ${res.status}` +
           (providerError ? ` (${providerError})` : ""),
       );

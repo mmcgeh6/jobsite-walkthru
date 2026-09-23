@@ -5,6 +5,7 @@ import {
   timestamp,
   integer,
   index,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { DB_NOW_NAIVE } from "./sql-time";
 
@@ -58,6 +59,9 @@ export const sessionsTable = pgTable(
 // Single use is enforced by the UPDATE that redeems it rather than by a read:
 // `used_at IS NULL` lives in the WHERE, so two redemptions of one token cannot
 // both find it unused. A refusal that a row can decide belongs in the query.
+//
+// One grant per account, held by the unique index: a new link replaces the
+// row through an upsert, so two requests racing cannot leave two live links.
 export const passwordResetTokensTable = pgTable(
   "password_reset_tokens",
   {
@@ -69,7 +73,9 @@ export const passwordResetTokensTable = pgTable(
     usedAt: timestamp("used_at"),
     createdAt: timestamp("created_at").default(DB_NOW_NAIVE).notNull(),
   },
-  (table) => [index("password_reset_tokens_user_id_idx").on(table.userId)],
+  (table) => [
+    uniqueIndex("password_reset_tokens_user_id_idx").on(table.userId),
+  ],
 );
 
 export type User = typeof usersTable.$inferSelect;
