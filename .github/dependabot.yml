@@ -27,13 +27,16 @@ updates:
           - patch
         # Each of these moves only in a change of its own, so none of them can
         # hold the group back: the genai uploader is pinned by gemini.test.ts,
-        # a multer bump changes how uploads are received, and prettier moves
-        # the PDF layout digest, so each arrives alone; react and react-dom are
-        # exact catalog pins and arrive together through the group below.
+        # a multer bump changes how uploads are received, prettier and pdfkit
+        # move the PDF layout digest, and an orval bump rewrites every
+        # generated client header, so each arrives alone; react and react-dom
+        # are exact catalog pins and arrive together through the group below.
         exclude-patterns:
           - "@google/genai"
           - multer
           - prettier
+          - pdfkit
+          - orval
           - react
           - react-dom
       # react-dom refuses to run against a different react, so the two move in

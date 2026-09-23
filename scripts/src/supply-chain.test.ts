@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse } from "yaml";
+import { isScalar, isSeq, parse, parseDocument } from "yaml";
 import { listTracked } from "./check-docs-hygiene.js";
 
 /**
@@ -124,44 +124,27 @@ function auditProblems(text: string): string[] {
   return problems;
 }
 
-const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /**
- * Each item of a parsed list, with the comment written beside it. The parser
- * gives the list pnpm will act on and discards comments, so the reason is
- * read from the item's raw line, searched for only under `key`: the same name
- * can appear in another list with a comment of its own.
+ * Each item of the list at `path`, with the comment written beside it. The
+ * comment is read from the parsed item node, so a commented copy of the list
+ * somewhere else in the file (inside a string, under another key) cannot
+ * lend its reason to the real entry.
  */
 function withReasons(
   text: string,
-  key: string,
-  items: unknown,
+  path: string[],
 ): { item: string; reason: string }[] {
-  if (items === undefined) return [];
-  if (!Array.isArray(items)) throw new Error("expected a list");
-  const all = text.split("\n");
-  const at = all.findIndex((l) => new RegExp(`^\\s*${key}:\\s*$`).test(l));
-  const indent = (l: string) => /^\s*/.exec(l)![0].length;
-  const lines: string[] = [];
-  for (const l of all.slice(at + 1)) {
-    if (l.trim() !== "" && indent(l) <= indent(all[at]) && !/^\s*-/.test(l)) {
-      break;
-    }
-    lines.push(l);
-  }
-  return items.map((value: unknown) => {
-    const item = String(value);
-    const raw = lines.find((l) =>
-      new RegExp(`^\\s*-\\s*["']?${escapeRegExp(item)}["']?(\\s|$)`).test(l),
-    );
-    return { item, reason: /#\s*(.*?)\s*$/.exec(raw ?? "")?.[1] ?? "" };
-  });
+  const list = parseDocument(text).getIn(path, true);
+  if (list === undefined) return [];
+  if (!isSeq(list)) throw new Error(`${path.join(".")} is not a list`);
+  return list.items.map((node) => ({
+    item: String(isScalar(node) ? node.value : node),
+    reason: (isScalar(node) ? node.comment : undefined)?.trim() ?? "",
+  }));
 }
 
-function ignoreEntries(text: string): { item: string; reason: string }[] {
-  const doc = parse(text) as { auditConfig?: { ignoreGhsas?: unknown } };
-  return withReasons(text, "ignoreGhsas", doc.auditConfig?.ignoreGhsas);
-}
+const ignoreEntries = (text: string) =>
+  withReasons(text, ["auditConfig", "ignoreGhsas"]);
 
 const GHSA = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
 
@@ -197,19 +180,14 @@ function manifestProblems(json: string): string[] {
 }
 
 function releaseAgeProblems(text: string): string[] {
-  const doc = parse(text) as {
-    minimumReleaseAge?: unknown;
-    minimumReleaseAgeExclude?: unknown;
-  };
+  const doc = parse(text) as { minimumReleaseAge?: unknown };
   const problems: string[] = [];
   if (doc.minimumReleaseAge !== 4320) {
     problems.push(`minimumReleaseAge is ${String(doc.minimumReleaseAge)}`);
   }
-  for (const { item, reason } of withReasons(
-    text,
+  for (const { item, reason } of withReasons(text, [
     "minimumReleaseAgeExclude",
-    doc.minimumReleaseAgeExclude,
-  )) {
+  ])) {
     if (item.includes("*")) problems.push(`${item} excludes by wildcard`);
     if (reason === "") problems.push(`${item} is excluded with no reason`);
   }
@@ -219,17 +197,30 @@ function releaseAgeProblems(text: string): string[] {
 /**
  * Packages the repository says must move only in a change of their own: the
  * genai uploader is pinned by gemini.test.ts, multer's fix changes how uploads
- * are received, prettier moves the PDF layout digest, and react/react-dom are
- * exact catalog pins that must match each other. Inside the group, one red bump
- * (a genai release fails gemini.test.ts) holds back every other update.
+ * are received, prettier and pdfkit move the PDF layout digest, an orval bump
+ * rewrites every generated client header, and react/react-dom are exact catalog
+ * pins that must match each other. Inside the group, one red bump (a genai
+ * release fails gemini.test.ts) holds back every other update.
  */
 const DELIBERATE = [
   "@google/genai",
   "multer",
   "prettier",
+  "pdfkit",
+  "orval",
   "react",
   "react-dom",
 ];
+
+/**
+ * Dependabot puts a dependency in the FIRST group that matches it, so a group
+ * added ahead of these (a catch-all, say) would take every update, excluded
+ * ones included, while these still looked right. The set is pinned instead.
+ */
+const GROUPS: Record<string, string[]> = {
+  npm: ["minor-patch", "react"],
+  "github-actions": ["minor-patch"],
+};
 
 interface Update {
   "package-ecosystem"?: string;
@@ -239,6 +230,7 @@ interface Update {
   "open-pull-requests-limit"?: number;
   ignore?: unknown;
   allow?: unknown;
+  "exclude-paths"?: unknown;
   groups?: Record<
     string,
     {
@@ -277,9 +269,15 @@ function dependabotProblems(text: string): string[] {
     if (limit !== undefined && !(limit > 0)) {
       problems.push(`${ecosystem}: open-pull-requests-limit is ${limit}`);
     }
-    // Either one narrows which dependencies are updated at all.
-    if (u.ignore !== undefined) problems.push(`${ecosystem}: has an ignore`);
-    if (u.allow !== undefined) problems.push(`${ecosystem}: has an allow`);
+    // Each of these narrows which dependencies are updated at all.
+    for (const key of ["ignore", "allow", "exclude-paths"] as const) {
+      if (u[key] !== undefined) problems.push(`${ecosystem}: has ${key}`);
+    }
+    if (Object.keys(u.groups ?? {}).join() !== GROUPS[ecosystem].join()) {
+      problems.push(
+        `${ecosystem}: groups are ${Object.keys(u.groups ?? {}).join()}`,
+      );
+    }
     const groups = Object.values(u.groups ?? {}).filter(
       (g) =>
         g["applies-to"] === "version-updates" &&
@@ -452,6 +450,12 @@ describe("the rules, against fixtures that must fail them", () => {
       ),
     ).not.toEqual([]);
     expect(ignoreProblems("minimumReleaseAge: 4320\n")).toEqual([]);
+    // A commented copy of the list inside a string is not the list pnpm reads.
+    expect(
+      ignoreProblems(
+        `note: |\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # fixed in sharp 0.35.4\nauditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c\n`,
+      ),
+    ).not.toEqual([]);
     // Any other ignore list skips the reason rule entirely.
     expect(
       ignoreProblems(`auditConfig:\n  ignoreCves:\n    - CVE-2026-0001\n`),
@@ -527,6 +531,13 @@ describe("the rules, against fixtures that must fail them", () => {
         "    schedule:",
         '    allow:\n      - dependency-name: "none"\n    schedule:',
       ],
+      ["    schedule:", '    exclude-paths:\n      - "**"\n    schedule:'],
+      [
+        "    groups:\n",
+        '    groups:\n      everything:\n        patterns:\n          - "*"\n',
+      ],
+      ["          - pdfkit\n", ""],
+      ["          - orval\n", ""],
       [
         "        update-types:",
         "        patterns:\n          - none\n        update-types:",
