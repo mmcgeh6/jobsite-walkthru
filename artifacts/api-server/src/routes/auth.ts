@@ -207,10 +207,9 @@ router.get("/me", requireAuth, (req: Request, res: Response) => {
 //
 // Both routes are deliberately uninformative. `/forgot-password` answers the
 // same way for an address with an account, one without, and one past its
-// hourly limit, and a deployment
-// with no delivery configured refuses EVERY address rather than only the
-// unknown ones, so neither the armed nor the disarmed state can be used to
-// find out who has an account.
+// hourly limit, and a deployment with no delivery configured refuses EVERY
+// address rather than only the unknown ones, so neither the armed nor the
+// disarmed state can be used to find out who has an account.
 
 // The delivery seam takes a deadline and, until this, nothing passed one, which
 // is worse than not having the parameter: it reads as done. The request has
@@ -323,7 +322,7 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
     // route spends a whole dummy bcrypt compare to avoid exactly this.
     res.status(202).json({
       message:
-        "If that address has an account, a reset link is on its way. At most five are sent each hour.",
+        "If that address has an account, a reset link is on its way. At most five links go to one address each hour.",
     });
 
     if (!user) return;
@@ -339,7 +338,10 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
 
     const token = newSessionToken();
     // The send comes BEFORE the grant is written. Written first, a send that
-    // then failed had already replaced the link the person was holding.
+    // then failed had already replaced the link the person was holding. The
+    // price is a send whose outcome is unknown (a deadline, a dropped
+    // connection, a provider 5xx, a restart before the write): if that email
+    // did arrive, its link does not work, and the previous one still does.
     try {
       await delivery.send(
         email,
@@ -347,10 +349,10 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
         AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
       );
     } catch (err) {
-      // Given back only when the provider said no. After a deadline or a
-      // dropped connection it may still have delivered the link. Given back to
-      // the window it was counted in, so a refusal settling after the hour
-      // rolled over cannot discount the new window.
+      // Given back only when the provider said no. After a deadline, a
+      // dropped connection or a 5xx it may still have delivered the link.
+      // Given back to the window it was counted in, so a refusal settling
+      // after the hour rolled over cannot discount the new window.
       if (err instanceof ResetSendRefused) slot.count -= 1;
       // Two scalars, never the error object. `reset-delivery.ts` owes this
       // catch a message that is safe to publish, which is the only reason

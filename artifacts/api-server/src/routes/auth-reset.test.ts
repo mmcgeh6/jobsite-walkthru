@@ -375,24 +375,24 @@ describe("POST /api/auth/forgot-password, disarmed", () => {
 describe("POST /api/auth/forgot-password, armed", () => {
   it("accepts a known address and sends a link to it", async () => {
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["accepts@tmeco.com"];
 
     const res = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "accepts@tmeco.com" });
 
     expect(res.status).toBe(202);
     expect(sent).toHaveLength(1);
-    expect(sent[0].to).toBe("pm@tmeco.com");
+    expect(sent[0].to).toBe("accepts@tmeco.com");
     expect(sent[0].link).toContain("/reset-password?token=");
   });
 
   it("answers an unknown address IDENTICALLY, and sends nothing", async () => {
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["identical@tmeco.com"];
     const known = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "identical@tmeco.com" });
 
     sent.length = 0;
     knownEmails = [];
@@ -544,11 +544,11 @@ describe("POST /api/auth/forgot-password, armed", () => {
 
   it("never puts the token in the response, only in the link", async () => {
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["no-token@tmeco.com"];
 
     const res = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "no-token@tmeco.com" });
 
     const token = sent[0].link.split("token=")[1];
     expect(token.length).toBeGreaterThan(20);
@@ -592,7 +592,7 @@ describe("POST /api/auth/forgot-password, armed", () => {
     expect(info).not.toContain(email);
   });
 
-  it("states the hourly limit in the answer the screen repeats", async () => {
+  it("states the hourly limit in the answer", async () => {
     arm();
     knownEmails = ["pm@tmeco.com"];
 
@@ -602,7 +602,7 @@ describe("POST /api/auth/forgot-password, armed", () => {
 
     expect(res.body).toEqual({
       message:
-        "If that address has an account, a reset link is on its way. At most five are sent each hour.",
+        "If that address has an account, a reset link is on its way. At most five links go to one address each hour.",
     });
   });
 
@@ -710,12 +710,12 @@ describe("POST /api/auth/forgot-password, armed", () => {
     // not. The bodies were always identical; the TIMING answered the question
     // the body refuses to. A send that never settles proves the wait is gone.
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["no-wait@tmeco.com"];
     deliveryHangs = true;
 
     const res = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "no-wait@tmeco.com" });
 
     expect(res.status).toBe(202);
   });

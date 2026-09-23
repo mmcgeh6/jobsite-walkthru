@@ -169,7 +169,9 @@ change and a deploy), then the seed run creates the account.
   message says so. An account holds one link at a time: a new one replaces
   the previous link only once it has been sent, so a send the provider
   refuses leaves the previous link working and does not count toward the
-  limit. At most five are sent to an account each hour; a request past that
+  limit. A send whose outcome is unknown (a timeout, a provider 5xx) also
+  leaves the previous link working, but counts, because it may have arrived.
+  At most five are sent to an account each hour; a request past that
   gets the same answer and sends nothing. The count is kept in memory, so a
   restart clears it. Somebody locked out can be reset by an administrator.
 

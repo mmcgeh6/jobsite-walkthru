@@ -69,13 +69,13 @@ export function ForgotPassword() {
     return (
       <AuthShell title="Check your email" subtitle="Password reset">
         <p className="font-mono text-sm leading-relaxed">
-          If that address has an account, a reset link is on its way. At most
-          five are sent each hour. The link works once and stops working after
-          an hour.
+          If that address has an account, a reset link is on its way. The link
+          works once and stops working after an hour.
         </p>
         <p className="font-mono text-xs text-muted-foreground mt-4 leading-relaxed">
-          Nothing arrived? It may not be the address on your account. Your
-          administrator can reset it for you.
+          Nothing arrived? It may not be the address on your account, or five
+          links have already gone to it this hour. Your administrator can reset
+          it for you.
         </p>
         <Link
           href="/login"

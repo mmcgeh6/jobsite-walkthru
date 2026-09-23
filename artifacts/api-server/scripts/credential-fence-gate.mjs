@@ -215,9 +215,8 @@ section("0. the gate still describes what the product does");
       "the grant's created_at is the naive UTC clock the upsert copy uses",
       fs
         .readFileSync(path.join(REPO, "lib/db/src/schema/sql-time.ts"), "utf8")
-        .includes(
-          "export const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`",
-        ),
+        .replace(/\s+/g, "")
+        .includes("exportconstDB_NOW_NAIVE=sql`(now()ATTIMEZONE'UTC')`"),
     ],
     // Section 2 compares Postgres against this file's own sha256, which is
     // only meaningful while the product's fingerprint IS sha256 hex.

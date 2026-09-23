@@ -66,7 +66,7 @@ export const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 const RESEND_SEND_URL = "https://api.resend.com/emails";
 
 /**
- * The provider answered and said no, so nothing was delivered.
+ * The provider answered with a 4xx and said no, so nothing was delivered.
  *
  * Distinct from a transport failure on purpose: after a deadline or a dropped
  * connection the provider may still have sent the message, and the route gives
@@ -305,10 +305,13 @@ function resendDelivery(
         // Not JSON. The status is the whole report.
       }
 
-      throw new ResetSendRefused(
+      const message =
         `Resend refused the password reset email: ${res.status}` +
-          (providerError ? ` (${providerError})` : ""),
-      );
+        (providerError ? ` (${providerError})` : "");
+      // A 5xx is Resend's "an unexpected error occurred", which does not say
+      // nothing went out, so only a 4xx carries the refusal type.
+      if (res.status >= 500) throw new Error(message);
+      throw new ResetSendRefused(message);
     },
   };
 }

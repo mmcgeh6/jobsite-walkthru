@@ -698,7 +698,8 @@ paths:
           description: >-
             Accepted, whether or not the address has an account and whether or
             not its hourly limit is reached: "If that address has an account, a
-            reset link is on its way. At most five are sent each hour."
+            reset link is on its way. At most five links go to one address each
+            hour."
           content:
             application/json:
               schema:

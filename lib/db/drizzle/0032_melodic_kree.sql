@@ -15,7 +15,9 @@
 --   GROUP BY user_id HAVING count(*) > 1;
 --
 -- Safe in the window where the OLD image runs against this schema: its
--- delete-then-insert leaves one row per account, which the index allows.
+-- delete-then-insert leaves one row per account, which the index allows. Two
+-- of its requests racing for one account now lose one to 23505 after the 202,
+-- and that request sends nothing, where before both rows survived.
 --
 -- Locks. DROP INDEX and the build both take ACCESS EXCLUSIVE on
 -- password_reset_tokens, which briefly blocks its one reader, /reset-password.
@@ -23,11 +25,12 @@
 -- production, so the build is microseconds. CONCURRENTLY is not available:
 -- drizzle runs every pending migration in one transaction.
 --
--- Reversal, in this order. Roll the API back to the delete-then-insert writer
--- first, because the new writer's ON CONFLICT needs the unique index, then:
---   DROP INDEX "password_reset_tokens_user_id_idx";
---   CREATE INDEX "password_reset_tokens_user_id_idx"
---     ON "password_reset_tokens" USING btree ("user_id");
+-- Reversal. Rolling the API back needs nothing here: the delete-then-insert
+-- writer runs against the unique index, so leave it in place. Replacing it with
+-- the plain index while this row stays in drizzle's migrations table means
+-- migrate never recreates it, and a redeploy of the upsert writer then fails
+-- every grant write (42P10, no unique index for ON CONFLICT) after the email
+-- has gone out.
 -- ignore-reason: migrations run in one transaction, where CONCURRENTLY cannot; the table is empty in production
 -- squawk-ignore require-concurrent-index-deletion
 DROP INDEX "password_reset_tokens_user_id_idx";--> statement-breakpoint

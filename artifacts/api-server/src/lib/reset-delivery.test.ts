@@ -720,8 +720,8 @@ describe("which failures say the provider refused", () => {
   // The route gives a request back to the throttle only when the provider
   // answered and said no. A deadline or a dropped connection can still have
   // delivered the email, so those must NOT carry the refusal type.
-  it("types a non-2xx answer as a refusal, whatever the status", async () => {
-    for (const status of [403, 429, 502]) {
+  it("types a 4xx answer as a refusal", async () => {
+    for (const status of [403, 422, 429]) {
       const { impl } = recordingFetch(new Response("", { status }));
       const delivery = await armedResend(impl);
       const { ResetSendRefused } = await import("./reset-delivery");
@@ -733,6 +733,23 @@ describe("which failures say the provider refused", () => {
 
       expect(err).toBeInstanceOf(ResetSendRefused);
       expect((err as Error).name).toBe("ResetSendRefused");
+      expect((err as Error).message).toContain(String(status));
+    }
+  });
+
+  it("does NOT type a 5xx answer as a refusal, because the provider cannot say it sent nothing", async () => {
+    for (const status of [500, 502, 503]) {
+      const { impl } = recordingFetch(new Response("", { status }));
+      const delivery = await armedResend(impl);
+      const { ResetSendRefused } = await import("./reset-delivery");
+
+      const err = await delivery.send("pm@tmeco.com", LINK).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(ResetSendRefused);
       expect((err as Error).message).toContain(String(status));
     }
   });

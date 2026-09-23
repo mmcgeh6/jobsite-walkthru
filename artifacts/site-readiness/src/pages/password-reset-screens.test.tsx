@@ -41,12 +41,15 @@ describe("asking for a reset link", () => {
     // server answers the same way for an address without one, so the stronger
     // sentence would sometimes be false.
     expect(screen.getByText(/if that address has an account/i)).toBeVisible();
-    // Past five sent in an hour the server answers the same way and sends
-    // nothing, so the sentence has to say the limit exists, for every address.
     expect(
       screen.getByText(/if that address has an account/i),
     ).toHaveTextContent(
-      "If that address has an account, a reset link is on its way. At most five are sent each hour. The link works once and stops working after an hour.",
+      "If that address has an account, a reset link is on its way. The link works once and stops working after an hour.",
+    );
+    // Past five sent in an hour the server answers the same way and sends
+    // nothing, so the line read when nothing came has to name the limit.
+    expect(screen.getByText(/nothing arrived/i)).toHaveTextContent(
+      "Nothing arrived? It may not be the address on your account, or five links have already gone to it this hour. Your administrator can reset it for you.",
     );
     expect(fetchStub.calls).toHaveLength(1);
     expect(fetchStub.calls[0].url).toContain("/auth/forgot-password");
