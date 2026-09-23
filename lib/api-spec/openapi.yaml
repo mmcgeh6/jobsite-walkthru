@@ -682,9 +682,9 @@ paths:
       summary: Ask for a password reset link
       description: >-
         Answers identically for an address that has an account and one that does
-        not, so it cannot be used to find out who has an account. At most five
-        links are sent to one account each hour; a request past that is answered
-        the same way and sends nothing. A deployment with no delivery configured
+        not, so it cannot be used to find out who has an account. An account
+        has an hourly limit on reset links; a request past it is answered the
+        same way and sends nothing. A deployment with no delivery configured
         refuses every address alike, for the same reason.
       security: []
       requestBody:
@@ -698,8 +698,7 @@ paths:
           description: >-
             Accepted, whether or not the address has an account and whether or
             not its hourly limit is reached: "If that address has an account, a
-            reset link is on its way. At most five links go to one address each
-            hour."
+            reset link is on its way, unless it has reached its hourly limit."
           content:
             application/json:
               schema:

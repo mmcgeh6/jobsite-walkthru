@@ -81,14 +81,12 @@ let holdLookups = false;
 const heldLookups: (() => void)[] = [];
 
 vi.mock("../lib/reset-delivery", async (importOriginal) => {
-  // The grant's lifetime and the refusal type come from the real module: a
-  // value invented here would let the expiry the row is given and the expiry
-  // the message states drift, and a look-alike class would never match the
-  // route's instanceof.
+  // The grant's lifetime comes from the real module: a value invented here
+  // would let the expiry the row is given and the expiry the message states
+  // drift.
   const actual = await importOriginal<typeof import("../lib/reset-delivery")>();
   return {
     RESET_TOKEN_TTL_MS: actual.RESET_TOKEN_TTL_MS,
-    ResetSendRefused: actual.ResetSendRefused,
     resolveResetDelivery: () =>
       process.env.PASSWORD_RESET_DELIVERY
         ? {
@@ -104,7 +102,7 @@ vi.mock("../lib/reset-delivery", async (importOriginal) => {
                     release: resolve,
                     refuse: () =>
                       reject(
-                        new actual.ResetSendRefused(
+                        new Error(
                           "Resend refused the password reset email: 503",
                         ),
                       ),
@@ -113,7 +111,7 @@ vi.mock("../lib/reset-delivery", async (importOriginal) => {
               }
               if (deliveryHangs) await new Promise(() => {});
               if (deliveryRejects) {
-                throw new actual.ResetSendRefused(
+                throw new Error(
                   "Resend refused the password reset email: 403 (validation_error)",
                 );
               }
@@ -507,7 +505,7 @@ describe("POST /api/auth/forgot-password, armed", () => {
     expect(sent).toHaveLength(10);
   });
 
-  it("DOES count a send that timed out, because it may have been delivered", async () => {
+  it("does not count a send that timed out toward the five an hour either", async () => {
     arm();
     knownEmails = ["pm@tmeco.com"];
     const a = app();
@@ -520,21 +518,10 @@ describe("POST /api/auth/forgot-password, armed", () => {
     }
 
     deliveryTimesOut = false;
-    const sixth = await request(a)
-      .post("/api/auth/forgot-password")
-      .send({ email });
-    // Positive control: a fresh address in the same process still sends, so
-    // the absence below is the throttle and not a broken delivery.
-    await request(a)
-      .post("/api/auth/forgot-password")
-      .send({ email: "timed-out-control@tmeco.com" });
+    await request(a).post("/api/auth/forgot-password").send({ email });
 
     await vi.waitFor(() => expect(grantOps).toEqual(["upsert"]));
-    expect(sixth.status).toBe(202);
-    expect(sent.filter((s) => s.to === email)).toHaveLength(5);
-    expect(
-      sent.filter((s) => s.to === "timed-out-control@tmeco.com"),
-    ).toHaveLength(1);
+    expect(sent.filter((s) => s.to === email)).toHaveLength(6);
   });
 
   it("keeps the slot when the grant write fails after the send, and says which write failed", async () => {
@@ -625,7 +612,7 @@ describe("POST /api/auth/forgot-password, armed", () => {
 
     expect(res.body).toEqual({
       message:
-        "If that address has an account, a reset link is on its way. At most five links go to one address each hour.",
+        "If that address has an account, a reset link is on its way, unless it has reached its hourly limit.",
     });
   });
 

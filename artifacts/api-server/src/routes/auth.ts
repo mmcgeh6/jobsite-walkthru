@@ -26,7 +26,6 @@ import {
   resolveResetDelivery,
   resetLinkBase,
   RESET_TOKEN_TTL_MS,
-  ResetSendRefused,
 } from "../lib/reset-delivery";
 import { requireAuth } from "../middlewares/require-auth";
 
@@ -236,9 +235,9 @@ const resetSchema = z.object({
 // let one person lock everyone out. In memory like sign in, so a restart
 // clears it; an administrator reset is the path for somebody locked out.
 //
-// `count` bounds links SENT. A send the provider refused is given back, so it
-// does not count toward the five; `attempts` is never given back, and bounds
-// how often a caller who knows an address can drive a provider that refuses.
+// `count` is the five an hour. A send that failed is given back, so it does not
+// count toward them; `attempts` is never given back, and bounds how often a
+// caller who knows an address can drive a provider that is failing.
 const RESET_MAX_REQUESTS = 5;
 const RESET_MAX_ATTEMPTS = 10;
 const RESET_WINDOW_MS = 60 * 60 * 1000;
@@ -327,7 +326,7 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
     // route spends a whole dummy bcrypt compare to avoid exactly this.
     res.status(202).json({
       message:
-        "If that address has an account, a reset link is on its way. At most five links go to one address each hour.",
+        "If that address has an account, a reset link is on its way, unless it has reached its hourly limit.",
     });
 
     if (!user) return;
@@ -345,8 +344,8 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
     // The send comes BEFORE the grant is written. Written first, a send that
     // then failed had already replaced the link the person was holding. The
     // price is a send whose outcome is unknown (a deadline, a dropped
-    // connection, a provider 5xx, a restart before the write): if that email
-    // did arrive, its link does not work, and the previous one still does.
+    // connection, a restart before the write): if that email did arrive, its
+    // link does not work, and the previous one still does.
     try {
       await delivery.send(
         email,
@@ -354,11 +353,9 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
         AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
       );
     } catch (err) {
-      // Given back only when the provider said no. After a deadline, a
-      // dropped connection or a 5xx it may still have delivered the link.
-      // Given back to the window it was counted in, so a refusal settling
+      // Given back to the window it was counted in, so a failure settling
       // after the hour rolled over cannot discount the new window.
-      if (err instanceof ResetSendRefused) slot.count -= 1;
+      slot.count -= 1;
       // Two scalars, never the error object. `reset-delivery.ts` owes this
       // catch a message that is safe to publish, which is the only reason
       // the provider's status can be written out at all, but pino also
