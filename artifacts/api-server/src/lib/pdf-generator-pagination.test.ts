@@ -39,7 +39,7 @@ import type { ReportDocument } from "./report-document";
 // The harness needed is small, and deliberately uses no parser: a PDF's page
 // tree carries `/Type /Pages ... /Count N` uncompressed, and each page's drawing
 // commands are a FlateDecode stream that node's own zlib inflates. Adding a PDF
-// parsing dependency for this would sit under the 24h `minimumReleaseAge` and
+// parsing dependency for this would sit under the 3-day `minimumReleaseAge` and
 // rewrite `pnpm-workspace.yaml` (see CLAUDE.md), for three assertions.
 
 /**

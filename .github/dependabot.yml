@@ -1,0 +1,65 @@
+# Weekly dependency updates for the pnpm workspace and for the pinned Actions.
+#
+# The cooldown holds a new release back for three days before an update is
+# proposed, matching `minimumReleaseAge` in pnpm-workspace.yaml. GitHub applies
+# it to version updates only. Security updates are a repository setting, not
+# this file, and the cooldown never delays them when that setting is on.
+#
+# Minor and patch releases arrive as one grouped pull request per ecosystem, a
+# major release as its own. The `chore(deps)` prefix is there because
+# pr-title.yml lints every pull request title as a conventional commit, with a
+# 100 character limit, which is why the group names are short.
+#
+# supply-chain.test.ts fails if any of this is dropped.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      minor-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+        # Each of these moves only in a change of its own, so none of them can
+        # hold the group back: the genai uploader is pinned by gemini.test.ts,
+        # a multer bump changes how uploads are received, prettier and pdfkit
+        # move the PDF layout digest, and an orval bump rewrites every
+        # generated client header, so each arrives alone; react and react-dom
+        # are exact catalog pins and arrive together through the group below.
+        exclude-patterns:
+          - "@google/genai"
+          - multer
+          - prettier
+          - pdfkit
+          - orval
+          - react
+          - react-dom
+      # react-dom refuses to run against a different react, so the two move in
+      # one pull request.
+      react:
+        applies-to: version-updates
+        patterns:
+          - react
+          - react-dom
+    commit-message:
+      prefix: chore(deps)
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      minor-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: chore(deps)

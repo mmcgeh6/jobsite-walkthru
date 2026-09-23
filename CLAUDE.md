@@ -164,7 +164,10 @@ no relative link that resolves to nothing tracked), the same must hold for the
 commit messages, pull request title and body, and branch name, the deploy
 workflow must keep the job holding the hosting key separate from the one that
 can write to this repository, and every environment variable the product reads
-must have a line in `.env.example`.
+must have a line in `.env.example`. Last, `pnpm audit --prod` refuses a known high
+advisory in a declared production dependency (not the web app's bundled
+devDependencies) unless `pnpm-workspace.yaml` lists it with a reason, and every
+action a workflow uses is pinned to a commit.
 
 **A single line can opt out of the docs check, and it must say why.** Write an
 HTML comment on that line whose body is the word docs-hygiene-ignore, a colon,
@@ -211,8 +214,8 @@ wholesale on every spec change.
 - **Never edit a migration that already exists on `main`, and never hand-merge a
   reordered journal.** Both are silent in a way CI now catches; see the
   migrations gotcha below for why.
-- **Never lower or bypass `minimumReleaseAge`** (`pnpm-workspace.yaml:28`, set to
-  1440 = 24h). The reasoning is at the top of that file.
+- **Never lower or bypass `minimumReleaseAge`** (in `pnpm-workspace.yaml`, set
+  to 4320 = 3 days). The reasoning is at the top of that file.
 - **Check `git diff pnpm-workspace.yaml` after any `pnpm add`.** pnpm rewrites
   that file wholesale rather than editing it in place: it strips every comment,
   including the block that documents `minimumReleaseAge` and says not to remove
