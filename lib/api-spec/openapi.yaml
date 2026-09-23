@@ -2,6 +2,15 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.33.0 removes one answer. requestPasswordReset no longer answers 429: a
+  # request past the account's hourly limit gets the same 202 as any other and
+  # sends nothing, because a distinct answer said the account exists.
+  #
+  # Skew: an old bundle against the new API never meets the 429 it handled,
+  # so nothing changes for it. A new bundle against an old API (rollback) reads
+  # a 429 as a server fault and says "Something went wrong at our end", a
+  # wrong sentence on a refusal that sent nothing either way.
+  #
   # 0.32.0 is additive on the wire and changes one answer. retryReportJob's 409
   # carries a `reason` (ReportJobRetryRefused), and a walkthrough the analysis
   # provider refused now answers that 409 instead of queueing a run over the
