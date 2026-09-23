@@ -1474,7 +1474,7 @@ exercisable without waiting a year.
 
 <a id="size-is-judged-separately-from-type"></a>
 
-## Size is judged separately from type, and the comparison is `>=`
+## Size is judged separately from type, and the comparison is `>`
 
 `isOversizedWalkthrough` lives in `lib/video-upload` beside the type rule but is
 NOT part of `isAcceptableVideoUpload`, because that predicate is also what the
@@ -1482,15 +1482,46 @@ API's `fileFilter` and `compression-lab.tsx` ask, and the lab exists to measure
 exactly the oversized walkthroughs the upload screen refuses. Folding size in
 looks like tidying and would disable the instrument.
 
-It compares `>=`, not `>`, and the reason is on the far end: busboy emits
-`limit` when a part's accumulated size EQUALS the configured `fileSize`
-(`multipart.js:476`), so the server refuses a file of exactly the ceiling.
-Written `>`, the browser would pass that one file, upload it in full over
-jobsite cellular, and have it refused on arrival, which is the whole failure the
-client-side check removes. multer is caret-ranged and busboy is transitive, so
-the boundary is proved rather than documented: the two cases in
-`reports-video-upload-gate.test.ts` drive a real multer at an eight-byte limit
-and are the only thing that goes red if a bump moves it.
+It compares `>`, and the reason is on the far end: multer 2.3 hands busboy
+`fileSize + 1`, and busboy emits `limit` when a part's running total reaches
+that, so the server accepts a file of exactly the ceiling and refuses one byte
+over. multer 2.2 passed the limit through unchanged, and the comparison was
+`>=` until the bump. Disagree in one direction and the browser refuses a file
+the server takes; in the other a file uploads in full over jobsite cellular and
+is refused on arrival, which is the whole failure the client-side check
+removes. busboy is transitive, so the boundary is proved rather than
+documented: the size cases in `reports-video-upload-gate.test.ts` drive a real
+multer at an eight-byte limit, for the walkthrough and the photo alike, and are
+the only thing that goes red if a bump moves it.
+
+If only the API is rolled back to multer 2.2, a file of exactly the ceiling
+passes the browser and is refused by the server with the ordinary oversized
+message. That is the one byte of disagreement a partial rollback costs.
+
+<a id="multer-is-pinned-to-2-3-x"></a>
+
+## multer is pinned to 2.3.x, and lifting the tilde is a decision
+
+`multer` is declared `~2.3.0`, and a test in
+`reports-video-upload-gate.test.ts` fails if either the declared range or the
+installed version moves. Everything this repository assumes about the upload
+parser was read at 2.3: the `fileSize + 1` boundary above, the abort cleanup
+that `client-abort.test.ts` measures through the descriptor table, and the
+`fieldArrayIndexLimit` both uploads set to 0. 2.4.0 additionally decodes field
+names, rewrites abort cleanup again and hands busboy `parts + 1`, so a caret
+would take all three on the next install with nothing going red. Read those, run
+the upload tests, then raise the pin.
+
+`fieldArrayIndexLimit` is opt-in: without it multer 2.3 still accepts any array
+index in a field name. No form here sends a bracketed name, so both uploads
+refuse an index above zero (`a[0]` passes; the comparison is `>`). The refusal,
+and the other new codes (`INVALID_FIELD_NAME`, `STREAM_DESTROYED`), are
+`MulterError`s, so `error-handler.ts` answers 400 with multer's own sentence and
+none of them reaches Sentry.
+
+`pnpm audit` cannot see the libheif that decodes HEIC photos: it is compiled
+into `libheif-js`, which `heic-convert` pulls in. Its version is answered by
+`pnpm --filter @workspace/api-server why libheif-js`, not by the audit.
 
 The ceiling is now also a client-side REFUSAL rather than only a hint, and that
 adds one deploy-order consequence. `deploy.yml` ships the API first and the

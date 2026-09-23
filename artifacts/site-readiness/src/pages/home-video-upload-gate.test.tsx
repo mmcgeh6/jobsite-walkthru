@@ -232,9 +232,7 @@ describe("a walkthrough too big to upload is refused before it is sent", () => {
     );
     await waitFor(dropzoneButton);
 
-    chooseInPicker([
-      sizedFile("one-byte-over.mp4", MAX_WALKTHROUGH_BYTES + 1),
-    ]);
+    chooseInPicker([sizedFile("one-byte-over.mp4", MAX_WALKTHROUGH_BYTES + 1)]);
 
     expect(await screen.findByTestId("oversized-refusal")).toBeInTheDocument();
     // The dropzone staying EMPTY is what proves the file was not selected.

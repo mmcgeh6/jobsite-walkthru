@@ -219,19 +219,19 @@ export const OVERSIZED_WALKTHROUGH_MESSAGE = `Video exceeds the ${MAX_WALKTHROUG
 /**
  * Whether an upload is too big to send, asked the way the SERVER asks it.
  *
- * `>=`, not `>`, and that is the whole reason this is a named function rather
- * than an inline comparison. busboy counts a part's bytes and emits `limit`
- * when `fileSize === fileSizeLimit` (busboy 1.6.0,
- * `lib/types/multipart.js:476`), which multer turns into LIMIT_FILE_SIZE
- * (multer 2.2.0, `lib/make-middleware.js:219`). A file whose length is exactly
- * the ceiling is therefore REFUSED by the server.
+ * `>`, and matching the server exactly is the whole reason this is a named
+ * function rather than an inline comparison. multer 2.3 hands busboy
+ * `fileSize + 1` (`lib/make-middleware.js`), and busboy emits `limit` when a
+ * part's running total reaches that, so the server accepts a file whose length
+ * is exactly the ceiling and refuses one byte over. multer 2.2 passed the
+ * limit through unchanged, which is why this was `>=` until then.
  *
- * A client check written `>` is the obvious spelling and is wrong by one file
- * size: that file would pass the browser, upload in full over jobsite
- * cellular, and be refused, which is the exact failure the client-side check
- * exists to remove. `reports-video-upload-gate.test.ts` drives a real multer
- * at a tiny limit and is the only instrument that goes red if a dependency
- * bump flips that comparison.
+ * A client that disagrees in one direction refuses a file the server would
+ * take; in the other it lets a file upload in full over jobsite cellular and
+ * be refused on arrival, the exact failure the client-side check exists to
+ * remove. `reports-video-upload-gate.test.ts` drives a real multer at a tiny
+ * limit and is the only instrument that goes red if a dependency bump moves
+ * that comparison.
  *
  * Deliberately NOT part of `isAcceptableVideoUpload`. That predicate answers
  * "is this a video", it is shared with the API's fileFilter, and
@@ -240,7 +240,7 @@ export const OVERSIZED_WALKTHROUGH_MESSAGE = `Video exceeds the ${MAX_WALKTHROUG
  * disable the instrument.
  */
 export function isOversizedWalkthrough(bytes: number): boolean {
-  return bytes >= MAX_WALKTHROUGH_BYTES;
+  return bytes > MAX_WALKTHROUGH_BYTES;
 }
 
 /** The lowercased extension of a filename, or null when it has none we accept. */

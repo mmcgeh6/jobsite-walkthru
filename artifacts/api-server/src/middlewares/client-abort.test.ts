@@ -326,10 +326,9 @@ describe("a genuinely destroyed upload, through real multer", () => {
           { timeout: 5000 },
         );
         socket.destroy();
-        await vi.waitFor(
-          () => expect(fs.readdirSync(uploadDir)).toEqual([]),
-          { timeout: 5000 },
-        );
+        await vi.waitFor(() => expect(fs.readdirSync(uploadDir)).toEqual([]), {
+          timeout: 5000,
+        });
       }
 
       await vi.waitFor(() => expect(heldDeleted()).toBe(baseline), {
