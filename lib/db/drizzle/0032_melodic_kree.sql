@@ -1,0 +1,39 @@
+-- One password reset grant per account, so two requests racing cannot leave two
+-- live links. The request route now replaces the account's grant with one
+-- upsert on user_id, and that upsert needs this index to name as its target.
+--
+-- Existing rows. The writer before this change deleted an account's grants and
+-- inserted the new one in a transaction, and two requests racing could both
+-- delete and both insert, leaving two rows: that is the defect this closes. The
+-- claim that no account holds two rows rests on one fact, that reset has
+-- refused every request in production since it shipped (no delivery is
+-- configured), so no grant has ever been written there. If that is wrong the
+-- CREATE fails, the migration transaction rolls back with the plain index
+-- restored and both rows kept, and the deploy fails with production unchanged.
+-- Nothing here deletes a row. To look before deploying, read-only:
+--   SELECT user_id, count(*) FROM password_reset_tokens
+--   GROUP BY user_id HAVING count(*) > 1;
+--
+-- Safe in the window where the OLD image runs against this schema: its
+-- delete-then-insert leaves one row per account, which the index allows. Two
+-- of its requests racing for one account now lose one to 23505 after the 202,
+-- and that request sends nothing, where before both rows survived.
+--
+-- Locks. DROP INDEX and the build both take ACCESS EXCLUSIVE on
+-- password_reset_tokens, which briefly blocks its one reader, /reset-password.
+-- MIGRATE_LOCK_TIMEOUT bounds acquiring the lock, and the table is empty in
+-- production, so the build is microseconds. CONCURRENTLY is not available:
+-- drizzle runs every pending migration in one transaction.
+--
+-- Reversal. Rolling the API back needs nothing here: the delete-then-insert
+-- writer runs against the unique index, so leave it in place. Replacing it with
+-- the plain index while this row stays in drizzle's migrations table means
+-- migrate never recreates it, and a redeploy of the upsert writer then fails
+-- every grant write (42P10, no unique index for ON CONFLICT) after the email
+-- has gone out.
+-- ignore-reason: migrations run in one transaction, where CONCURRENTLY cannot; the table is empty in production
+-- squawk-ignore require-concurrent-index-deletion
+DROP INDEX "password_reset_tokens_user_id_idx";--> statement-breakpoint
+-- ignore-reason: migrations run in one transaction, where CONCURRENTLY cannot; the table is empty in production
+-- squawk-ignore require-concurrent-index-creation
+CREATE UNIQUE INDEX "password_reset_tokens_user_id_idx" ON "password_reset_tokens" USING btree ("user_id");

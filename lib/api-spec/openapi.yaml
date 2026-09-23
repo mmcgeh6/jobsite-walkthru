@@ -2,6 +2,15 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.33.0 removes one answer. requestPasswordReset no longer answers 429: a
+  # request past the account's hourly limit gets the same 202 as any other and
+  # sends nothing, because a distinct answer said the account exists.
+  #
+  # Skew: an old bundle against the new API never meets the 429 it handled,
+  # so nothing changes for it. A new bundle against an old API (rollback) reads
+  # a 429 as a server fault and says "Something went wrong at our end", a
+  # wrong sentence on a refusal that sent nothing either way.
+  #
   # 0.32.0 is additive on the wire and changes one answer. retryReportJob's 409
   # carries a `reason` (ReportJobRetryRefused), and a walkthrough the analysis
   # provider refused now answers that 409 instead of queueing a run over the
@@ -540,7 +549,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.32.0
+  version: 0.33.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -673,9 +682,10 @@ paths:
       summary: Ask for a password reset link
       description: >-
         Answers identically for an address that has an account and one that does
-        not, so it cannot be used to find out who has an account. A deployment
-        with no delivery configured refuses every address alike, for the same
-        reason.
+        not, so it cannot be used to find out who has an account. An account
+        has an hourly limit on reset links; a request past it is answered the
+        same way and sends nothing. A deployment with no delivery configured
+        refuses every address alike, for the same reason.
       security: []
       requestBody:
         required: true
@@ -685,19 +695,16 @@ paths:
               $ref: "#/components/schemas/ForgotPasswordInput"
       responses:
         "202":
-          description: Accepted, whether or not the address has an account
+          description: >-
+            Accepted, whether or not the address has an account and whether or
+            not its hourly limit is reached: "If that address has an account, a
+            reset link is on its way, unless it has reached its hourly limit."
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResponse"
         "400":
           description: Missing or malformed address
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "429":
-          description: Too many reset requests for this account
           content:
             application/json:
               schema:

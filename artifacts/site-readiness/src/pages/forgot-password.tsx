@@ -14,8 +14,6 @@ const UNAVAILABLE =
   "Password reset is not switched on yet. Ask your administrator to reset it for you.";
 const SIGNAL = "Could not reach the server. Check your signal and try again.";
 const SERVER = "Something went wrong at our end. Try again in a moment.";
-const TOO_MANY =
-  "Too many reset requests for that address. Try again in an hour.";
 
 export function ForgotPassword() {
   const [email, setEmail] = useState("");
@@ -56,10 +54,6 @@ export function ForgotPassword() {
             setProblem(UNAVAILABLE);
             return;
           }
-          if (status === 429) {
-            setProblem(TOO_MANY);
-            return;
-          }
           if (status === 400) {
             setFieldError("That does not look like an email address.");
             emailRef.current?.focus();
@@ -79,8 +73,9 @@ export function ForgotPassword() {
           works once and stops working after an hour.
         </p>
         <p className="font-mono text-xs text-muted-foreground mt-4 leading-relaxed">
-          Nothing arrived? It may not be the address on your account. Your
-          administrator can reset it for you.
+          Nothing arrived? It may not be the address on your account, or the
+          address may have reached its limit for the hour. Your administrator
+          can reset it for you.
         </p>
         <Link
           href="/login"

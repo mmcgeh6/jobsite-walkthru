@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.32.0
+ * OpenAPI spec version: 0.33.0
  */
 
 export type FindingUpdateInputStatus = typeof FindingUpdateInputStatus[keyof typeof FindingUpdateInputStatus];

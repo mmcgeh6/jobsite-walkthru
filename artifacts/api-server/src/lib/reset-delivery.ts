@@ -237,9 +237,9 @@ function resetMessage(link: string): string {
  *
  * NOTHING RETRIES. A refusal is terminal however transient it was, so a 429 or
  * a 503 is one lost message, and the person sees the same answer either way.
- * That is the shape the flow already had: the response has gone by the time a
- * send starts, and the grant it would have carried is invalidated by asking
- * again.
+ * The response has gone by the time a send starts, and the grant is written
+ * only after a send succeeds, so a lost message leaves the previous link
+ * working.
  */
 function resendDelivery(
   key: string,

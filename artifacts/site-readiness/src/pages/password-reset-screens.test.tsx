@@ -41,6 +41,16 @@ describe("asking for a reset link", () => {
     // server answers the same way for an address without one, so the stronger
     // sentence would sometimes be false.
     expect(screen.getByText(/if that address has an account/i)).toBeVisible();
+    expect(
+      screen.getByText(/if that address has an account/i),
+    ).toHaveTextContent(
+      "If that address has an account, a reset link is on its way. The link works once and stops working after an hour.",
+    );
+    // Past five sent in an hour the server answers the same way and sends
+    // nothing, so the line read when nothing came has to name the limit.
+    expect(screen.getByText(/nothing arrived/i)).toHaveTextContent(
+      "Nothing arrived? It may not be the address on your account, or the address may have reached its limit for the hour. Your administrator can reset it for you.",
+    );
     expect(fetchStub.calls).toHaveLength(1);
     expect(fetchStub.calls[0].url).toContain("/auth/forgot-password");
     expect(JSON.parse(String(fetchStub.calls[0].body))).toMatchObject({
@@ -80,14 +90,21 @@ describe("asking for a reset link", () => {
     expect(screen.queryByText(/we will send you a link/i)).toBeNull();
   });
 
-  it("distinguishes being throttled from a server fault", async () => {
+  it("reads a stray 429 as a server fault, because this route no longer throttles out loud", async () => {
+    // A throttled account now gets the same 202 as any other address. Naming
+    // the limit on a 429 would say the account exists, so there is no such
+    // branch to reach.
     stubFetch(() => errorResponse(429, "too many"));
     renderWithClient(<ForgotPassword />);
 
     await userEvent.type(screen.getByLabelText(/email/i), "pm@tmeco.com");
     await userEvent.click(screen.getByRole("button", { name: /send reset/i }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/too many/i);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Something went wrong at our end. Try again in a moment.",
+    );
+    expect(alert).not.toHaveTextContent(/too many/i);
   });
 
   it("refuses an empty address without a request", async () => {

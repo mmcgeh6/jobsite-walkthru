@@ -22,6 +22,10 @@
  * EXIT CODES follow the other gates here: 0 pass, 1 a real failure, 2 nothing
  * was checked. A skip is never readable as a pass.
  *
+ * It also executes the reset grant's rule of one row per account: the upsert
+ * that replaces a grant, the unique index that makes it the only row, and the
+ * migration that adds that index over rows already in the table.
+ *
  * RUN:
  *   PGLITE_PATH=<path to @electric-sql/pglite>/dist/index.js \
  *     node artifacts/api-server/scripts/credential-fence-gate.mjs
@@ -91,6 +95,35 @@ function fenceDropsRow(source) {
   const at = source.indexOf("row.credentialFingerprint !== null");
   if (at === -1) return false;
   return source.slice(at, at + 700).includes("delete(sessionsTable)");
+}
+
+/**
+ * The request route's grant write, read as one shape rather than as names. The
+ * conflict target and every set key are required whole: dropping `usedAt: null`
+ * lets a replaced, redeemed grant carry its redemption to the new token, and
+ * sections 7, 8 and 11 would still pass on their copy.
+ */
+function grantUpsertMatches(source) {
+  const flat = source.replace(/\s+/g, "").replace(/,([}\)])/g, "$1");
+  return flat.includes(
+    ".insert(passwordResetTokensTable)" +
+      ".values({tokenHash,userId:user.id,expiresAt})" +
+      ".onConflictDoUpdate({target:passwordResetTokensTable.userId," +
+      "set:{tokenHash,expiresAt,usedAt:null,createdAt:DB_NOW_NAIVE}})",
+  );
+}
+
+/** The grant is written only once the send has returned, never before it. */
+function grantWrittenAfterSend(source) {
+  const flat = source.replace(/\s+/g, "");
+  const send = flat.indexOf("awaitdelivery.send(");
+  const write = flat.indexOf(".insert(passwordResetTokensTable)");
+  if (send === -1 || write === -1 || send > write) return false;
+  const between = flat.slice(send, write);
+  return (
+    between.includes("}catch(err){") &&
+    between.includes('"Passwordresetsendfailed",);return;}')
+  );
 }
 
 /** Section 2's comparison only means something while this stays true. */
@@ -172,6 +205,22 @@ section("0. the gate still describes what the product does");
       "redeeming a reset token ends that account's sessions",
       login.includes("delete(sessionsTable)"),
     ],
+    // The request route's grant write, which GRANT_UPSERT below copies.
+    [
+      "the grant is one upsert on the account, clearing any redemption",
+      grantUpsertMatches(login),
+    ],
+    [
+      "the grant is written only after the send succeeded",
+      grantWrittenAfterSend(login),
+    ],
+    [
+      "the grant's created_at is the naive UTC clock the upsert copy uses",
+      fs
+        .readFileSync(path.join(REPO, "lib/db/src/schema/sql-time.ts"), "utf8")
+        .replace(/\s+/g, "")
+        .includes("exportconstDB_NOW_NAIVE=sql`(now()ATTIMEZONE'UTC')`"),
+    ],
     // Section 2 compares Postgres against this file's own sha256, which is
     // only meaningful while the product's fingerprint IS sha256 hex.
     ["the product's token hash is sha256 hex", productHashesWithSha256Hex()],
@@ -196,29 +245,31 @@ section("0. the gate still describes what the product does");
 
 const db = new PGlite();
 
+const JOURNAL = [
+  ...JSON.parse(
+    fs.readFileSync(path.join(DRIZZLE, "meta", "_journal.json"), "utf8"),
+  ).entries,
+].sort((a, b) => a.when - b.when);
+
+// The whole file at once, NOT split on drizzle's breakpoints. At least one
+// migration takes an explicit table lock, which Postgres refuses outside a
+// transaction block, and a simple-query script is one.
+async function applyMigration(instance, entry) {
+  await instance.exec(
+    fs.readFileSync(path.join(DRIZZLE, `${entry.tag}.sql`), "utf8"),
+  );
+}
+
 section("1. every committed migration applies, in journal order");
 {
-  const journal = JSON.parse(
-    fs.readFileSync(path.join(DRIZZLE, "meta", "_journal.json"), "utf8"),
-  );
-  const entries = [...journal.entries].sort((a, b) => a.when - b.when);
-  if (entries.length === 0) {
+  if (JOURNAL.length === 0) {
     bad(
       "journal is non-empty",
       "no migrations found, so nothing below means anything",
     );
   } else {
-    for (const entry of entries) {
-      // The whole file at once, NOT split on drizzle's breakpoints. At least
-      // one migration takes an explicit table lock, which Postgres refuses
-      // outside a transaction block, and a simple-query script is one.
-      const sql = fs.readFileSync(
-        path.join(DRIZZLE, `${entry.tag}.sql`),
-        "utf8",
-      );
-      await db.exec(sql);
-    }
-    ok(`applied ${entries.length} migrations`);
+    for (const entry of JOURNAL) await applyMigration(db, entry);
+    ok(`applied ${JOURNAL.length} migrations`);
   }
 }
 
@@ -388,16 +439,24 @@ const REDEEM = `
   returning user_id
 `;
 
+// The request route's grant write, copied. Section 0 guards the copy.
+const GRANT_UPSERT = `
+  insert into password_reset_tokens (token_hash, user_id, expires_at)
+  values ($1, $2, $3)
+  on conflict (user_id) do update
+     set token_hash = $1,
+         expires_at = $3,
+         used_at = null,
+         created_at = (now() AT TIME ZONE 'UTC')
+`;
+
 section("7. a reset token is single use, and the WHERE is what enforces it");
 {
   const {
     rows: [user],
   } = await db.query("select id from users limit 1");
   const soon = new Date(Date.now() + 3_600_000).toISOString();
-  await db.query(
-    "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
-    ["reset-token-hash", user.id, soon],
-  );
+  await db.query(GRANT_UPSERT, ["reset-token-hash", user.id, soon]);
 
   const first = await db.query(REDEEM, [
     "reset-token-hash",
@@ -420,10 +479,7 @@ section("8. an expired token is refused by that same statement");
     rows: [user],
   } = await db.query("select id from users limit 1");
   const past = new Date(Date.now() - 1000).toISOString();
-  await db.query(
-    "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
-    ["expired-token-hash", user.id, past],
-  );
+  await db.query(GRANT_UPSERT, ["expired-token-hash", user.id, past]);
 
   const r = await db.query(REDEEM, [
     "expired-token-hash",
@@ -500,7 +556,176 @@ section("10. removing an account takes its outstanding grants with it");
   is("the grant went with the account", rows.length, 0);
 }
 
+section("11. an account holds one grant, and a new one replaces it");
+{
+  // Sequential proof of the engine rule, not measured concurrency: two writes
+  // for one account, applied in each order, leave one row, and only the one
+  // written last redeems. The unique index is what holds this when two
+  // requests really do race.
+  const {
+    rows: [user],
+  } = await db.query("select id from users limit 1");
+  const soon = new Date(Date.now() + 3_600_000).toISOString();
+  const redeem = async (hash) =>
+    (await db.query(REDEEM, [hash, new Date().toISOString()])).rows.length;
+  const rowsFor = async () =>
+    (
+      await db.query(
+        "select token_hash from password_reset_tokens where user_id = $1",
+        [user.id],
+      )
+    ).rows.map((r) => r.token_hash);
+
+  for (const [first, second] of [
+    ["grant-a", "grant-b"],
+    ["grant-d", "grant-c"],
+  ]) {
+    await db.query("delete from password_reset_tokens");
+    await db.query(GRANT_UPSERT, [first, user.id, soon]);
+    await db.query(GRANT_UPSERT, [second, user.id, soon]);
+    is(
+      `${first} then ${second}: one row, the last written`,
+      (await rowsFor()).join(),
+      second,
+    );
+    is(
+      `${first} then ${second}: the replaced link redeems nothing`,
+      await redeem(first),
+      0,
+    );
+    is(
+      `${first} then ${second}: the last link redeems`,
+      await redeem(second),
+      1,
+    );
+  }
+
+  // The row now holds a REDEEMED grant. Replacing it must clear used_at.
+  await db.query(GRANT_UPSERT, ["grant-after-use", user.id, soon]);
+  is(
+    "a grant replacing a redeemed one redeems",
+    await redeem("grant-after-use"),
+    1,
+  );
+
+  let refusal = null;
+  try {
+    await db.query(
+      "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
+      ["grant-plain-duplicate", user.id, soon],
+    );
+  } catch (err) {
+    refusal = err;
+  }
+  is(
+    "a plain second insert for the account is refused",
+    refusal?.code,
+    "23505",
+  );
+  is(
+    "by the one-grant index",
+    refusal?.constraint,
+    "password_reset_tokens_user_id_idx",
+  );
+}
+
 await db.close();
+
+section("12. the one-grant migration over rows already in the table");
+{
+  // Its own engines, stopped just before the migration so that rows written by
+  // the previous writer are there when it runs, the way production meets it.
+  const at = JOURNAL.findIndex((e) => e.tag.startsWith("0032_"));
+  if (at === -1) {
+    bad("the one-grant migration is in the journal", "no entry tagged 0032_*");
+  } else {
+    const before = JOURNAL.slice(0, at);
+    const target = JOURNAL[at];
+    const soon = new Date(Date.now() + 3_600_000).toISOString();
+    const indexDef = async (instance) =>
+      (
+        await instance.query(
+          "select indexdef from pg_indexes where indexname = 'password_reset_tokens_user_id_idx'",
+        )
+      ).rows[0]?.indexdef ?? "";
+    const seedUsers = async (instance, emails) => {
+      const ids = [];
+      for (const email of emails) {
+        const { rows } = await instance.query(
+          "insert into users (email, name, password_hash) values ($1,$2,$3) returning id",
+          [email, "A Project Manager", OLD_HASH],
+        );
+        ids.push(rows[0].id);
+      }
+      return ids;
+    };
+
+    const clean = new PGlite();
+    for (const entry of before) await applyMigration(clean, entry);
+    const [u1, u2] = await seedUsers(clean, ["one@tmeco.com", "two@tmeco.com"]);
+    await clean.query(
+      "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
+      ["kept-unused", u1, soon],
+    );
+    await clean.query(
+      "insert into password_reset_tokens (token_hash, user_id, expires_at, used_at) values ($1,$2,$3,$4)",
+      ["kept-used", u2, soon, new Date().toISOString()],
+    );
+    await clean.transaction((tx) => applyMigration(tx, target));
+    const { rows: kept } = await clean.query(
+      "select token_hash, used_at is not null as used from password_reset_tokens order by token_hash",
+    );
+    is(
+      "one grant per account: both rows survive the migration unchanged",
+      JSON.stringify(kept),
+      JSON.stringify([
+        { token_hash: "kept-unused", used: false },
+        { token_hash: "kept-used", used: true },
+      ]),
+    );
+    is(
+      "and the index is now unique",
+      (await indexDef(clean)).startsWith("CREATE UNIQUE INDEX"),
+      true,
+    );
+    await clean.close();
+
+    // Two rows for one account, which the previous writer could leave when two
+    // requests raced. The migration must fail, roll back, and delete nothing.
+    const dup = new PGlite();
+    for (const entry of before) await applyMigration(dup, entry);
+    const [u] = await seedUsers(dup, ["dup@tmeco.com"]);
+    for (const hash of ["dup-1", "dup-2"]) {
+      await dup.query(
+        "insert into password_reset_tokens (token_hash, user_id, expires_at) values ($1,$2,$3)",
+        [hash, u, soon],
+      );
+    }
+    let refusal = null;
+    try {
+      await dup.transaction((tx) => applyMigration(tx, target));
+    } catch (err) {
+      refusal = err;
+    }
+    is(
+      "with two grants for one account, the migration fails",
+      refusal?.code,
+      "23505",
+    );
+    is(
+      "both rows are still there",
+      (await dup.query("select count(*)::int as n from password_reset_tokens"))
+        .rows[0].n,
+      2,
+    );
+    is(
+      "and the plain index is back",
+      (await indexDef(dup)).startsWith("CREATE INDEX"),
+      true,
+    );
+    await dup.close();
+  }
+}
 
 console.log(`\n${checks} checks, ${failures} failures`);
 if (checks === 0) {

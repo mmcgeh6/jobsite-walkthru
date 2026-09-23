@@ -6,6 +6,7 @@ import {
   sessionsTable,
   passwordResetTokensTable,
 } from "@workspace/db";
+import { DB_NOW_NAIVE } from "@workspace/db/schema";
 import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import {
   SESSION_COOKIE,
@@ -204,16 +205,16 @@ router.get("/me", requireAuth, (req: Request, res: Response) => {
 // --- Password reset -------------------------------------------------------
 //
 // Both routes are deliberately uninformative. `/forgot-password` answers the
-// same way for an address with an account and one without, and a deployment
-// with no delivery configured refuses EVERY address rather than only the
-// unknown ones, so neither the armed nor the disarmed state can be used to
-// find out who has an account.
+// same way for an address with an account, one without, and one past its
+// hourly limit, and a deployment with no delivery configured refuses EVERY
+// address rather than only the unknown ones, so neither the armed nor the
+// disarmed state can be used to find out who has an account.
 
 // The delivery seam takes a deadline and, until this, nothing passed one, which
 // is worse than not having the parameter: it reads as done. The request has
 // already been answered by the time a send starts, so this bounds a background
-// task rather than a caller's wait, and an unbounded one holds a pool client
-// and a provider socket for as long as the provider feels like it.
+// task rather than a caller's wait, and an unbounded one holds a provider
+// socket for as long as the provider feels like it.
 const RESET_SEND_TIMEOUT_MS = 10_000;
 // bcrypt reads only the first 72 bytes, so the ceiling is generous rather than
 // meaningful. The floor is a real policy choice and it applies only to
@@ -231,10 +232,17 @@ const resetSchema = z.object({
 
 // Reset requests are throttled per account for the same reason sign in is:
 // behind the proxy every request shares one address, so an address key would
-// let one person lock everyone out.
+// let one person lock everyone out. In memory like sign in, so a restart
+// clears it; an administrator reset is the path for somebody locked out.
+//
+// `count` is the five an hour. A send that failed is given back, so it does not
+// count toward them; `attempts` is never given back, and bounds how often a
+// caller who knows an address can drive a provider that is failing.
 const RESET_MAX_REQUESTS = 5;
+const RESET_MAX_ATTEMPTS = 10;
 const RESET_WINDOW_MS = 60 * 60 * 1000;
-const resetRequests = new Map<string, { count: number; resetAt: number }>();
+type ResetWindow = { count: number; attempts: number; resetAt: number };
+const resetRequests = new Map<string, ResetWindow>();
 
 function resetThrottled(email: string): boolean {
   const entry = resetRequests.get(email);
@@ -243,15 +251,18 @@ function resetThrottled(email: string): boolean {
     resetRequests.delete(email);
     return false;
   }
-  return entry.count >= RESET_MAX_REQUESTS;
+  return (
+    entry.count >= RESET_MAX_REQUESTS || entry.attempts >= RESET_MAX_ATTEMPTS
+  );
 }
 
-function recordResetRequest(email: string): void {
+function recordResetRequest(email: string): ResetWindow {
   const now = Date.now();
   const entry = resetRequests.get(email);
   if (entry && now <= entry.resetAt) {
     entry.count += 1;
-    return;
+    entry.attempts += 1;
+    return entry;
   }
   // Same two steps as the sign in throttle above: prune what has expired, and
   // if every tracked entry is still live, evict the oldest. Pruning alone is
@@ -273,7 +284,9 @@ function recordResetRequest(email: string): void {
       if (oldestKey !== undefined) resetRequests.delete(oldestKey);
     }
   }
-  resetRequests.set(email, { count: 1, resetAt: now + RESET_WINDOW_MS });
+  const fresh = { count: 1, attempts: 1, resetAt: now + RESET_WINDOW_MS };
+  resetRequests.set(email, fresh);
+  return fresh;
 }
 
 // POST /api/auth/forgot-password
@@ -296,15 +309,10 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
     return;
   }
 
-  if (resetThrottled(email)) {
-    res
-      .status(429)
-      .json({ error: "Too many reset requests. Try again later." });
-    return;
-  }
-  recordResetRequest(email);
-
   try {
+    // Every well-formed request pays this one indexed lookup before it is
+    // answered, throttled or not, so a known, an unknown and a throttled
+    // address cost the same.
     const [user] = await db
       .select({ id: usersTable.id })
       .from(usersTable)
@@ -317,68 +325,87 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
     // response TIME answered the question the body refuses to. The sign in
     // route spends a whole dummy bcrypt compare to avoid exactly this.
     res.status(202).json({
-      message: "If that address has an account, a reset link is on its way.",
+      message:
+        "If that address has an account, a reset link is on its way, unless it has reached its hourly limit.",
     });
 
-    if (user) {
-      const token = newSessionToken();
-      // Clear this account's older grants first. Two things follow, and both
-      // are wanted. Asking again invalidates the previous link, so a stale one
-      // sitting in an old email stops working. And the table is bounded by the
-      // number of accounts with a request outstanding rather than growing
-      // forever, which is what makes a sweeper unnecessary.
-      // One transaction, because the pair has to stand or fall together. As
-      // two statements, an insert that fails after the delete commits leaves
-      // the account with its older links destroyed and no new one, having
-      // already been told a link is on its way.
-      await db.transaction(async (tx) => {
-        await tx
-          .delete(passwordResetTokensTable)
-          .where(eq(passwordResetTokensTable.userId, user.id));
-        await tx.insert(passwordResetTokensTable).values({
-          tokenHash: hashToken(token),
-          userId: user.id,
-          expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
+    if (!user) return;
+    // Silently, because a throttled account answering differently from an
+    // unknown address would say the account exists. The check and the count
+    // have nothing awaited between them, or requests arriving together would
+    // all pass the check before any of them counted.
+    if (resetThrottled(email)) {
+      req.log.info({ userId: user.id }, "Password reset throttled");
+      return;
+    }
+    const slot = recordResetRequest(email);
+
+    const token = newSessionToken();
+    // The send comes BEFORE the grant is written. Written first, a send that
+    // then failed had already replaced the link the person was holding. The
+    // price is a send whose outcome is unknown (a deadline, a dropped
+    // connection, a restart before the write): if that email did arrive, its
+    // link does not work, and the previous one still does.
+    try {
+      await delivery.send(
+        email,
+        `${base}/reset-password?token=${token}`,
+        AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
+      );
+    } catch (err) {
+      // Given back to the window it was counted in, so a failure settling
+      // after the hour rolled over cannot discount the new window.
+      slot.count -= 1;
+      // Two scalars, never the error object. `reset-delivery.ts` owes this
+      // catch a message that is safe to publish, which is the only reason
+      // the provider's status can be written out at all, but pino also
+      // copies an error's own enumerable properties, and a provider added
+      // later through an SDK carries the request it sent on them: the key in
+      // a header and a live link in the body.
+      req.log.error(
+        {
+          kind: err instanceof Error ? err.name : typeof err,
+          reason: err instanceof Error ? err.message : "",
+        },
+        "Password reset send failed",
+      );
+      return;
+    }
+
+    // One row per account, held by the unique index on user_id, so requests
+    // that race leave one working link: the one whose write lands last, which
+    // can be the email that arrived first. The row's primary key is rewritten
+    // in place, so a redemption racing this matches nothing, and used_at is
+    // cleared or a redeemed grant would pass its redemption to the new token.
+    const tokenHash = hashToken(token);
+    const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+    try {
+      await db
+        .insert(passwordResetTokensTable)
+        .values({ tokenHash, userId: user.id, expiresAt })
+        .onConflictDoUpdate({
+          target: passwordResetTokensTable.userId,
+          set: { tokenHash, expiresAt, usedAt: null, createdAt: DB_NOW_NAIVE },
         });
-      });
-      try {
-        await delivery.send(
-          email,
-          `${base}/reset-password?token=${token}`,
-          AbortSignal.timeout(RESET_SEND_TIMEOUT_MS),
-        );
-      } catch (err) {
-        // Two scalars, never the error object. `reset-delivery.ts` owes this
-        // catch a message that is safe to publish, which is the only reason
-        // the provider's status can be written out at all, but pino also
-        // copies an error's own enumerable properties, and a provider added
-        // later through an SDK carries the request it sent on them: the key in
-        // a header and a live link in the body.
-        req.log.error(
-          {
-            kind: err instanceof Error ? err.name : typeof err,
-            reason: err instanceof Error ? err.message : "",
-          },
-          "Password reset send failed",
-        );
-      }
+    } catch (err) {
+      // The email just sent carries a link that does not work, so the slot is
+      // kept and nothing retries. A refusal by the database leaves the previous
+      // link working; after a dropped connection the write's outcome is
+      // unknown. drizzle renders bound parameters, the grant's hash among
+      // them, into its message, hence the scrubbing.
+      req.log.error(
+        safeResetFailure(err),
+        "Password reset grant write failed after send",
+      );
     }
   } catch (err) {
-    // The response has already gone, so this can only be recorded. A send
-    // failure must not reach the caller anyway: telling somebody their link
-    // failed to send tells them the address has an account.
-    //
-    // Everything reaching HERE is a database failure, and drizzle renders
-    // bound parameters into the message of the error it throws. The select
-    // binds the address that was typed in and the transaction binds the
-    // grant's hash, so this takes the same scrubbing the redeem below does.
+    // The lookup is the one call here that fails at runtime, and it runs
+    // before the 202, so the caller is still waiting. Swallowed, this handler resolves having written nothing
+    // and the caller holds a socket until it gives up. The same answer a
+    // disarmed deployment gives, because a lookup that failed says nothing
+    // about whether the address has an account. It binds the address that was
+    // typed in, and drizzle renders bound parameters into its message.
     req.log.error(safeResetFailure(err), "Password reset request failed");
-
-    // EXCEPT that the lookup runs before the 202, so "already gone" is not
-    // true of the likeliest failure here. Swallowed, this handler resolves
-    // having written nothing at all and the caller holds a socket until it
-    // gives up. The same answer a disarmed deployment gives, because a lookup
-    // that failed says nothing about whether the address has an account.
     if (!res.headersSent) {
       res.status(503).json({
         error:

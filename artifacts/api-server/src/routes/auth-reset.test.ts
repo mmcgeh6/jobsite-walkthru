@@ -46,39 +46,86 @@ let accountRows: { id: number }[] = [];
 let updateCalls = 0;
 let deliveryHangs = false;
 let deliveryRejects = false;
+let deliveryTimesOut = false;
+// Sends held open until a test releases or refuses them, so two requests for
+// one account can be in flight at once and settle in an order the test picks.
+let holdSends = false;
+const held: {
+  to: string;
+  link: string;
+  release: () => void;
+  refuse: () => void;
+}[] = [];
 let throwWithParams = false;
 const deletedSessionUserIds: number[] = [];
-// Ordered, because the grant clear must happen BEFORE the new grant is written.
+// Every grant statement, recorded when it is AWAITED: a builder that is built
+// and never run must not count as a write.
 const grantOps: string[] = [];
 // The grant's own values, because the expiry the row is given is what decides
 // whether a delivered link works at all, and nothing could see it before.
-const grantValues: { expiresAt?: Date }[] = [];
+const grantValues: {
+  tokenHash?: string;
+  userId?: number;
+  expiresAt?: Date;
+}[] = [];
+const grantConflicts: { target?: unknown; set?: Record<string, unknown> }[] =
+  [];
+// Sends and grant writes on one timeline, so their order can be asserted.
+const events: string[] = [];
+const infoLogged: unknown[] = [];
 let grantInsertThrowsWithParams = false;
 let lookupThrows = false;
+// Lookups held until a test answers them all at once, so requests resume
+// together instead of one per turn of the event loop.
+let holdLookups = false;
+const heldLookups: (() => void)[] = [];
 
-vi.mock("../lib/reset-delivery", async (importOriginal) => ({
-  // The grant's lifetime comes from the real module: a value invented here would
-  // let the expiry the row is given and the expiry the message states drift.
-  RESET_TOKEN_TTL_MS: (
-    await importOriginal<typeof import("../lib/reset-delivery")>()
-  ).RESET_TOKEN_TTL_MS,
-  resolveResetDelivery: () =>
-    process.env.PASSWORD_RESET_DELIVERY
-      ? {
-          describe: "test",
-          send: async (to: string, link: string) => {
-            sent.push({ to, link });
-            if (deliveryHangs) await new Promise(() => {});
-            if (deliveryRejects) {
-              throw new Error(
-                "Resend refused the password reset email: 403 (validation_error)",
-              );
-            }
-          },
-        }
-      : null,
-  resetLinkBase: () => process.env.PASSWORD_RESET_LINK_BASE ?? null,
-}));
+vi.mock("../lib/reset-delivery", async (importOriginal) => {
+  // The grant's lifetime comes from the real module: a value invented here
+  // would let the expiry the row is given and the expiry the message states
+  // drift.
+  const actual = await importOriginal<typeof import("../lib/reset-delivery")>();
+  return {
+    RESET_TOKEN_TTL_MS: actual.RESET_TOKEN_TTL_MS,
+    resolveResetDelivery: () =>
+      process.env.PASSWORD_RESET_DELIVERY
+        ? {
+            describe: "test",
+            send: async (to: string, link: string) => {
+              sent.push({ to, link });
+              events.push("send");
+              if (holdSends) {
+                await new Promise<void>((resolve, reject) => {
+                  held.push({
+                    to,
+                    link,
+                    release: resolve,
+                    refuse: () =>
+                      reject(
+                        new Error(
+                          "Resend refused the password reset email: 503",
+                        ),
+                      ),
+                  });
+                });
+              }
+              if (deliveryHangs) await new Promise(() => {});
+              if (deliveryRejects) {
+                throw new Error(
+                  "Resend refused the password reset email: 403 (validation_error)",
+                );
+              }
+              if (deliveryTimesOut) {
+                throw new Error(
+                  "Resend did not answer the password reset send within the deadline",
+                );
+              }
+            },
+          }
+        : null,
+    resetLinkBase: () => process.env.PASSWORD_RESET_LINK_BASE ?? null,
+  };
+});
 
 const sessionsTableRef = { userId: "sessions.user_id" };
 
@@ -95,14 +142,51 @@ vi.mock("@workspace/db", () => {
         e.name = "DrizzleQueryError";
         return reject(e);
       }
-      return resolve(knownEmails.length > 0 ? [{ id: 1 }] : []);
+      const answer = () => resolve(knownEmails.length > 0 ? [{ id: 1 }] : []);
+      if (holdLookups) {
+        heldLookups.push(answer);
+        return;
+      }
+      return answer();
     },
   };
-  const insert = {
-    values: async (v: { expiresAt?: Date }) => {
-      grantOps.push("insert");
-      grantValues.push(v);
-    },
+  // values() then, optionally, onConflictDoUpdate(), then awaited: the op is
+  // recorded only when the builder is run, the way the real one executes.
+  const insert = () => {
+    let values: { expiresAt?: Date } = {};
+    let conflict: { target?: unknown; set?: Record<string, unknown> } | null =
+      null;
+    const builder = {
+      values: (v: { expiresAt?: Date }) => {
+        values = v;
+        return builder;
+      },
+      onConflictDoUpdate: (c: {
+        target?: unknown;
+        set?: Record<string, unknown>;
+      }) => {
+        conflict = c;
+        return builder;
+      },
+      then: (resolve: (v: unknown) => void, reject: (e: unknown) => void) => {
+        grantOps.push(conflict ? "upsert" : "insert");
+        events.push(conflict ? "upsert" : "insert");
+        grantValues.push(values);
+        if (conflict) grantConflicts.push(conflict);
+        if (grantInsertThrowsWithParams) {
+          // Shaped like this ORM's own query error: the bound parameters, the
+          // grant's hash included, are inside the MESSAGE.
+          const e = new Error(
+            "Failed query: insert into password_reset_tokens\nparams: 9f2c1b, 1, refused@tmeco.com",
+          );
+          e.name = "DrizzleQueryError";
+          (e as Error & { cause?: unknown }).cause = { code: "23505" };
+          return reject(e);
+        }
+        return resolve(undefined);
+      },
+    };
+    return builder;
   };
   // Two updates run in the reset transaction and they must be told apart, or a
   // test cannot distinguish "the token was refused" from "the account was
@@ -131,10 +215,9 @@ vi.mock("@workspace/db", () => {
         }),
       };
     },
-    // Both grant statements and the session sweep run through the same
-    // transaction handle now, so this has to branch on the table the way the
-    // real call does. Collapsing them would have recorded a cleared grant as a
-    // revoked session.
+    // A grant delete and the session sweep would both run through a
+    // transaction handle, so this branches on the table the way the real call
+    // does. Collapsing them would record a cleared grant as a revoked session.
     delete: (table: unknown) => ({
       where: async (arg: unknown) => {
         if (table === sessionsTableRef) {
@@ -144,27 +227,12 @@ vi.mock("@workspace/db", () => {
         }
       },
     }),
-    insert: () => ({
-      values: async (v: { expiresAt?: Date }) => {
-        grantOps.push("insert");
-        grantValues.push(v);
-        if (grantInsertThrowsWithParams) {
-          // Shaped like this ORM's own query error: the bound parameters, the
-          // grant's hash included, are inside the MESSAGE.
-          const e = new Error(
-            "Failed query: insert into password_reset_tokens\nparams: 9f2c1b, 1, refused@tmeco.com",
-          );
-          e.name = "DrizzleQueryError";
-          (e as Error & { cause?: unknown }).cause = { code: "23505" };
-          throw e;
-        }
-      },
-    }),
+    insert,
   };
   return {
     db: {
       select: () => select,
-      insert: () => insert,
+      insert,
       delete: () => ({
         where: async () => {
           grantOps.push("delete");
@@ -175,7 +243,15 @@ vi.mock("@workspace/db", () => {
     },
     usersTable: { id: "users.id", email: "users.email" },
     sessionsTable: sessionsTableRef,
-    passwordResetTokensTable: {},
+    // Distinct markers, so a conflict target or a set key naming the wrong
+    // column is a different value rather than one more undefined.
+    passwordResetTokensTable: {
+      tokenHash: "password_reset_tokens.token_hash",
+      userId: "password_reset_tokens.user_id",
+      expiresAt: "password_reset_tokens.expires_at",
+      usedAt: "password_reset_tokens.used_at",
+      createdAt: "password_reset_tokens.created_at",
+    },
   };
 });
 
@@ -200,6 +276,8 @@ vi.mock("../lib/auth", async (importOriginal) => {
 });
 
 const { RESET_TOKEN_TTL_MS } = await import("../lib/reset-delivery");
+const { hashToken } = await import("../lib/auth");
+const { DB_NOW_NAIVE } = await import("@workspace/db/schema");
 const authRouter = (await import("./auth")).default;
 
 function app() {
@@ -211,7 +289,9 @@ function app() {
         logged.push(args);
       },
       warn: () => {},
-      info: () => {},
+      info: (...args: unknown[]) => {
+        infoLogged.push(args);
+      },
     };
     next();
   });
@@ -228,6 +308,14 @@ beforeEach(() => {
   knownEmails = [];
   grantOps.length = 0;
   grantValues.length = 0;
+  grantConflicts.length = 0;
+  events.length = 0;
+  infoLogged.length = 0;
+  held.length = 0;
+  holdSends = false;
+  heldLookups.length = 0;
+  holdLookups = false;
+  deliveryTimesOut = false;
   grantInsertThrowsWithParams = false;
   lookupThrows = false;
   redeemedRows = [];
@@ -285,24 +373,24 @@ describe("POST /api/auth/forgot-password, disarmed", () => {
 describe("POST /api/auth/forgot-password, armed", () => {
   it("accepts a known address and sends a link to it", async () => {
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["accepts@tmeco.com"];
 
     const res = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "accepts@tmeco.com" });
 
     expect(res.status).toBe(202);
     expect(sent).toHaveLength(1);
-    expect(sent[0].to).toBe("pm@tmeco.com");
+    expect(sent[0].to).toBe("accepts@tmeco.com");
     expect(sent[0].link).toContain("/reset-password?token=");
   });
 
   it("answers an unknown address IDENTICALLY, and sends nothing", async () => {
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["identical@tmeco.com"];
     const known = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "identical@tmeco.com" });
 
     sent.length = 0;
     knownEmails = [];
@@ -315,48 +403,315 @@ describe("POST /api/auth/forgot-password, armed", () => {
     expect(sent).toEqual([]);
   });
 
-  it("clears the account's older grants BEFORE writing the new one", async () => {
-    // Two things ride on the order. A link from an older email stops working,
-    // and the table stays bounded by the accounts with a request outstanding
-    // rather than growing for ever, which is what makes a sweeper unnecessary.
-    // Reversed, the new grant would be the one deleted.
+  it("writes the grant only AFTER the send, replacing the account's one row", async () => {
+    // Written first, a send that then failed had already replaced the link the
+    // person was holding. The upsert on the account is what leaves one row per
+    // account, and it has to clear used_at or a replaced, redeemed grant would
+    // carry its redemption onto the new token.
     arm();
     knownEmails = ["pm@tmeco.com"];
 
     await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "upsert-shape@tmeco.com" });
 
-    expect(grantOps).toEqual(["delete", "insert"]);
+    await vi.waitFor(() => expect(grantOps).toHaveLength(1));
+    expect(events).toEqual(["send", "upsert"]);
+    expect(grantOps).toEqual(["upsert"]);
+    const token = sent[0].link.split("token=")[1];
+    expect(grantValues[0]).toMatchObject({
+      tokenHash: hashToken(token),
+      userId: 1,
+    });
+    const { target, set } = grantConflicts[0];
+    expect(target).toBe("password_reset_tokens.user_id");
+    expect(set).toEqual({
+      tokenHash: hashToken(token),
+      expiresAt: grantValues[0].expiresAt,
+      usedAt: null,
+      createdAt: DB_NOW_NAIVE,
+    });
+  });
+
+  it("writes NO grant when the provider refuses the send, so the previous link still works", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    deliveryRejects = true;
+
+    await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "refused-no-grant@tmeco.com" });
+
+    await vi.waitFor(() => expect(logged).toHaveLength(1));
+    expect(sent).toHaveLength(1);
+    expect(grantOps).toEqual([]);
+  });
+
+  it("writes NO grant when the send times out either", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    deliveryTimesOut = true;
+
+    await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "timeout-no-grant@tmeco.com" });
+
+    await vi.waitFor(() => expect(logged).toHaveLength(1));
+    expect(sent).toHaveLength(1);
+    expect(grantOps).toEqual([]);
+  });
+
+  it("does not count a send the provider refused toward the five an hour", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const a = app();
+    const email = "refunded@tmeco.com";
+
+    deliveryRejects = true;
+    for (let i = 1; i <= 5; i += 1) {
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      // The refund happens before the failure is logged, so the log line is
+      // the signal that this attempt has settled.
+      await vi.waitFor(() => expect(logged).toHaveLength(i));
+    }
+
+    deliveryRejects = false;
+    await request(a).post("/api/auth/forgot-password").send({ email });
+
+    await vi.waitFor(() => expect(grantOps).toEqual(["upsert"]));
+    expect(sent).toHaveLength(6);
+  });
+
+  it("stops calling a provider that keeps refusing at ten attempts an hour", async () => {
+    // A refund keeps a refused send out of the five, so without a second
+    // count a caller who knows an address could drive the provider without
+    // limit while it refuses.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const a = app();
+    const email = "keeps-refusing@tmeco.com";
+
+    deliveryRejects = true;
+    for (let i = 1; i <= 10; i += 1) {
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await vi.waitFor(() => expect(logged).toHaveLength(i));
+    }
+    const past = await request(a)
+      .post("/api/auth/forgot-password")
+      .send({ email });
+
+    expect(past.status).toBe(202);
+    await vi.waitFor(() => expect(infoLogged).toHaveLength(1));
+    expect(sent).toHaveLength(10);
+  });
+
+  it("does not count a send that timed out toward the five an hour either", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const a = app();
+    const email = "timed-out@tmeco.com";
+
+    deliveryTimesOut = true;
+    for (let i = 1; i <= 5; i += 1) {
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await vi.waitFor(() => expect(logged).toHaveLength(i));
+    }
+
+    deliveryTimesOut = false;
+    await request(a).post("/api/auth/forgot-password").send({ email });
+
+    await vi.waitFor(() => expect(grantOps).toEqual(["upsert"]));
+    expect(sent.filter((s) => s.to === email)).toHaveLength(6);
+  });
+
+  it("keeps the slot when the grant write fails after the send, and says which write failed", async () => {
+    // An email went out, so this attempt is not refunded. The distinct message
+    // is what tells a reader the person holds a link that does not work.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const a = app();
+    const email = "write-fails@tmeco.com";
+
+    grantInsertThrowsWithParams = true;
+    for (let i = 1; i <= 5; i += 1) {
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await vi.waitFor(() => expect(logged).toHaveLength(i));
+    }
+    expect(asWritten(logged)).toContain(
+      "Password reset grant write failed after send",
+    );
+    expect(asWritten(logged)).not.toContain("Password reset request failed");
+
+    grantInsertThrowsWithParams = false;
+    await request(a).post("/api/auth/forgot-password").send({ email });
+    await request(a)
+      .post("/api/auth/forgot-password")
+      .send({ email: "write-fails-control@tmeco.com" });
+
+    await vi.waitFor(() => expect(grantOps).toHaveLength(6));
+    expect(sent.filter((s) => s.to === email)).toHaveLength(5);
   });
 
   it("never puts the token in the response, only in the link", async () => {
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["no-token@tmeco.com"];
 
     const res = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "no-token@tmeco.com" });
 
     const token = sent[0].link.split("token=")[1];
     expect(token.length).toBeGreaterThan(20);
     expect(JSON.stringify(res.body)).not.toContain(token);
   });
 
-  it("throttles repeated requests for one account", async () => {
+  it("past five sent in an hour, answers exactly as for an unknown address and sends nothing", async () => {
+    // A distinct answer for a throttled account would say the account exists:
+    // an unknown address is never throttled because it is never sent to.
     arm();
-    knownEmails = ["throttle@tmeco.com"];
+    knownEmails = ["pm@tmeco.com"];
     const a = app();
+    const email = "throttle@tmeco.com";
 
-    let last = 0;
-    for (let i = 0; i < 8; i += 1) {
-      const res = await request(a)
-        .post("/api/auth/forgot-password")
-        .send({ email: "throttle@tmeco.com" });
-      last = res.status;
+    for (let i = 1; i <= 5; i += 1) {
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await vi.waitFor(() => expect(grantOps).toHaveLength(i));
     }
+    const throttled = await request(a)
+      .post("/api/auth/forgot-password")
+      .send({ email });
 
-    expect(last).toBe(429);
+    knownEmails = [];
+    const unknown = await request(a)
+      .post("/api/auth/forgot-password")
+      .send({ email: "nobody-throttle@tmeco.com" });
+
+    knownEmails = ["pm@tmeco.com"];
+    await request(a)
+      .post("/api/auth/forgot-password")
+      .send({ email: "throttle-control@tmeco.com" });
+    await vi.waitFor(() => expect(grantOps).toHaveLength(6));
+
+    expect(throttled.status).toBe(202);
+    expect(throttled.status).toBe(unknown.status);
+    expect(throttled.body).toEqual(unknown.body);
+    expect(sent.filter((s) => s.to === email)).toHaveLength(5);
+    const info = asWritten(infoLogged);
+    expect(info).toContain("Password reset throttled");
+    expect(info).toContain('"userId":1');
+    expect(info).not.toContain(email);
+  });
+
+  it("states the hourly limit in the answer", async () => {
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+
+    const res = await request(app())
+      .post("/api/auth/forgot-password")
+      .send({ email: "message@tmeco.com" });
+
+    expect(res.body).toEqual({
+      message:
+        "If that address has an account, a reset link is on its way, unless it has reached its hourly limit.",
+    });
+  });
+
+  it.each([
+    ["the later send lands first", [1, 0]],
+    ["the earlier send lands first", [0, 1]],
+  ])(
+    "two sends in flight for one account each write their own grant as they land (%s)",
+    async (_name, order) => {
+      // The row is the account's, so whichever write lands last is the one
+      // working link. Each write carries its OWN token, whatever the order.
+      arm();
+      knownEmails = ["pm@tmeco.com"];
+      holdSends = true;
+      const a = app();
+      const email = `in-flight-${order.join("")}@tmeco.com`;
+
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await vi.waitFor(() => expect(held).toHaveLength(2));
+
+      const tokenOf = (i: number) => held[i].link.split("token=")[1];
+      held[order[0]].release();
+      await vi.waitFor(() => expect(grantOps).toHaveLength(1));
+      held[order[1]].release();
+      await vi.waitFor(() => expect(grantOps).toHaveLength(2));
+
+      expect(grantOps).toEqual(["upsert", "upsert"]);
+      expect(grantValues.map((v) => v.tokenHash)).toEqual([
+        hashToken(tokenOf(order[0])),
+        hashToken(tokenOf(order[1])),
+      ]);
+      for (const c of grantConflicts) {
+        expect(c.target).toBe("password_reset_tokens.user_id");
+      }
+    },
+  );
+
+  it("sends exactly five of seven requests that arrive at once", async () => {
+    // The throttle check and the count sit together with nothing awaited
+    // between them; with a gap, all seven would pass the check first. The
+    // lookups are answered together so all seven resume in one batch.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    holdSends = true;
+    holdLookups = true;
+    const a = app();
+    const email = "burst@tmeco.com";
+
+    const pending = Promise.all(
+      Array.from({ length: 7 }, () =>
+        request(a).post("/api/auth/forgot-password").send({ email }),
+      ),
+    );
+    await vi.waitFor(() => expect(heldLookups).toHaveLength(7));
+    for (const answer of heldLookups.splice(0)) answer();
+    const answers = await pending;
+
+    expect(answers.map((r) => r.status)).toEqual(Array(7).fill(202));
+    await vi.waitFor(() => expect(held).toHaveLength(5));
+    expect(sent).toHaveLength(5);
+    for (const h of held) h.release();
+    await vi.waitFor(() => expect(grantOps).toHaveLength(5));
+  });
+
+  it("gives a refused send's slot back only to the window it was taken from", async () => {
+    // A refusal that settles after the hour rolled over must not discount the
+    // NEW window: that one belongs to requests the old refusal never saw.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const a = app();
+    const email = "rollover@tmeco.com";
+    const start = Date.now();
+    try {
+      holdSends = true;
+      vi.setSystemTime(start);
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      holdSends = false;
+
+      vi.setSystemTime(start + 61 * 60 * 1000);
+      for (let i = 1; i <= 5; i += 1) {
+        await request(a).post("/api/auth/forgot-password").send({ email });
+        await vi.waitFor(() => expect(grantOps).toHaveLength(i));
+      }
+      held[0].refuse();
+      await vi.waitFor(() => expect(logged).toHaveLength(1));
+
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await request(a)
+        .post("/api/auth/forgot-password")
+        .send({ email: "rollover-control@tmeco.com" });
+      await vi.waitFor(() => expect(grantOps).toHaveLength(6));
+
+      // One in the old window, five in the new one, and the sixth refused.
+      expect(sent.filter((s) => s.to === email)).toHaveLength(6);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("answers without waiting for the send to finish", async () => {
@@ -365,12 +720,12 @@ describe("POST /api/auth/forgot-password, armed", () => {
     // not. The bodies were always identical; the TIMING answered the question
     // the body refuses to. A send that never settles proves the wait is gone.
     arm();
-    knownEmails = ["pm@tmeco.com"];
+    knownEmails = ["no-wait@tmeco.com"];
     deliveryHangs = true;
 
     const res = await request(app())
       .post("/api/auth/forgot-password")
-      .send({ email: "pm@tmeco.com" });
+      .send({ email: "no-wait@tmeco.com" });
 
     expect(res.status).toBe(202);
   });
