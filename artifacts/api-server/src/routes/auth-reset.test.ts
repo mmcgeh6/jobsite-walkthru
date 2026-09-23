@@ -75,6 +75,10 @@ const events: string[] = [];
 const infoLogged: unknown[] = [];
 let grantInsertThrowsWithParams = false;
 let lookupThrows = false;
+// Lookups held until a test answers them all at once, so requests resume
+// together instead of one per turn of the event loop.
+let holdLookups = false;
+const heldLookups: (() => void)[] = [];
 
 vi.mock("../lib/reset-delivery", async (importOriginal) => {
   // The grant's lifetime and the refusal type come from the real module: a
@@ -140,7 +144,12 @@ vi.mock("@workspace/db", () => {
         e.name = "DrizzleQueryError";
         return reject(e);
       }
-      return resolve(knownEmails.length > 0 ? [{ id: 1 }] : []);
+      const answer = () => resolve(knownEmails.length > 0 ? [{ id: 1 }] : []);
+      if (holdLookups) {
+        heldLookups.push(answer);
+        return;
+      }
+      return answer();
     },
   };
   // values() then, optionally, onConflictDoUpdate(), then awaited: the op is
@@ -306,6 +315,8 @@ beforeEach(() => {
   infoLogged.length = 0;
   held.length = 0;
   holdSends = false;
+  heldLookups.length = 0;
+  holdLookups = false;
   deliveryTimesOut = false;
   grantInsertThrowsWithParams = false;
   lookupThrows = false;
@@ -632,18 +643,23 @@ describe("POST /api/auth/forgot-password, armed", () => {
 
   it("sends exactly five of seven requests that arrive at once", async () => {
     // The throttle check and the count sit together with nothing awaited
-    // between them; with a gap, all seven would pass the check first.
+    // between them; with a gap, all seven would pass the check first. The
+    // lookups are answered together so all seven resume in one batch.
     arm();
     knownEmails = ["pm@tmeco.com"];
     holdSends = true;
+    holdLookups = true;
     const a = app();
     const email = "burst@tmeco.com";
 
-    const answers = await Promise.all(
+    const pending = Promise.all(
       Array.from({ length: 7 }, () =>
         request(a).post("/api/auth/forgot-password").send({ email }),
       ),
     );
+    await vi.waitFor(() => expect(heldLookups).toHaveLength(7));
+    for (const answer of heldLookups.splice(0)) answer();
+    const answers = await pending;
 
     expect(answers.map((r) => r.status)).toEqual(Array(7).fill(202));
     await vi.waitFor(() => expect(held).toHaveLength(5));

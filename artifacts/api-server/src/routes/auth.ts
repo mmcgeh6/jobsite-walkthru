@@ -286,14 +286,6 @@ function recordResetRequest(email: string): ResetWindow {
   return fresh;
 }
 
-// Only to the window the request was counted in. One that expired or was
-// evicted meanwhile has been replaced by a window this request never saw.
-function refundResetRequest(email: string, slot: ResetWindow): void {
-  if (resetRequests.get(email) === slot && slot.count > 0) {
-    slot.count -= 1;
-  }
-}
-
 // POST /api/auth/forgot-password
 router.post("/forgot-password", async (req: Request, res: Response) => {
   const parsed = forgotSchema.safeParse(req.body);
@@ -356,8 +348,10 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
       );
     } catch (err) {
       // Given back only when the provider said no. After a deadline or a
-      // dropped connection it may still have delivered the link.
-      if (err instanceof ResetSendRefused) refundResetRequest(email, slot);
+      // dropped connection it may still have delivered the link. Given back to
+      // the window it was counted in, so a refusal settling after the hour
+      // rolled over cannot discount the new window.
+      if (err instanceof ResetSendRefused) slot.count -= 1;
       // Two scalars, never the error object. `reset-delivery.ts` owes this
       // catch a message that is safe to publish, which is the only reason
       // the provider's status can be written out at all, but pino also

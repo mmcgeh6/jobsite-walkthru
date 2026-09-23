@@ -115,11 +115,12 @@ function grantUpsertMatches(source) {
 
 /** The grant is written only once the send has returned, never before it. */
 function grantWrittenAfterSend(source) {
-  const send = source.indexOf("await delivery.send(");
-  const write = source.indexOf(".insert(passwordResetTokensTable)");
+  const flat = source.replace(/\s+/g, "");
+  const send = flat.indexOf("awaitdelivery.send(");
+  const write = flat.indexOf(".insert(passwordResetTokensTable)");
   if (send === -1 || write === -1 || send > write) return false;
-  const between = source.slice(send, write);
-  return between.includes("catch (err)") && between.includes("return;");
+  const between = flat.slice(send, write);
+  return between.includes("catch(err)") && between.includes("return;");
 }
 
 /** Section 2's comparison only means something while this stays true. */
