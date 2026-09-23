@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isScalar, isSeq, parse, parseDocument } from "yaml";
+import { isScalar, isSeq, parse, parseDocument, type Scalar } from "yaml";
 import { listTracked } from "./check-docs-hygiene.js";
 
 /**
@@ -125,22 +125,31 @@ function auditProblems(text: string): string[] {
 }
 
 /**
- * Each item of the list at `path`, with the comment written beside it. The
+ * Each item of the list at `keyPath`, with the comment written beside it. The
  * comment is read from the parsed item node, so a commented copy of the list
  * somewhere else in the file (inside a string, under another key) cannot
  * lend its reason to the real entry.
  */
 function withReasons(
   text: string,
-  path: string[],
+  keyPath: string[],
 ): { item: string; reason: string }[] {
-  const list = parseDocument(text).getIn(path, true);
+  const list = parseDocument(text).getIn(keyPath, true);
   if (list === undefined) return [];
-  if (!isSeq(list)) throw new Error(`${path.join(".")} is not a list`);
+  if (!isSeq(list)) throw new Error(`${keyPath.join(".")} is not a list`);
   return list.items.map((node) => ({
     item: String(isScalar(node) ? node.value : node),
-    reason: (isScalar(node) ? node.comment : undefined)?.trim() ?? "",
+    reason: isScalar(node) ? ownLineComment(text, node) : "",
   }));
+}
+
+/** yaml also hands an item the comment lines below it; only its own line counts. */
+function ownLineComment(text: string, node: Scalar): string {
+  const comment = node.comment ?? "";
+  if (node.range == null) return "";
+  const end = text.indexOf("\n", node.range[0]);
+  const line = text.slice(node.range[0], end === -1 ? undefined : end);
+  return line.includes(`#${comment}`) ? comment.trim() : "";
 }
 
 const ignoreEntries = (text: string) =>
@@ -454,6 +463,17 @@ describe("the rules, against fixtures that must fail them", () => {
     expect(
       ignoreProblems(
         `note: |\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # fixed in sharp 0.35.4\nauditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c\n`,
+      ),
+    ).not.toEqual([]);
+    // A comment on the next line belongs to no entry, however it is indented.
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c\n      # fixed in sharp 0.35.4\n`,
+      ),
+    ).not.toEqual([]);
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # later\n      # fixed in sharp 0.35.4\n`,
       ),
     ).not.toEqual([]);
     // Any other ignore list skips the reason rule entirely.
