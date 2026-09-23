@@ -655,7 +655,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     const chosen = await screen.findByText("walkthrough.mp4");
 
     dropFiles(chosen.closest("[data-dropzone='chosen']")!, [
-      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1),
     ]);
 
     // The refusal appears and the good file is still selected. Naming the
@@ -681,7 +681,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     );
     const zone = await waitFor(dropzoneButton);
 
-    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
+    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1)]);
     await screen.findByTestId("oversized-refusal");
 
     dropFiles(dropzoneButton(), [textFile()]);
@@ -706,7 +706,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     dropFiles(zone, [videoFile()]);
     const chosen = await screen.findByText("walkthrough.mp4");
     dropFiles(chosen.closest("[data-dropzone='chosen']")!, [
-      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1),
     ]);
     await screen.findByTestId("oversized-refusal");
 
@@ -741,7 +741,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     await user.click(zone);
     const input = fileInput();
     Object.defineProperty(input, "files", {
-      value: [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)],
+      value: [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1)],
       configurable: true,
     });
     fireEvent.change(input);
@@ -774,11 +774,11 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     renderWithClient(<Home />);
     const zone = await waitFor(dropzoneButton);
 
-    dropFiles(zone, [sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES)]);
+    dropFiles(zone, [sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES + 1)]);
     const first = await screen.findByTestId("oversized-refusal");
 
     dropFiles(dropzoneButton(), [
-      sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES),
+      sizedVideo("same.mov", MAX_WALKTHROUGH_BYTES + 1),
     ]);
 
     await waitFor(() =>
@@ -810,7 +810,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     expect(await screen.findByText(/invalid file type/i)).toBeInTheDocument();
 
     dropFiles(dropzoneButton(), [
-      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1),
     ]);
     await screen.findByTestId("oversized-refusal");
 
@@ -844,7 +844,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     dropFiles(zone, [videoFile()]);
     const chosen = await screen.findByText("walkthrough.mp4");
     dropFiles(chosen.closest("[data-dropzone='chosen']")!, [
-      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES),
+      sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1),
     ]);
     await screen.findByTestId("oversized-refusal");
 
@@ -897,7 +897,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     renderWithClient(<Home />);
     const zone = await waitFor(dropzoneButton);
 
-    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
+    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1)]);
     const panel = await screen.findByTestId("oversized-refusal");
 
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
@@ -909,7 +909,7 @@ describe("the refusal a PM has to act on after leaving the app", () => {
     renderWithClient(<Home />);
     const zone = await waitFor(dropzoneButton);
 
-    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES)]);
+    dropFiles(zone, [sizedVideo("too-big.mov", MAX_WALKTHROUGH_BYTES + 1)]);
 
     expect(await screen.findByRole("alert")).toBe(oversizedRefusal());
   });

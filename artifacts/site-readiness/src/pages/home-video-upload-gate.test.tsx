@@ -190,17 +190,17 @@ const dropOn = (el: Element, files: File[]) =>
 
 describe("a walkthrough too big to upload is refused before it is sent", () => {
   /**
-   * The boundary is `>=`, and the assertions on both sides of it are the point
+   * The boundary is `>`, and the assertions on both sides of it are the point
    * of this block rather than decoration.
    *
-   * busboy emits `limit` when the accumulated part size EQUALS the configured
-   * limit, so the server refuses a file whose length is exactly the ceiling. A
-   * client written `>` would let that one file through, upload it in full over
-   * jobsite cellular, and have it refused, which is the failure this whole
-   * card removes. reports-video-upload-gate.test.ts drives a real multer and
+   * multer hands busboy `fileSize + 1`, so the server takes a file whose length
+   * is exactly the ceiling and refuses one byte over. A client written `>=`
+   * would refuse a file the server accepts; one that disagreed the other way
+   * would let a file through, upload it in full over jobsite cellular, and
+   * have it refused. reports-video-upload-gate.test.ts drives a real multer and
    * is what proves the server half of that claim.
    */
-  it("refuses a file of exactly the ceiling, because the server does too", async () => {
+  it("takes a file of exactly the ceiling, because the server does too", async () => {
     stubAll();
     renderWithClient(
       <>
@@ -212,6 +212,28 @@ describe("a walkthrough too big to upload is refused before it is sent", () => {
 
     chooseInPicker([
       sizedFile("exactly-at-the-limit.mp4", MAX_WALKTHROUGH_BYTES),
+    ]);
+
+    // The chosen dropzone IS the acceptance: it means setFile ran. The
+    // filename alone would not do, because the refusal panel names it too.
+    await waitFor(() =>
+      expect(document.querySelector('[data-dropzone="chosen"]')).not.toBeNull(),
+    );
+    expect(screen.queryByTestId("oversized-refusal")).not.toBeInTheDocument();
+  });
+
+  it("refuses a file one byte over the ceiling", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    await waitFor(dropzoneButton);
+
+    chooseInPicker([
+      sizedFile("one-byte-over.mp4", MAX_WALKTHROUGH_BYTES + 1),
     ]);
 
     expect(await screen.findByTestId("oversized-refusal")).toBeInTheDocument();

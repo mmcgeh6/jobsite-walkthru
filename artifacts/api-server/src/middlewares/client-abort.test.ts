@@ -105,6 +105,13 @@ describe("tagClientAbort", () => {
   });
 });
 
+const HAS_PROC_FD = fs.existsSync("/proc/self/fd");
+if (!HAS_PROC_FD) {
+  console.warn(
+    "client-abort.test.ts: /proc/self/fd is absent, the descriptor-leak case is skipped here and runs in CI",
+  );
+}
+
 describe("a genuinely destroyed upload, through real multer", () => {
   let server: http.Server;
   let port: number;
@@ -257,13 +264,17 @@ describe("a genuinely destroyed upload, through real multer", () => {
         socket.write(Buffer.alloc(64 * 1024, 1));
         setTimeout(() => {
           socket.destroy();
-          setTimeout(resolve, 250);
+          resolve();
         }, 60);
       });
       socket.on("error", () => resolve());
     });
 
-    expect(seen.length).toBeGreaterThan(0);
+    // Waited for rather than slept on: multer reports the abort only once the
+    // partial file's write stream has closed.
+    await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0), {
+      timeout: 5000,
+    });
     const record = seen[0];
     expect(record.err).toBeInstanceOf(ClientAbortError);
     expect(isClientFaultError(record.err)).toBe(true);
@@ -273,4 +284,58 @@ describe("a genuinely destroyed upload, through real multer", () => {
     // 10GB disk carrying a partial video nothing will ever claim.
     expect(fs.readdirSync(uploadDir)).toEqual([]);
   });
+
+  /**
+   * GHSA-qfvm-cv95-jqjf. multer 2.2.0 unlinked an interrupted upload's partial
+   * file but never closed the stream writing it, so every Stop left a
+   * descriptor holding that file's disk space until the API restarted. The
+   * directory reads empty either way; only the process's descriptor table
+   * tells the two apart. Linux only, and CI is Linux.
+   */
+  it.skipIf(!HAS_PROC_FD && !process.env.CI)(
+    "releases the descriptor of every interrupted upload",
+    async () => {
+      const dir = fs.realpathSync(uploadDir);
+      const heldDeleted = () =>
+        fs.readdirSync("/proc/self/fd").filter((fd) => {
+          try {
+            const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+            return target.startsWith(dir) && target.endsWith("(deleted)");
+          } catch {
+            return false;
+          }
+        }).length;
+      const baseline = heldDeleted();
+
+      for (let i = 0; i < 5; i += 1) {
+        const socket = net.connect(port, "127.0.0.1");
+        socket.on("error", () => {});
+        await new Promise<void>((r) => socket.once("connect", () => r()));
+        socket.write(requestHead(5_000_000));
+        socket.write(partHead);
+        socket.write(Buffer.alloc(64 * 1024, 1));
+        // An abort that lands before multer has opened the file cannot leak
+        // anything, and would read green; wait for bytes on disk first.
+        await vi.waitFor(
+          () =>
+            expect(
+              fs
+                .readdirSync(uploadDir)
+                .some((f) => fs.statSync(path.join(uploadDir, f)).size > 0),
+            ).toBe(true),
+          { timeout: 5000 },
+        );
+        socket.destroy();
+        await vi.waitFor(
+          () => expect(fs.readdirSync(uploadDir)).toEqual([]),
+          { timeout: 5000 },
+        );
+      }
+
+      await vi.waitFor(() => expect(heldDeleted()).toBe(baseline), {
+        timeout: 5000,
+      });
+      expect(fs.readdirSync(uploadDir)).toEqual([]);
+    },
+  );
 });
