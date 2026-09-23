@@ -248,6 +248,11 @@ jobs:
       # same line naming the version that fixes it. There is no `|| true` and no
       # continue-on-error here, and supply-chain.test.ts fails if either appears.
       #
+      # `--prod` reads what each package declares under `dependencies`. The web
+      # app declares almost everything it bundles as a devDependency, so this
+      # does not see those; the full audit today also reports advisories in
+      # build tooling that never ships.
+      #
       # Not in deploy.yml on purpose: an advisory published after a merge would
       # then block every production deploy, however unrelated, until someone
       # opened a pull request for it.

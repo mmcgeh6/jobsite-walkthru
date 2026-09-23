@@ -164,9 +164,10 @@ no relative link that resolves to nothing tracked), the same must hold for the
 commit messages, pull request title and body, and branch name, the deploy
 workflow must keep the job holding the hosting key separate from the one that
 can write to this repository, and every environment variable the product reads
-must have a line in `.env.example`. Last, `pnpm audit` refuses a known high
-advisory in a production dependency unless `pnpm-workspace.yaml` lists it
-with a reason, and every action a workflow uses is pinned to a commit.
+must have a line in `.env.example`. Last, `pnpm audit --prod` refuses a known high
+advisory in a declared production dependency (not the web app's bundled
+devDependencies) unless `pnpm-workspace.yaml` lists it with a reason, and every
+action a workflow uses is pinned to a commit.
 
 **A single line can opt out of the docs check, and it must say why.** Write an
 HTML comment on that line whose body is the word docs-hygiene-ignore, a colon,

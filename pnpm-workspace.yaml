@@ -12,7 +12,9 @@
 # install that has to change the lockfile. A `--frozen-lockfile` install, which
 # is what CI and the deploy run, installs exactly what the lockfile names and
 # does not re-check ages, so the check happens when a version first enters the
-# lockfile, on a developer's machine or in a dependency update pull request.
+# lockfile. On a developer's machine that is this setting; in a Dependabot pull
+# request it is whatever the pnpm Dependabot runs does with it, which CI does
+# not re-check.
 #
 # DO NOT DISABLE THIS SETTING. Removing or setting it to 0 is considered
 # extremely dangerous and leaves the entire workspace vulnerable to supply-

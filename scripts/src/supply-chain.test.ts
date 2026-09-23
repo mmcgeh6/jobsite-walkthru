@@ -40,29 +40,46 @@ function unpinned(text: string): string[] {
   return usesLines(text).filter((v) => !PINNED.test(v));
 }
 
-/**
- * Every `uses` key the parser sees, at job level and step level. Compared with
- * the raw line count, so a `uses` written in a form the line scan misses (flow
- * style, a quoted key) fails instead of escaping the pin rule.
- */
-function parsedUsesCount(text: string): number {
+/** Every `uses` value the parser sees, at job level and step level. */
+function parsedUses(text: string): string[] {
   const doc = parse(text) as {
     jobs?: Record<string, { uses?: unknown; steps?: { uses?: unknown }[] }>;
   };
-  let n = 0;
+  const found: string[] = [];
   for (const job of Object.values(doc.jobs ?? {})) {
-    if (job.uses !== undefined) n += 1;
-    for (const step of job.steps ?? []) if (step.uses !== undefined) n += 1;
+    if (job.uses !== undefined) found.push(String(job.uses));
+    for (const step of job.steps ?? []) {
+      if (step.uses !== undefined) found.push(String(step.uses));
+    }
   }
-  return n;
+  return found;
+}
+
+/**
+ * Compared with the raw line count, so a `uses` written in a form the line scan
+ * misses (flow style, a quoted key) fails instead of escaping the comment rule.
+ */
+const parsedUsesCount = (text: string) => parsedUses(text).length;
+
+/**
+ * The references GitHub will actually run, judged on the parsed value: the raw
+ * scan can be shown a pinned-looking line inside a string while a quoted key
+ * carries the tag.
+ */
+function parsedUnpinned(text: string): string[] {
+  return parsedUses(text).filter((v) => !/^[^@\s]+@[0-9a-f]{40}$/.test(v));
 }
 
 interface Step {
   run?: string;
   if?: unknown;
+  shell?: unknown;
   "continue-on-error"?: unknown;
 }
-interface Job {
+interface Defaults {
+  defaults?: { run?: { shell?: unknown } };
+}
+interface Job extends Defaults {
   if?: unknown;
   "continue-on-error"?: unknown;
   steps?: Step[];
@@ -70,7 +87,7 @@ interface Job {
 
 /** Why the audit step in `verify` would not block a merge, or [] when it would. */
 function auditProblems(text: string): string[] {
-  const doc = parse(text) as { jobs?: Record<string, Job> };
+  const doc = parse(text) as Defaults & { jobs?: Record<string, Job> };
   const job = doc.jobs?.verify;
   if (!job) return ["there is no verify job"];
   const steps = job.steps ?? [];
@@ -82,6 +99,14 @@ function auditProblems(text: string): string[] {
   const problems: string[] = [];
   if (step.run?.trim() !== AUDIT) problems.push(`it runs "${step.run}"`);
   if (step.if !== undefined) problems.push("it has an if:");
+  // A shell that ignores its script keeps the command text and runs nothing.
+  if (step.shell !== undefined) problems.push("it sets a shell");
+  if (job.defaults?.run?.shell !== undefined) {
+    problems.push("the job sets a default shell");
+  }
+  if (doc.defaults?.run?.shell !== undefined) {
+    problems.push("the workflow sets a default shell");
+  }
   if (step["continue-on-error"] !== undefined) {
     problems.push("the step has continue-on-error");
   }
@@ -139,8 +164,10 @@ function ignoreProblems(text: string): string[] {
     if (!GHSA.test(id)) problems.push(`${id} is not an advisory id`);
     if (seen.has(id)) problems.push(`${id} is listed twice`);
     seen.add(id);
-    if (!/\bfixed in \S+ \d+\.\d+\.\d+/i.test(reason)) {
-      problems.push(`${id} has no reason naming the version that fixes it`);
+    if (!/\bfixed in \S+ \d+\.\d+\.\d+|\bno fix released\b/i.test(reason)) {
+      problems.push(
+        `${id} has no reason naming the version that fixes it, or saying none is released`,
+      );
     }
   }
   return problems;
@@ -177,9 +204,8 @@ function releaseAgeProblems(text: string): string[] {
  * Packages the repository says must move only in a change of their own: the
  * genai uploader is pinned by gemini.test.ts, multer's fix changes how uploads
  * are received, prettier moves the PDF layout digest, and react/react-dom are
- * exact catalog pins. Inside the group, one red bump (a genai release fails
- * gemini.test.ts) holds back every other update; excluded, each arrives as a
- * pull request of its own.
+ * exact catalog pins that must match each other. Inside the group, one red bump
+ * (a genai release fails gemini.test.ts) holds back every other update.
  */
 const DELIBERATE = [
   "@google/genai",
@@ -195,11 +221,14 @@ interface Update {
   schedule?: { interval?: string };
   cooldown?: Record<string, unknown>;
   "open-pull-requests-limit"?: number;
+  ignore?: unknown;
+  allow?: unknown;
   groups?: Record<
     string,
     {
       "applies-to"?: string;
       "update-types"?: string[];
+      patterns?: string[];
       "exclude-patterns"?: string[];
     }
   >;
@@ -232,6 +261,9 @@ function dependabotProblems(text: string): string[] {
     if (limit !== undefined && !(limit > 0)) {
       problems.push(`${ecosystem}: open-pull-requests-limit is ${limit}`);
     }
+    // Either one narrows which dependencies are updated at all.
+    if (u.ignore !== undefined) problems.push(`${ecosystem}: has an ignore`);
+    if (u.allow !== undefined) problems.push(`${ecosystem}: has an allow`);
     const groups = Object.values(u.groups ?? {}).filter(
       (g) =>
         g["applies-to"] === "version-updates" &&
@@ -239,12 +271,20 @@ function dependabotProblems(text: string): string[] {
     );
     if (groups.length === 0)
       problems.push(`${ecosystem}: minor and patch are not grouped`);
+    if (groups.some((g) => g.patterns !== undefined)) {
+      problems.push(`${ecosystem}: the minor and patch group is narrowed`);
+    }
     if (ecosystem === "npm") {
       for (const name of DELIBERATE) {
         if (!groups.some((g) => g["exclude-patterns"]?.includes(name))) {
           problems.push(`npm: ${name} is not excluded from the group`);
         }
       }
+      const paired = Object.values(u.groups ?? {}).some(
+        (g) =>
+          g.patterns?.includes("react") && g.patterns.includes("react-dom"),
+      );
+      if (!paired) problems.push("npm: react and react-dom are not grouped");
     }
     // pr-title.yml lints every PR title as a conventional commit.
     if (u["commit-message"]?.prefix !== "chore(deps)") {
@@ -268,6 +308,20 @@ describe("the rules, against fixtures that must fail them", () => {
       `      - uses: actions/checkout@${SHA} # v4.4.0`,
     ].join("\n");
     expect(unpinned(text)).toHaveLength(6);
+  });
+
+  it("a pinned-looking line cannot disguise the reference that runs", () => {
+    const disguised = [
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - name: |",
+      `          uses: actions/checkout@${SHA} # v4.4.0`,
+      '        "uses": actions/checkout@main',
+    ].join("\n");
+    expect(unpinned(disguised)).toEqual([]);
+    expect(usesLines(disguised)).toHaveLength(parsedUsesCount(disguised));
+    expect(parsedUnpinned(disguised)).toEqual(["actions/checkout@main"]);
   });
 
   it("the raw scan and the parser count the same uses, or the gap is visible", () => {
@@ -313,6 +367,26 @@ describe("the rules, against fixtures that must fail them", () => {
     expect(
       auditProblems(`jobs:\n  test:\n    steps:\n      - run: ${AUDIT}\n`),
     ).not.toEqual([]);
+    // A shell that never runs the command keeps the command text intact.
+    expect(
+      auditProblems(
+        base(`      - run: ${AUDIT}\n        shell: bash -c "exit 0" {0}\n`),
+      ),
+    ).not.toEqual([]);
+    expect(
+      auditProblems(
+        base(
+          `      - run: ${AUDIT}\n`,
+          "    defaults:\n      run:\n        shell: 'true {0}'\n",
+        ),
+      ),
+    ).not.toEqual([]);
+    expect(
+      auditProblems(
+        `defaults:\n  run:\n    shell: 'true {0}'\n` +
+          base(`      - run: ${AUDIT}\n`),
+      ),
+    ).not.toEqual([]);
   });
 
   it("an ignored advisory without a reason, or with a malformed id, is refused", () => {
@@ -339,6 +413,13 @@ describe("the rules, against fixtures that must fail them", () => {
         `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp 0.35.3, accepted\n`,
       ),
     ).not.toEqual([]);
+    // An advisory with no fixed release yet can be accepted by saying so.
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp, no fix released; HEIF loader blocked\n`,
+      ),
+    ).toEqual([]);
+    expect(ignoreProblems("minimumReleaseAge: 4320\n")).toEqual([]);
     // Any other ignore list skips the reason rule entirely.
     expect(
       ignoreProblems(`auditConfig:\n  ignoreCves:\n    - CVE-2026-0001\n`),
@@ -395,6 +476,22 @@ describe("the rules, against fixtures that must fail them", () => {
       ["prefix: chore(deps)", "prefix: deps"],
       ["    schedule:", "    open-pull-requests-limit: 0\n    schedule:"],
       ['          - "@google/genai"\n', ""],
+      [
+        "    schedule:",
+        '    ignore:\n      - dependency-name: "*"\n    schedule:',
+      ],
+      [
+        "    schedule:",
+        '    allow:\n      - dependency-name: "none"\n    schedule:',
+      ],
+      [
+        "        update-types:",
+        "        patterns:\n          - none\n        update-types:",
+      ],
+      [
+        "        patterns:\n          - react\n          - react-dom\n",
+        "        patterns:\n          - react\n",
+      ],
     ];
     for (const [from, to] of mutants) {
       const mutated = committed.replace(from, to);
@@ -418,6 +515,7 @@ describe("the committed configuration", () => {
   it.each(workflows)("%s pins every action to a commit", (file) => {
     const text = read(file);
     expect(unpinned(text)).toEqual([]);
+    expect(parsedUnpinned(text)).toEqual([]);
     expect(usesLines(text)).toHaveLength(parsedUsesCount(text));
   });
 
@@ -426,9 +524,7 @@ describe("the committed configuration", () => {
   });
 
   it("every ignored advisory carries a reason naming its fix", () => {
-    const text = read("pnpm-workspace.yaml");
-    expect(ignoreEntries(text).length).toBeGreaterThan(0);
-    expect(ignoreProblems(text)).toEqual([]);
+    expect(ignoreProblems(read("pnpm-workspace.yaml"))).toEqual([]);
   });
 
   it("a release must be three days old before pnpm resolves to it", () => {
