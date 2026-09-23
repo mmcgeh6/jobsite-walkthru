@@ -120,7 +120,10 @@ function grantWrittenAfterSend(source) {
   const write = flat.indexOf(".insert(passwordResetTokensTable)");
   if (send === -1 || write === -1 || send > write) return false;
   const between = flat.slice(send, write);
-  return between.includes("catch(err)") && between.includes("return;");
+  return (
+    between.includes("}catch(err){") &&
+    between.includes('"Passwordresetsendfailed",);return;}')
+  );
 }
 
 /** Section 2's comparison only means something while this stays true. */
