@@ -168,7 +168,7 @@ function ignoreProblems(text: string): string[] {
     if (seen.has(id)) problems.push(`${id} is listed twice`);
     seen.add(id);
     if (
-      !/(?<!\bnot )\bfixed in \S+ \d+\.\d+\.\d+|\bno fix released as of \d{4}-\d{2}-\d{2}\b/i.test(
+      !/(?:^|[.!?]\s+)fixed in \S+ \d+\.\d+\.\d+$|\bno fix released as of \d{4}-\d{2}-\d{2}\b/i.test(
         reason,
       )
     ) {
@@ -456,6 +456,16 @@ describe("the rules, against fixtures that must fail them", () => {
     expect(
       ignoreProblems(
         `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp, not fixed in sharp 0.35.4\n`,
+      ),
+    ).not.toEqual([]);
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp, not yet fixed in sharp 0.35.4\n`,
+      ),
+    ).not.toEqual([]);
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp. Fixed in sharp 0.35.4 only on Linux\n`,
       ),
     ).not.toEqual([]);
     expect(ignoreProblems("minimumReleaseAge: 4320\n")).toEqual([]);
