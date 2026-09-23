@@ -245,7 +245,8 @@ jobs:
       #
       # To unblock one: bump the dependency, or add its GHSA id to
       # `auditConfig.ignoreGhsas` in pnpm-workspace.yaml with a reason on the
-      # same line naming the version that fixes it. There is no `|| true` and no
+      # same line saying "Fixed in <package> <version>", or "no fix released
+      # as of <date>" when there is none yet. There is no `|| true` and no
       # continue-on-error here, and supply-chain.test.ts fails if either appears.
       #
       # `--prod` reads what each package declares under `dependencies`. The web

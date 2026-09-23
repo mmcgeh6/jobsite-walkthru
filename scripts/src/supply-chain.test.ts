@@ -129,15 +129,26 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /**
  * Each item of a parsed list, with the comment written beside it. The parser
  * gives the list pnpm will act on and discards comments, so the reason is
- * read from the item's raw line.
+ * read from the item's raw line, searched for only under `key`: the same name
+ * can appear in another list with a comment of its own.
  */
 function withReasons(
   text: string,
+  key: string,
   items: unknown,
 ): { item: string; reason: string }[] {
   if (items === undefined) return [];
   if (!Array.isArray(items)) throw new Error("expected a list");
-  const lines = text.split("\n");
+  const all = text.split("\n");
+  const at = all.findIndex((l) => new RegExp(`^\\s*${key}:\\s*$`).test(l));
+  const indent = (l: string) => /^\s*/.exec(l)![0].length;
+  const lines: string[] = [];
+  for (const l of all.slice(at + 1)) {
+    if (l.trim() !== "" && indent(l) <= indent(all[at]) && !/^\s*-/.test(l)) {
+      break;
+    }
+    lines.push(l);
+  }
   return items.map((value: unknown) => {
     const item = String(value);
     const raw = lines.find((l) =>
@@ -149,7 +160,7 @@ function withReasons(
 
 function ignoreEntries(text: string): { item: string; reason: string }[] {
   const doc = parse(text) as { auditConfig?: { ignoreGhsas?: unknown } };
-  return withReasons(text, doc.auditConfig?.ignoreGhsas);
+  return withReasons(text, "ignoreGhsas", doc.auditConfig?.ignoreGhsas);
 }
 
 const GHSA = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
@@ -164,7 +175,11 @@ function ignoreProblems(text: string): string[] {
     if (!GHSA.test(id)) problems.push(`${id} is not an advisory id`);
     if (seen.has(id)) problems.push(`${id} is listed twice`);
     seen.add(id);
-    if (!/\bfixed in \S+ \d+\.\d+\.\d+|\bno fix released\b/i.test(reason)) {
+    if (
+      !/(?<!\bnot )\bfixed in \S+ \d+\.\d+\.\d+|\bno fix released as of \d{4}-\d{2}-\d{2}\b/i.test(
+        reason,
+      )
+    ) {
       problems.push(
         `${id} has no reason naming the version that fixes it, or saying none is released`,
       );
@@ -192,6 +207,7 @@ function releaseAgeProblems(text: string): string[] {
   }
   for (const { item, reason } of withReasons(
     text,
+    "minimumReleaseAgeExclude",
     doc.minimumReleaseAgeExclude,
   )) {
     if (item.includes("*")) problems.push(`${item} excludes by wildcard`);
@@ -280,9 +296,14 @@ function dependabotProblems(text: string): string[] {
           problems.push(`npm: ${name} is not excluded from the group`);
         }
       }
+      // Narrowed by update type or exclusion, the group splits the pair again.
       const paired = Object.values(u.groups ?? {}).some(
         (g) =>
-          g.patterns?.includes("react") && g.patterns.includes("react-dom"),
+          g.patterns?.includes("react") &&
+          g.patterns.includes("react-dom") &&
+          (g["applies-to"] ?? "version-updates") === "version-updates" &&
+          g["update-types"] === undefined &&
+          g["exclude-patterns"] === undefined,
       );
       if (!paired) problems.push("npm: react and react-dom are not grouped");
     }
@@ -416,9 +437,20 @@ describe("the rules, against fixtures that must fail them", () => {
     // An advisory with no fixed release yet can be accepted by saying so.
     expect(
       ignoreProblems(
-        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp, no fix released; HEIF loader blocked\n`,
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp, no fix released as of 2026-09-22; HEIF loader blocked\n`,
       ),
     ).toEqual([]);
+    // Undated, so nothing says when to look again.
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp, no fix released\n`,
+      ),
+    ).not.toEqual([]);
+    expect(
+      ignoreProblems(
+        `auditConfig:\n  ignoreGhsas:\n    - GHSA-rgj7-g3m4-5g8c # sharp, not fixed in sharp 0.35.4\n`,
+      ),
+    ).not.toEqual([]);
     expect(ignoreProblems("minimumReleaseAge: 4320\n")).toEqual([]);
     // Any other ignore list skips the reason rule entirely.
     expect(
@@ -459,6 +491,17 @@ describe("the rules, against fixtures that must fail them", () => {
         "minimumReleaseAge: 4320\nminimumReleaseAgeExclude:\n  - '@types/*' # noise\n",
       ),
     ).not.toEqual([]);
+    // A reason on the same name in another list is not this entry's reason.
+    expect(
+      releaseAgeProblems(
+        "onlyBuiltDependencies:\n  - esbuild # built\nminimumReleaseAge: 4320\nminimumReleaseAgeExclude:\n  - esbuild\n",
+      ),
+    ).not.toEqual([]);
+    expect(
+      releaseAgeProblems(
+        "onlyBuiltDependencies:\n  - esbuild\nminimumReleaseAge: 4320\nminimumReleaseAgeExclude:\n  - esbuild # urgent fix, remove after 2026-10-01\n",
+      ),
+    ).toEqual([]);
   });
 
   it("every way of weakening the dependabot file is refused", () => {
@@ -491,6 +534,18 @@ describe("the rules, against fixtures that must fail them", () => {
       [
         "        patterns:\n          - react\n          - react-dom\n",
         "        patterns:\n          - react\n",
+      ],
+      [
+        "        patterns:\n          - react\n",
+        "        update-types:\n          - major\n        patterns:\n          - react\n",
+      ],
+      [
+        "        patterns:\n          - react\n",
+        "        exclude-patterns:\n          - react-dom\n        patterns:\n          - react\n",
+      ],
+      [
+        "      react:\n        applies-to: version-updates",
+        "      react:\n        applies-to: security-updates",
       ],
     ];
     for (const [from, to] of mutants) {

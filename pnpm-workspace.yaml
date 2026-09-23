@@ -36,8 +36,9 @@
 minimumReleaseAge: 4320
 
 # Advisories `pnpm audit --prod --audit-level=high` in CI knowingly tolerates.
-# Every entry carries its reason on the same line, naming the version that
-# fixes it, and supply-chain.test.ts fails on an entry without one. `pnpm add`
+# Every entry carries its reason on the same line, ending "Fixed in <package>
+# <version>" (or "no fix released as of <date>"), and supply-chain.test.ts
+# fails on an entry without one. `pnpm add`
 # rewrites this file and strips comments: check the diff after it. Remove an
 # entry as soon as the dependency is at or past the fixed version.
 #
