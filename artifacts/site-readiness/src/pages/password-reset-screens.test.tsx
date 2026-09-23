@@ -49,7 +49,7 @@ describe("asking for a reset link", () => {
     // Past five sent in an hour the server answers the same way and sends
     // nothing, so the line read when nothing came has to name the limit.
     expect(screen.getByText(/nothing arrived/i)).toHaveTextContent(
-      "Nothing arrived? It may not be the address on your account, or five links have already gone to it this hour. Your administrator can reset it for you.",
+      "Nothing arrived? It may not be the address on your account, or the address may have reached its limit for the hour. Your administrator can reset it for you.",
     );
     expect(fetchStub.calls).toHaveLength(1);
     expect(fetchStub.calls[0].url).toContain("/auth/forgot-password");

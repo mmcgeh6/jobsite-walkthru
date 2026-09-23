@@ -484,6 +484,29 @@ describe("POST /api/auth/forgot-password, armed", () => {
     expect(sent).toHaveLength(6);
   });
 
+  it("stops calling a provider that keeps refusing at ten attempts an hour", async () => {
+    // A refund keeps a refused send out of the five, so without a second
+    // count a caller who knows an address could drive the provider without
+    // limit while it refuses.
+    arm();
+    knownEmails = ["pm@tmeco.com"];
+    const a = app();
+    const email = "keeps-refusing@tmeco.com";
+
+    deliveryRejects = true;
+    for (let i = 1; i <= 10; i += 1) {
+      await request(a).post("/api/auth/forgot-password").send({ email });
+      await vi.waitFor(() => expect(logged).toHaveLength(i));
+    }
+    const past = await request(a)
+      .post("/api/auth/forgot-password")
+      .send({ email });
+
+    expect(past.status).toBe(202);
+    await vi.waitFor(() => expect(infoLogged).toHaveLength(1));
+    expect(sent).toHaveLength(10);
+  });
+
   it("DOES count a send that timed out, because it may have been delivered", async () => {
     arm();
     knownEmails = ["pm@tmeco.com"];

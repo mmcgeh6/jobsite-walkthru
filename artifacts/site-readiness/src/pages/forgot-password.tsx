@@ -73,9 +73,9 @@ export function ForgotPassword() {
           works once and stops working after an hour.
         </p>
         <p className="font-mono text-xs text-muted-foreground mt-4 leading-relaxed">
-          Nothing arrived? It may not be the address on your account, or five
-          links have already gone to it this hour. Your administrator can reset
-          it for you.
+          Nothing arrived? It may not be the address on your account, or the
+          address may have reached its limit for the hour. Your administrator
+          can reset it for you.
         </p>
         <Link
           href="/login"

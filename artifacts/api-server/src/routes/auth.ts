@@ -236,11 +236,13 @@ const resetSchema = z.object({
 // let one person lock everyone out. In memory like sign in, so a restart
 // clears it; an administrator reset is the path for somebody locked out.
 //
-// It bounds links SENT. A send the provider refused is given back, so refused
-// attempts are not capped by this count, and they deliver nothing.
+// `count` bounds links SENT. A send the provider refused is given back, so it
+// does not count toward the five; `attempts` is never given back, and bounds
+// how often a caller who knows an address can drive a provider that refuses.
 const RESET_MAX_REQUESTS = 5;
+const RESET_MAX_ATTEMPTS = 10;
 const RESET_WINDOW_MS = 60 * 60 * 1000;
-type ResetWindow = { count: number; resetAt: number };
+type ResetWindow = { count: number; attempts: number; resetAt: number };
 const resetRequests = new Map<string, ResetWindow>();
 
 function resetThrottled(email: string): boolean {
@@ -250,7 +252,9 @@ function resetThrottled(email: string): boolean {
     resetRequests.delete(email);
     return false;
   }
-  return entry.count >= RESET_MAX_REQUESTS;
+  return (
+    entry.count >= RESET_MAX_REQUESTS || entry.attempts >= RESET_MAX_ATTEMPTS
+  );
 }
 
 function recordResetRequest(email: string): ResetWindow {
@@ -258,6 +262,7 @@ function recordResetRequest(email: string): ResetWindow {
   const entry = resetRequests.get(email);
   if (entry && now <= entry.resetAt) {
     entry.count += 1;
+    entry.attempts += 1;
     return entry;
   }
   // Same two steps as the sign in throttle above: prune what has expired, and
@@ -280,7 +285,7 @@ function recordResetRequest(email: string): ResetWindow {
       if (oldestKey !== undefined) resetRequests.delete(oldestKey);
     }
   }
-  const fresh = { count: 1, resetAt: now + RESET_WINDOW_MS };
+  const fresh = { count: 1, attempts: 1, resetAt: now + RESET_WINDOW_MS };
   resetRequests.set(email, fresh);
   return fresh;
 }
@@ -397,8 +402,8 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
       );
     }
   } catch (err) {
-    // Only the lookup reaches here, and it runs before the 202, so the caller
-    // is still waiting. Swallowed, this handler resolves having written nothing
+    // The lookup is the one call here that fails at runtime, and it runs
+    // before the 202, so the caller is still waiting. Swallowed, this handler resolves having written nothing
     // and the caller holds a socket until it gives up. The same answer a
     // disarmed deployment gives, because a lookup that failed says nothing
     // about whether the address has an account. It binds the address that was
