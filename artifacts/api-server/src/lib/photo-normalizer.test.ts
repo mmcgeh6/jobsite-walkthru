@@ -209,9 +209,11 @@ describe("normalizePhoto, HEIC", () => {
     });
   });
 
-  // GHSA-rgj7-g3m4-5g8c. The libheif that decodes HEIC is compiled into
-  // libheif-js, three levels below heic-convert, where `pnpm audit` cannot see
-  // it, so this is the only check that a lockfile change has not moved it back.
+  // GHSA-rgj7-g3m4-5g8c is filed against the libheif inside sharp. The copy
+  // that decodes HEIC here is compiled into libheif-js (heic-convert ->
+  // heic-decode -> libheif-js), which carries no advisory of its own, so
+  // `pnpm audit` reports nothing for it and this is the only check that a
+  // lockfile change has not moved it back.
   it("decodes through libheif-js 1.23.2 or later", () => {
     const fromConvert = createRequire(require.resolve("heic-convert"));
     const fromDecode = createRequire(fromConvert.resolve("heic-decode"));
