@@ -8,6 +8,7 @@ import path from "path";
 import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
 import { OVERSIZED_WALKTHROUGH_MESSAGE } from "@workspace/video-upload";
 import { errorHandler } from "../middlewares/error-handler";
+import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 import {
   markWalkthroughBody,
   reportWalkthroughBodyReceived,
@@ -249,21 +250,22 @@ describe("POST /generate — the upload gate, driven through real multer", () =>
 /**
  * The boundary the CLIENT copies, proved against the real parser.
  *
- * `isOversizedWalkthrough` refuses at `>=`, and the only justification for
- * that is what busboy does: it counts a part's bytes and emits `limit` when
- * the running total EQUALS the configured limit, so a file whose length is
- * exactly the ceiling is refused rather than accepted. That reading lives in a
- * docblock, over a transitive dependency of a caret-ranged `multer`, and a
- * docblock naming a behaviour is not a test for it.
+ * `isOversizedWalkthrough` refuses at `>`, and the only justification for that
+ * is what multer does: it hands busboy `fileSize + 1`, and busboy emits
+ * `limit` when the running total reaches THAT, so a file whose length is
+ * exactly the ceiling is accepted and one byte over is refused. That reading
+ * lives in a docblock over a dependency, and a docblock naming a behaviour is
+ * not a test for it.
  *
- * A minor bump flipping that comparison to `>` would make the browser refuse a
- * file the server would have taken: silent, and in the direction that costs a
+ * A bump that moved the comparison either way would make the browser and the
+ * server disagree about one file size: silent, and in one direction it costs a
  * project manager an upload they cannot repeat. This is the only instrument
  * that goes red for it.
  *
- * The limit is eight bytes rather than five hundred megabytes. The shape is
- * what is being measured, not the number, and the number is asserted against
- * MAX_WALKTHROUGH_BYTES where the client reads it.
+ * The limit is eight bytes rather than five hundred megabytes, spread over the
+ * route's own limits object so every other setting is the real one. The shape
+ * is what is being measured, not the number, and the number is asserted
+ * against MAX_WALKTHROUGH_BYTES where the client reads it.
  */
 describe("the size limit multer actually enforces", () => {
   const TINY_LIMIT = 8;
@@ -272,17 +274,24 @@ describe("the size limit multer actually enforces", () => {
   // write its upload into dest, so a per-call temp dir leaves a directory and
   // a file behind on every run, local and CI alike.
   let sizeGateDir = "";
-  beforeAll(() => {
+  let limits: typeof import("./reports").WALKTHROUGH_UPLOAD_LIMITS;
+  let photoLimits: typeof import("./reports").PHOTO_UPLOAD_LIMITS;
+  beforeAll(async () => {
     sizeGateDir = fs.mkdtempSync(path.join(os.tmpdir(), "tme-size-gate-"));
+    ({ WALKTHROUGH_UPLOAD_LIMITS: limits, PHOTO_UPLOAD_LIMITS: photoLimits } =
+      await import("./reports"));
   });
   afterAll(() => {
     fs.rmSync(sizeGateDir, { recursive: true, force: true });
   });
 
-  function appAtTinyLimit() {
+  function appAtTinyLimit(field: "video" | "photo" = "video") {
     const upload = multer({
       dest: sizeGateDir,
-      limits: { fileSize: TINY_LIMIT },
+      limits: {
+        ...(field === "video" ? limits : photoLimits),
+        fileSize: TINY_LIMIT,
+      },
     });
     const app = express();
     // errorHandler logs before it classifies, so a request with no logger
@@ -302,7 +311,7 @@ describe("the size limit multer actually enforces", () => {
     app.post(
       "/probe",
       markWalkthroughBody,
-      upload.single("video"),
+      upload.single(field),
       reportWalkthroughBodyReceived,
       (_req, res) => {
         res.status(200).json({ taken: true });
@@ -312,19 +321,38 @@ describe("the size limit multer actually enforces", () => {
     return app;
   }
 
-  it("refuses a file of EXACTLY the limit, which is why the client uses >=", async () => {
+  it("takes a file of EXACTLY the limit, which is why the client uses >", async () => {
     receipt.report.mockReset();
     const payload = Buffer.alloc(TINY_LIMIT);
     // The payload is pinned to the limit, and that assertion is the test.
-    // Without it this case says only "a big file fails", which is true of any
-    // size above the limit and cannot tell `>=` from `>`. Paired with the
-    // one-byte-under case below, an exact payload is what places the boundary.
+    // Without it this case says only "a small file passes", which cannot tell
+    // `>=` from `>`. Paired with the one-byte-over case below, an exact
+    // payload is what places the boundary.
     expect(payload.length).toBe(TINY_LIMIT);
 
     const res = await request(appAtTinyLimit())
       .post("/probe")
       .attach("video", payload, {
         filename: "exact.mp4",
+        contentType: "video/mp4",
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ taken: true });
+    // Through the same chain, a stored file is a received body.
+    expect(receipt.report).toHaveBeenCalledTimes(1);
+    expect(receipt.report.mock.calls[0][0].outcome).toBe("received");
+  });
+
+  it("refuses a file one byte over the limit", async () => {
+    receipt.report.mockReset();
+    const overByOne = Buffer.alloc(TINY_LIMIT + 1);
+    expect(overByOne.length).toBe(TINY_LIMIT + 1);
+
+    const res = await request(appAtTinyLimit())
+      .post("/probe")
+      .attach("video", overByOne, {
+        filename: "over.mp4",
         contentType: "video/mp4",
       });
 
@@ -338,23 +366,203 @@ describe("the size limit multer actually enforces", () => {
     expect(res.body.error).toBe(OVERSIZED_WALKTHROUGH_MESSAGE);
   });
 
-  it("takes a file one byte under the limit", async () => {
-    receipt.report.mockReset();
-    const underByOne = Buffer.alloc(TINY_LIMIT - 1);
-    expect(underByOne.length).toBe(TINY_LIMIT - 1);
-
-    const res = await request(appAtTinyLimit())
+  // The web app's photo picker already accepts a photo of exactly its limit
+  // (report-editing.test.ts); this is the server agreeing with it.
+  it("takes a photo of exactly the limit and refuses one byte over", async () => {
+    const exact = await request(appAtTinyLimit("photo"))
       .post("/probe")
-      .attach("video", underByOne, {
-        filename: "under.mp4",
-        contentType: "video/mp4",
+      .attach("photo", Buffer.alloc(TINY_LIMIT), {
+        filename: "exact.jpg",
+        contentType: "image/jpeg",
       });
+    expect(exact.status).toBe(200);
+    expect(exact.body).toEqual({ taken: true });
 
-    expect(res.status).toBe(200);
-    // The positive control for the exact-limit case above: through the same
-    // chain, a stored file is a received body.
-    expect(receipt.report).toHaveBeenCalledTimes(1);
-    expect(receipt.report.mock.calls[0][0].outcome).toBe("received");
-    expect(res.body).toEqual({ taken: true });
+    const over = await request(appAtTinyLimit("photo"))
+      .post("/probe")
+      .attach("photo", Buffer.alloc(TINY_LIMIT + 1), {
+        filename: "over.jpg",
+        contentType: "image/jpeg",
+      });
+    expect(over.status).toBe(400);
+    expect(over.body.error).toBe(
+      `Photo exceeds the ${Math.round(MAX_PHOTO_BYTES / (1024 * 1024))}MB upload limit`,
+    );
+  });
+});
+
+/**
+ * No form in this product sends a bracketed field name, so both uploads refuse
+ * any array index above zero before the route runs. Driven through the REAL
+ * router, because that is where the limit is configured.
+ *
+ * The body is asserted to be multer's own sentence, not just a 400: on the
+ * photo route the strict schema also answers 400 ("Invalid request body"), so a
+ * status alone would be green with the limit missing. A reworded message on a
+ * future multer bump is an expected red here, not a regression.
+ */
+const ARRAY_INDEX_REFUSED = { error: "Field name array index too large" };
+
+describe("a bracketed field name, through the real router", () => {
+  const video = () => ({
+    buffer: Buffer.from("not a real video"),
+    options: { filename: "walkthrough.mov", contentType: "video/quicktime" },
+  });
+
+  for (const name of ["a[1]", "a[99999999]"]) {
+    it(`refuses ${name} on the walkthrough upload`, async () => {
+      insertedValues.length = 0;
+      const { buffer, options } = video();
+      const res = await request(app)
+        .post("/generate")
+        .field(name, "x")
+        .field("new_project_name", "Austin Cafe")
+        .attach("video", buffer, options);
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual(ARRAY_INDEX_REFUSED);
+      expect(insertedValues.find((v) => "videoPath" in v)).toBeUndefined();
+    });
+
+    it(`refuses ${name} on the photo upload`, async () => {
+      const res = await request(app)
+        .post("/1/findings")
+        .field(name, "x")
+        .attach("photo", Buffer.from("not a photo"), {
+          filename: "p.jpg",
+          contentType: "image/jpeg",
+        });
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual(ARRAY_INDEX_REFUSED);
+    });
+  }
+
+  // `a[0]` is inside a limit of zero (multer compares `>`), so each route
+  // answers it the way it answers any unknown field today.
+  it("lets a[0] through to the walkthrough route, which ignores it", async () => {
+    insertedValues.length = 0;
+    const { buffer, options } = video();
+    const res = await request(app)
+      .post("/generate")
+      .field("a[0]", "x")
+      .field("new_project_name", "Austin Cafe")
+      .attach("video", buffer, options);
+    expect(res.status).toBe(202);
+    expect(insertedValues.find((v) => "videoPath" in v)).toBeDefined();
+  });
+
+  it("lets a[0] through to the photo route, whose strict schema refuses it", async () => {
+    const res = await request(app)
+      .post("/1/findings")
+      .field("a[0]", "x")
+      .attach("photo", Buffer.from("not a photo"), {
+        filename: "p.jpg",
+        contentType: "image/jpeg",
+      });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Invalid request body" });
+  });
+});
+
+/**
+ * busboy puts no cap on how many fields a request carries, so without one a
+ * signed-in request could stream small fields into memory for as long as the
+ * request timeout allows. Each form sends a handful; the cap is sixteen.
+ */
+describe("a request with more fields than any form sends", () => {
+  const withFields = (req: request.Test, count: number) => {
+    for (let i = 0; i < count; i += 1) req.field(`f${i}`, "x");
+    return req;
+  };
+
+  it("takes sixteen fields on the walkthrough upload", async () => {
+    insertedValues.length = 0;
+    const res = await withFields(request(app).post("/generate"), 15)
+      .field("new_project_name", "Austin Cafe")
+      .attach("video", Buffer.from("not a real video"), {
+        filename: "walkthrough.mov",
+        contentType: "video/quicktime",
+      });
+    expect(res.status).toBe(202);
+  });
+
+  it("refuses seventeen on the walkthrough upload", async () => {
+    insertedValues.length = 0;
+    const res = await withFields(request(app).post("/generate"), 16)
+      .field("new_project_name", "Austin Cafe")
+      .attach("video", Buffer.from("not a real video"), {
+        filename: "walkthrough.mov",
+        contentType: "video/quicktime",
+      });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Too many fields" });
+    expect(insertedValues.find((v) => "videoPath" in v)).toBeUndefined();
+  });
+
+  // Sixteen unknown fields reach the photo route's strict schema, which is
+  // what answers; seventeen never get that far.
+  it("takes sixteen fields on the photo upload as far as its schema", async () => {
+    const res = await withFields(request(app).post("/1/findings"), 16).attach(
+      "photo",
+      Buffer.from("not a photo"),
+      { filename: "p.jpg", contentType: "image/jpeg" },
+    );
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Invalid request body" });
+  });
+
+  it("refuses seventeen on the photo upload", async () => {
+    const res = await withFields(request(app).post("/1/findings"), 17).attach(
+      "photo",
+      Buffer.from("not a photo"),
+      { filename: "p.jpg", contentType: "image/jpeg" },
+    );
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Too many fields" });
+  });
+});
+
+/**
+ * GHSA-wc9g-mqfw-jrwm: `a[4294967294]` followed by `a[]` made multer 2.2.0
+ * throw a RangeError inside busboy's emitter, which nothing could catch, so one
+ * signed-in request took the whole API process down.
+ *
+ * Its own block so it can be run alone with `-t`: on a vulnerable multer the
+ * throw fails the whole vitest run, not only this case.
+ */
+describe("GHSA-wc9g: a crafted pair of field names", () => {
+  it("is answered with a 400 rather than crashing the process", async () => {
+    const res = await request(app)
+      .post("/generate")
+      .field("a[4294967294]", "x")
+      .field("a[]", "y")
+      .field("new_project_name", "Austin Cafe")
+      .attach("video", Buffer.from("not a real video"), {
+        filename: "walkthrough.mov",
+        contentType: "video/quicktime",
+      })
+      .timeout(2000);
+    expect(res.status, "GHSA-wc9g: the request must be answered").toBe(400);
+    expect(res.body).toEqual(ARRAY_INDEX_REFUSED);
+  });
+});
+
+/**
+ * The multer version whose upload behaviour was actually read, installed AND
+ * declared. The fileSize + 1 rule, the field cap, the array-index limit and the
+ * abort cleanup above were all read at 2.4.x. Lifting the tilde is a decision with a known
+ * diff (docs/GOTCHAS.md, "multer is pinned to 2.4.x"), so it goes red.
+ */
+describe("the multer version this upload path was read at", () => {
+  const read = (rel: string) =>
+    JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dirname, rel), "utf8"),
+    ) as { version?: string; dependencies?: Record<string, string> };
+
+  it("installs 2.4.x and declares ~2.4.0", () => {
+    const installed = read("../../node_modules/multer/package.json").version;
+    const declared = read("../../package.json").dependencies?.multer;
+    const why = "see docs/GOTCHAS.md, multer is pinned to 2.4.x";
+    expect(installed, why).toMatch(/^2\.4\.\d+$/);
+    expect(declared, why).toBe("~2.4.0");
   });
 });

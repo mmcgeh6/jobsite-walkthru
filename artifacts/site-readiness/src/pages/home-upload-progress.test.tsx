@@ -451,7 +451,7 @@ describe("only one panel at a time", () => {
       type: "video/quicktime",
     });
     Object.defineProperty(oversized, "size", {
-      value: MAX_WALKTHROUGH_BYTES,
+      value: MAX_WALKTHROUGH_BYTES + 1,
     });
     await user.upload(fileInput(), oversized);
 

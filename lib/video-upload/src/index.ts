@@ -103,12 +103,12 @@ export const VIDEO_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
  * extension after it.
  *
  * No `s` and no `m` flag, both load-bearing: `.` must not cross a newline and
- * `$` must mean end of input. One consequence is a known and deliberate
- * disagreement between the ends. A browser percent-encodes CR and LF in the
- * multipart filename while busboy decodes only `filename*`, so a name carrying
- * a newline is refused here and would arrive at the API as the encoded text.
- * It fails CLOSED, on a name no camera produces, so it is recorded rather than
- * handled.
+ * `$` must mean end of input. A browser percent-encodes CR and LF in the
+ * multipart filename and multer (since 2.3) decodes them back, so an unlabelled upload
+ * whose name carries a newline is refused at both ends. One disagreement is
+ * left: multer also decodes a name that literally contains `%0A`, which the
+ * browser never escaped, so that name passes here and is refused on arrival.
+ * Both fail CLOSED, on names no camera produces.
  */
 const EXTENSION_PATTERN = /^.+\.([A-Za-z0-9]+)$/;
 
@@ -180,11 +180,8 @@ export const MAX_WALKTHROUGH_LABEL = mibLabel(MAX_WALKTHROUGH_BYTES);
  * 500MB", which tells a project manager their file is both over the limit and
  * exactly at it.
  *
- * Rounding up, every refused file above the boundary reports a number strictly
- * greater than the limit's label. The literal boundary byte still reports 500
- * against 500 and is left alone: no camera produces a file of exactly
- * MAX_WALKTHROUGH_BYTES, and rewording the API's refusal for one unreachable
- * byte is churn.
+ * Rounding up, every refused file reports a number strictly greater than the
+ * limit's label, because a file of exactly the ceiling is accepted.
  *
  * MEBIbytes, like `mibLabel`, so the two numbers in one sentence share a unit.
  * That is about 5% below what a phone's own file browser reports for the same
@@ -219,19 +216,18 @@ export const OVERSIZED_WALKTHROUGH_MESSAGE = `Video exceeds the ${MAX_WALKTHROUG
 /**
  * Whether an upload is too big to send, asked the way the SERVER asks it.
  *
- * `>=`, not `>`, and that is the whole reason this is a named function rather
- * than an inline comparison. busboy counts a part's bytes and emits `limit`
- * when `fileSize === fileSizeLimit` (busboy 1.6.0,
- * `lib/types/multipart.js:476`), which multer turns into LIMIT_FILE_SIZE
- * (multer 2.2.0, `lib/make-middleware.js:219`). A file whose length is exactly
- * the ceiling is therefore REFUSED by the server.
+ * `>`, and matching the server exactly is the whole reason this is a named
+ * function rather than an inline comparison. multer (since 2.3) hands busboy
+ * `fileSize + 1` (`lib/make-middleware.js`), and busboy emits `limit` when a
+ * part's running total reaches that, so the server accepts a file whose length
+ * is exactly the ceiling and refuses one byte over.
  *
- * A client check written `>` is the obvious spelling and is wrong by one file
- * size: that file would pass the browser, upload in full over jobsite
- * cellular, and be refused, which is the exact failure the client-side check
- * exists to remove. `reports-video-upload-gate.test.ts` drives a real multer
- * at a tiny limit and is the only instrument that goes red if a dependency
- * bump flips that comparison.
+ * A client that disagrees in one direction refuses a file the server would
+ * take; in the other it lets a file upload in full over jobsite cellular and
+ * be refused on arrival, the exact failure the client-side check exists to
+ * remove. `reports-video-upload-gate.test.ts` drives a real multer at a tiny
+ * limit and is the only instrument that goes red if a dependency bump moves
+ * that comparison.
  *
  * Deliberately NOT part of `isAcceptableVideoUpload`. That predicate answers
  * "is this a video", it is shared with the API's fileFilter, and
@@ -240,7 +236,7 @@ export const OVERSIZED_WALKTHROUGH_MESSAGE = `Video exceeds the ${MAX_WALKTHROUG
  * disable the instrument.
  */
 export function isOversizedWalkthrough(bytes: number): boolean {
-  return bytes >= MAX_WALKTHROUGH_BYTES;
+  return bytes > MAX_WALKTHROUGH_BYTES;
 }
 
 /** The lowercased extension of a filename, or null when it has none we accept. */

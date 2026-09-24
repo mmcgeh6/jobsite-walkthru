@@ -320,17 +320,22 @@ describe("ceilMibLabel, the size of the file that was refused", () => {
 
 describe("isOversizedWalkthrough", () => {
   /**
-   * `>=`, and the boundary case is the entire point.
+   * `>`, and the boundary case is the entire point.
    *
-   * busboy emits `limit` when the accumulated part size EQUALS the configured
-   * limit, so a file of exactly the ceiling is refused by the server.
+   * multer hands busboy `fileSize + 1`, so the server accepts a file of
+   * exactly the ceiling and refuses one byte over.
    * reports-video-upload-gate.test.ts proves that against a real multer; this
-   * pins the client to the same answer. Written `>`, a file of exactly
-   * MAX_WALKTHROUGH_BYTES would pass the browser, upload in full over jobsite
-   * cellular, and be refused on arrival.
+   * pins the client to the same answer. Written `>=`, the browser would refuse
+   * a file the server takes; written `>` against a server that refused at the
+   * ceiling, that one file would upload in full over jobsite cellular and be
+   * refused on arrival. Both halves below are needed to place the boundary.
    */
-  it("refuses a file of exactly the ceiling", () => {
-    expect(isOversizedWalkthrough(MAX_WALKTHROUGH_BYTES)).toBe(true);
+  it("accepts a file of exactly the ceiling, because the server does too", () => {
+    expect(isOversizedWalkthrough(MAX_WALKTHROUGH_BYTES)).toBe(false);
+  });
+
+  it("refuses a file one byte over the ceiling", () => {
+    expect(isOversizedWalkthrough(MAX_WALKTHROUGH_BYTES + 1)).toBe(true);
   });
 
   it("accepts one byte under, so the guard is not off by a whole file", () => {

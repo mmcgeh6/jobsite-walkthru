@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fs from "fs";
+import { createRequire } from "module";
 import path from "path";
 import sharp from "sharp";
 import {
@@ -10,13 +11,11 @@ import {
 } from "./photo-normalizer";
 
 /**
- * Every fixture here is GENERATED, not committed.
+ * Every fixture here is GENERATED at test time, except the HEIC below.
  *
- * The one exception is the optional HEIC below. Real HEIC files cannot be
- * produced by anything in this repo (sharp's prebuilt libvips cannot encode
- * HEIC, and ffmpeg is not a dev dependency), and the readily available sample
- * files on GitHub carry no licence, which is not something to commit into a
- * client's repository over a test fixture.
+ * Nothing in this repo can encode a HEIC (sharp's prebuilt libvips cannot, and
+ * ffmpeg is not a dev dependency), so that one is generated once, outside the
+ * repo, and committed; its docblock carries the command.
  */
 
 /** A JPEG of the given size, optionally tagged with an EXIF orientation. */
@@ -180,20 +179,17 @@ describe("normalizePhoto", () => {
  * server rather than in the browser, and the one thing here that needs a real
  * file.
  *
- * Proven manually on 2026-08-02 against a genuine 41,465-byte iPhone-style HEIC
- * (`ftyp` brand `heic`): heic-convert produced a valid 118,704-byte JPEG in
- * 110ms, and sharp read it as 700x476. That measurement is why the decode
- * happens before the database transaction rather than inside it.
+ * The fixture is committed and GENERATED, so there is no licence question: a
+ * 64x48 gradient encoded by pillow-heif 1.8.0 (libheif 1.23.4), with
+ *   uv run --with pillow-heif==1.8.0 python -c "from PIL import Image; import pillow_heif; pillow_heif.register_heif_opener(); Image.linear_gradient('L').resize((64, 48)).convert('RGB').save('sample.heic', quality=60)"
+ * sha256 44b4cd586ca1263ffafe3381be213c840dbd35ec7488f30fcd6ca6ce16166eab
  *
- * To run this test, drop any `.heic` file at the path below:
- *   artifacts/api-server/src/lib/__fixtures__/sample.heic
- * It is gitignored. Skipping loudly rather than silently is the same choice
- * scripts/mobile-gate.mjs makes about playwright.
+ * No skip: a missing fixture fails, because a skipped decode test reads as a
+ * passing one and this is the path a dependency bump breaks.
  */
 const heicFixture = path.join(__dirname, "__fixtures__", "sample.heic");
-const hasHeicFixture = fs.existsSync(heicFixture);
 
-describe.skipIf(!hasHeicFixture)("normalizePhoto, HEIC", () => {
+describe("normalizePhoto, HEIC", () => {
   it("decodes a HEIC into a JPEG, which is the whole reason this runs on the server", async () => {
     const raw = fs.readFileSync(heicFixture);
     expect(sniffPhotoFormat(raw)).toBe("heic");
@@ -206,17 +202,31 @@ describe.skipIf(!hasHeicFixture)("normalizePhoto, HEIC", () => {
     // and the report went to the general contractor with the photo missing.
     expect(out![0]).toBe(0xff);
     expect(out![1]).toBe(0xd8);
-    expect(await sharp(out!).metadata()).toMatchObject({ format: "jpeg" });
+    expect(await sharp(out!).metadata()).toMatchObject({
+      format: "jpeg",
+      width: 64,
+      height: 48,
+    });
+  });
+
+  // GHSA-rgj7-g3m4-5g8c is filed against the libheif inside sharp. The copy
+  // that decodes HEIC here is compiled into libheif-js (heic-convert ->
+  // heic-decode -> libheif-js), which carries no advisory of its own, so
+  // `pnpm audit` reports nothing for it and this is the only check that a
+  // lockfile change has not moved it back.
+  it("decodes through libheif-js 1.23.2 or later", () => {
+    const fromConvert = createRequire(require.resolve("heic-convert"));
+    const fromDecode = createRequire(fromConvert.resolve("heic-decode"));
+    const { version } = JSON.parse(
+      fs.readFileSync(fromDecode.resolve("libheif-js/package.json"), "utf8"),
+    ) as { version: string };
+    const [major, minor, patch] = version.split(".").map(Number);
+    expect(
+      major * 1e6 + minor * 1e3 + patch,
+      `libheif-js ${version}`,
+    ).toBeGreaterThanOrEqual(1 * 1e6 + 23 * 1e3 + 2);
   });
 });
-
-if (!hasHeicFixture) {
-  // eslint-disable-next-line no-console
-  console.warn(
-    `[photo-normalizer.test] HEIC decode test SKIPPED: no fixture at ${heicFixture}. ` +
-      `The HEIC path is the reason this module exists; see the comment above this warning.`,
-  );
-}
 
 describe("photoRejectionMessage", () => {
   // Card 86bb9ap6n. The defect was a sentence that contradicted itself, so

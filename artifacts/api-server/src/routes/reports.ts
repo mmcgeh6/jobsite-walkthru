@@ -160,6 +160,38 @@ function escapeLikePattern(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
 }
 
+// `@types/multer` does not declare fieldArrayIndexLimit, and its `limits` is an
+// inline type that declaration merging cannot extend, hence the intersection.
+type UploadLimits = NonNullable<multer.Options["limits"]> & {
+  fieldArrayIndexLimit: number;
+};
+
+export const WALKTHROUGH_UPLOAD_LIMITS: UploadLimits = {
+  fileSize: MAX_WALKTHROUGH_BYTES,
+  // busboy defaults fieldSize to 1MB, which would let a text field carry a
+  // megabyte of jobsite name. The route rejects anything over
+  // MAX_PROJECT_NAME_LENGTH anyway; this stops the bytes being buffered at all.
+  fieldSize: 4096,
+  // No form here sends a bracketed field name, so any index above zero is
+  // refused before it can allocate. A multi-photo form would need this raised.
+  fieldArrayIndexLimit: 0,
+  // busboy puts no cap on how many fields a request carries, and each one is
+  // held in req.body, so without this a request could stream small fields into
+  // memory until the request timeout. The form sends three.
+  fields: 16,
+};
+
+export const PHOTO_UPLOAD_LIMITS: UploadLimits = {
+  fileSize: MAX_PHOTO_BYTES,
+  // Well above the 5000-character description the spec allows, since a
+  // character can be four bytes, and still far below anything that would let
+  // a text field carry a payload. busboy's own default is 1MB.
+  fieldSize: 32 * 1024,
+  // Same reasons as the walkthrough upload above; the form sends six fields.
+  fieldArrayIndexLimit: 0,
+  fields: 16,
+};
+
 const upload = multer({
   // The mounted disk, not os.tmpdir(). The job that consumes this file now
   // outlives the request that uploaded it, so the video has to survive a restart
@@ -167,13 +199,7 @@ const upload = multer({
   // afterwards, which would fail with EXDEV: on Render the OS temp directory and
   // the mounted disk are different filesystems.
   dest: VIDEOS_DIR,
-  limits: {
-    fileSize: MAX_WALKTHROUGH_BYTES,
-    // busboy defaults fieldSize to 1MB, which would let a text field carry a
-    // megabyte of jobsite name. The route rejects anything over
-    // MAX_PROJECT_NAME_LENGTH anyway; this stops the bytes being buffered at all.
-    fieldSize: 4096,
-  },
+  limits: WALKTHROUGH_UPLOAD_LIMITS,
   // The same verdict the front end reaches, from the same module, because the
   // two used to read `startsWith("video/")` separately and a phone that labels
   // nothing had to get past both. Relaxing one alone is the slow failure: half a
@@ -224,13 +250,7 @@ const upload = multer({
  */
 const photoUpload = multer({
   dest: PHOTO_STAGING_DIR,
-  limits: {
-    fileSize: MAX_PHOTO_BYTES,
-    // Well above the 5000-character description the spec allows, since a
-    // character can be four bytes, and still far below anything that would let
-    // a text field carry a payload. busboy's own default is 1MB.
-    fieldSize: 32 * 1024,
-  },
+  limits: PHOTO_UPLOAD_LIMITS,
 });
 
 // GET /api/reports/stats

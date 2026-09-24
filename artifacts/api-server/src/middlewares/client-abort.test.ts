@@ -10,6 +10,7 @@ import {
 import express from "express";
 import http from "node:http";
 import net from "node:net";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -105,11 +106,18 @@ describe("tagClientAbort", () => {
   });
 });
 
+const HAS_PROC_FD = fs.existsSync("/proc/self/fd");
+if (!HAS_PROC_FD) {
+  console.warn(
+    "client-abort.test.ts: /proc/self/fd is absent, the descriptor-leak case is skipped here and runs in CI",
+  );
+}
+
 describe("a genuinely destroyed upload, through real multer", () => {
   let server: http.Server;
   let port: number;
   let uploadDir: string;
-  const seen: { err: unknown; level: string }[] = [];
+  const seen: { err: unknown; level: string; probe?: string }[] = [];
 
   beforeAll(async () => {
     uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), "abort-gate-"));
@@ -119,10 +127,12 @@ describe("a genuinely destroyed upload, through real multer", () => {
     // BEFORE the route: errorHandler reads `req.log`, and a middleware
     // registered after the route never runs for a request the route errored on.
     app.use((req, _res, next) => {
+      const probe = req.get("x-probe");
       (req as unknown as { log: unknown }).log = {
         error: (o: { err: unknown }) =>
-          seen.push({ err: o.err, level: "error" }),
-        info: (o: { err: unknown }) => seen.push({ err: o.err, level: "info" }),
+          seen.push({ err: o.err, level: "error", probe }),
+        info: (o: { err: unknown }) =>
+          seen.push({ err: o.err, level: "info", probe }),
       };
       next();
     });
@@ -257,13 +267,17 @@ describe("a genuinely destroyed upload, through real multer", () => {
         socket.write(Buffer.alloc(64 * 1024, 1));
         setTimeout(() => {
           socket.destroy();
-          setTimeout(resolve, 250);
+          resolve();
         }, 60);
       });
       socket.on("error", () => resolve());
     });
 
-    expect(seen.length).toBeGreaterThan(0);
+    // Waited for rather than slept on: multer reports the abort only once the
+    // partial file's write stream has closed.
+    await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0), {
+      timeout: 5000,
+    });
     const record = seen[0];
     expect(record.err).toBeInstanceOf(ClientAbortError);
     expect(isClientFaultError(record.err)).toBe(true);
@@ -272,5 +286,138 @@ describe("a genuinely destroyed upload, through real multer", () => {
     // multer unlinks what it had written; a cancelled upload must not leave the
     // 10GB disk carrying a partial video nothing will ever claim.
     expect(fs.readdirSync(uploadDir)).toEqual([]);
+  });
+
+  /**
+   * GHSA-qfvm-cv95-jqjf. multer 2.2.0 unlinked an interrupted upload's partial
+   * file but never closed the stream writing it, so every Stop left a
+   * descriptor holding that file's disk space until the API restarted. The
+   * directory reads empty either way; only the process's descriptor table
+   * tells the two apart. Linux only, and CI is Linux.
+   */
+  it.skipIf(!HAS_PROC_FD && !process.env.CI)(
+    "releases the descriptor of every interrupted upload",
+    async () => {
+      const dir = fs.realpathSync(uploadDir);
+      const heldDeleted = () =>
+        fs.readdirSync("/proc/self/fd").filter((fd) => {
+          try {
+            const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+            return target.startsWith(dir) && target.endsWith("(deleted)");
+          } catch {
+            return false;
+          }
+        }).length;
+      const baseline = heldDeleted();
+
+      for (let i = 0; i < 5; i += 1) {
+        const socket = net.connect(port, "127.0.0.1");
+        socket.on("error", () => {});
+        await new Promise<void>((r) => socket.once("connect", () => r()));
+        socket.write(requestHead(5_000_000));
+        socket.write(partHead);
+        socket.write(Buffer.alloc(64 * 1024, 1));
+        // An abort that lands before multer has opened the file cannot leak
+        // anything, and would read green; wait for bytes on disk first.
+        await vi.waitFor(
+          () =>
+            expect(
+              fs
+                .readdirSync(uploadDir)
+                .some((f) => fs.statSync(path.join(uploadDir, f)).size > 0),
+            ).toBe(true),
+          { timeout: 5000 },
+        );
+        socket.destroy();
+        await vi.waitFor(() => expect(fs.readdirSync(uploadDir)).toEqual([]), {
+          timeout: 5000,
+        });
+      }
+
+      await vi.waitFor(() => expect(heldDeleted()).toBe(baseline), {
+        timeout: 5000,
+      });
+      expect(fs.readdirSync(uploadDir)).toEqual([]);
+    },
+  );
+
+  /**
+   * GHSA-3pph-fpjx-jg34. The disk engine names a file with an async
+   * randomBytes, and before multer 2.4 an abort landing in that gap cleaned up
+   * only files that already had a path, so the file was written in full
+   * afterwards with nothing left to remove it. Holding randomBytes open is what
+   * makes the gap wide enough to hit on every run.
+   */
+  it("removes a file whose name was still being chosen when the upload was interrupted", async () => {
+    const realRandomBytes = crypto.randomBytes;
+    const held: (() => void)[] = [];
+    const naming = vi.spyOn(crypto, "randomBytes").mockImplementation(((
+      size: number,
+      cb?: unknown,
+    ) => {
+      if (typeof cb !== "function") return realRandomBytes(size);
+      held.push(() =>
+        realRandomBytes(size, cb as Parameters<typeof realRandomBytes>[1]),
+      );
+      return undefined;
+    }) as typeof crypto.randomBytes);
+    const realCreateWriteStream = fs.createWriteStream;
+    const written: fs.WriteStream[] = [];
+    const writes = vi.spyOn(fs, "createWriteStream").mockImplementation(((
+      ...args: Parameters<typeof fs.createWriteStream>
+    ) => {
+      const stream = realCreateWriteStream(...args);
+      written.push(stream);
+      return stream;
+    }) as typeof fs.createWriteStream);
+    const socket = net.connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+
+    try {
+      await new Promise<void>((r) => socket.once("connect", () => r()));
+      // The video part is complete, so its stream is ended rather than
+      // destroyed; the request is not, so the abort still has work to clean.
+      socket.write(
+        requestHead(5_000_000).replace(
+          "\r\n\r\n",
+          "\r\nX-Probe: naming\r\n\r\n",
+        ),
+      );
+      socket.write(
+        Buffer.concat([
+          Buffer.from(partHead),
+          Buffer.alloc(2048, 7),
+          Buffer.from(
+            `\r\n--${boundary}\r\n` +
+              `Content-Disposition: form-data; name="note"\r\n\r\n`,
+          ),
+        ]),
+      );
+      await vi.waitFor(() => expect(held.length).toBe(1), { timeout: 5000 });
+      socket.destroy();
+      await vi.waitFor(
+        () => expect(seen.some((r) => r.probe === "naming")).toBe(true),
+        { timeout: 5000 },
+      );
+      // The abort has finished its cleanup and no file has a path yet: the
+      // window the advisory describes.
+      expect(written).toHaveLength(0);
+
+      held.shift()!();
+      await vi.waitFor(() => expect(written).toHaveLength(1), {
+        timeout: 5000,
+      });
+      await vi.waitFor(() => expect(written[0].closed).toBe(true), {
+        timeout: 5000,
+      });
+      await vi.waitFor(() => expect(fs.readdirSync(uploadDir)).toEqual([]), {
+        timeout: 2000,
+      });
+    } finally {
+      socket.destroy();
+      while (held.length > 0) held.shift()!();
+      naming.mockRestore();
+      writes.mockRestore();
+    }
   });
 });

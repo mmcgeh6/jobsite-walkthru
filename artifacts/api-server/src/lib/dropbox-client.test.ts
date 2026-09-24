@@ -2493,6 +2493,26 @@ describe("uploadLargeFile", () => {
     expect(calls).toHaveLength(0);
   });
 
+  // The upload route accepts a walkthrough of exactly its ceiling, and this is
+  // called with that same ceiling, so the archive has to take one too.
+  it("archives a file of exactly the ceiling", async () => {
+    const file = write("exact.mp4", 16);
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      finished(),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    await client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      16,
+      AbortSignal.timeout(5_000),
+    );
+    expect(calls.some((c) => c.url.includes("finish"))).toBe(true);
+  });
+
   it("refuses a missing file permanently, because it will not come back", async () => {
     const { impl } = fakeFetch([]);
     const client = createDropboxClient(CREDS, { fetchImpl: impl });
