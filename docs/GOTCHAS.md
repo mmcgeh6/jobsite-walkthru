@@ -1498,23 +1498,26 @@ If only the API is rolled back to multer 2.2, a file of exactly the ceiling
 passes the browser and is refused by the server with the ordinary oversized
 message. That is the one byte of disagreement a partial rollback costs.
 
-<a id="multer-is-pinned-to-2-3-x"></a>
+<a id="multer-is-pinned-to-2-4-x"></a>
 
-## multer is pinned to 2.3.x, and lifting the tilde is a decision
+## multer is pinned to 2.4.x, and lifting the tilde is a decision
 
-`multer` is declared `~2.3.0`, and a test in
+`multer` is declared `~2.4.0`, and a test in
 `reports-video-upload-gate.test.ts` fails if either the declared range or the
 installed version moves. Everything this repository assumes about the upload
-parser was read at 2.3: the `fileSize + 1` boundary above, the abort cleanup
-that `client-abort.test.ts` measures through the descriptor table, and the
-`fieldArrayIndexLimit` both uploads set to 0. 2.3 also decodes `%0A`, `%0D` and
-`%22` in the file name, so an unlabelled upload whose name carries a newline
-is refused at both ends, and the resend check compares the decoded name. 2.4.0 additionally decodes field
-names, rewrites abort cleanup again and hands busboy `parts + 1`, so a caret
-would take all three on the next install with nothing going red. Read those, run
-the upload tests, then raise the pin.
+parser was read at 2.4: the `fileSize + 1` boundary above, the abort cleanup
+that `client-abort.test.ts` measures through the descriptor table and through
+an upload interrupted while its file is still being named, and the
+`fieldArrayIndexLimit` both uploads set to 0. Since 2.3 multer decodes `%0A`,
+`%0D` and `%22` in the file name, so an unlabelled upload whose name carries a
+newline is refused at both ends, and the resend check compares the decoded
+name; 2.4 decodes field names the same way. 2.4 also refuses, when the upload
+is built, any limit that is not a whole number or `Infinity`, so a fractional
+limit throws at startup instead of silently switching the limit off. A caret
+would take the next minor's changes on install with nothing going red. Read
+its diff, run the upload tests, then raise the pin.
 
-`fieldArrayIndexLimit` is opt-in: without it multer 2.3 still accepts any array
+`fieldArrayIndexLimit` is opt-in: without it multer still accepts any array
 index in a field name. No form here sends a bracketed name, so both uploads
 refuse an index above zero (`a[0]` passes; the comparison is `>`). The refusal,
 and the other new codes (`INVALID_FIELD_NAME`, `STREAM_DESTROYED`), are

@@ -549,8 +549,8 @@ describe("GHSA-wc9g: a crafted pair of field names", () => {
 /**
  * The multer version whose upload behaviour was actually read, installed AND
  * declared. The fileSize + 1 rule, the array-index limit and the abort cleanup
- * above were all read at 2.3.x. Lifting the tilde is a decision with a known
- * diff (docs/GOTCHAS.md, "multer is pinned to 2.3.x"), so it goes red.
+ * above were all read at 2.4.x. Lifting the tilde is a decision with a known
+ * diff (docs/GOTCHAS.md, "multer is pinned to 2.4.x"), so it goes red.
  */
 describe("the multer version this upload path was read at", () => {
   const read = (rel: string) =>
@@ -558,11 +558,11 @@ describe("the multer version this upload path was read at", () => {
       fs.readFileSync(path.resolve(import.meta.dirname, rel), "utf8"),
     ) as { version?: string; dependencies?: Record<string, string> };
 
-  it("installs 2.3.x and declares ~2.3.0", () => {
+  it("installs 2.4.x and declares ~2.4.0", () => {
     const installed = read("../../node_modules/multer/package.json").version;
     const declared = read("../../package.json").dependencies?.multer;
-    const why = "see docs/GOTCHAS.md, multer is pinned to 2.3.x";
-    expect(installed, why).toMatch(/^2\.3\.\d+$/);
-    expect(declared, why).toBe("~2.3.0");
+    const why = "see docs/GOTCHAS.md, multer is pinned to 2.4.x";
+    expect(installed, why).toMatch(/^2\.4\.\d+$/);
+    expect(declared, why).toBe("~2.4.0");
   });
 });

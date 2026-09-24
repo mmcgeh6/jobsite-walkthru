@@ -358,6 +358,7 @@ describe("a genuinely destroyed upload, through real multer", () => {
       held.push(() =>
         realRandomBytes(size, cb as Parameters<typeof realRandomBytes>[1]),
       );
+      return undefined;
     }) as typeof crypto.randomBytes);
     const realCreateWriteStream = fs.createWriteStream;
     const written: fs.WriteStream[] = [];
