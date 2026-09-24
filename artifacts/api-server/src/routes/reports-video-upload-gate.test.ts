@@ -464,19 +464,30 @@ describe("a bracketed field name, through the real router", () => {
 });
 
 /**
- * busboy counts neither fields nor parts unless told to, so without a cap a
+ * busboy puts no cap on how many fields a request carries, so without one a
  * signed-in request could stream small fields into memory for as long as the
- * request timeout allows. Each form sends a handful; seventeen is refused.
+ * request timeout allows. Each form sends a handful; the cap is sixteen.
  */
 describe("a request with more fields than any form sends", () => {
-  const manyFields = (req: request.Test) => {
-    for (let i = 0; i < 17; i += 1) req.field(`f${i}`, "x");
+  const withFields = (req: request.Test, count: number) => {
+    for (let i = 0; i < count; i += 1) req.field(`f${i}`, "x");
     return req;
   };
 
-  it("is refused on the walkthrough upload", async () => {
+  it("takes sixteen fields on the walkthrough upload", async () => {
     insertedValues.length = 0;
-    const res = await manyFields(request(app).post("/generate"))
+    const res = await withFields(request(app).post("/generate"), 15)
+      .field("new_project_name", "Austin Cafe")
+      .attach("video", Buffer.from("not a real video"), {
+        filename: "walkthrough.mov",
+        contentType: "video/quicktime",
+      });
+    expect(res.status).toBe(202);
+  });
+
+  it("refuses seventeen on the walkthrough upload", async () => {
+    insertedValues.length = 0;
+    const res = await withFields(request(app).post("/generate"), 16)
       .field("new_project_name", "Austin Cafe")
       .attach("video", Buffer.from("not a real video"), {
         filename: "walkthrough.mov",
@@ -487,8 +498,20 @@ describe("a request with more fields than any form sends", () => {
     expect(insertedValues.find((v) => "videoPath" in v)).toBeUndefined();
   });
 
-  it("is refused on the photo upload", async () => {
-    const res = await manyFields(request(app).post("/1/findings")).attach(
+  // Sixteen unknown fields reach the photo route's strict schema, which is
+  // what answers; seventeen never get that far.
+  it("takes sixteen fields on the photo upload as far as its schema", async () => {
+    const res = await withFields(request(app).post("/1/findings"), 16).attach(
+      "photo",
+      Buffer.from("not a photo"),
+      { filename: "p.jpg", contentType: "image/jpeg" },
+    );
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Invalid request body" });
+  });
+
+  it("refuses seventeen on the photo upload", async () => {
+    const res = await withFields(request(app).post("/1/findings"), 17).attach(
       "photo",
       Buffer.from("not a photo"),
       { filename: "p.jpg", contentType: "image/jpeg" },
