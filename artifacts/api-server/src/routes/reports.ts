@@ -175,6 +175,11 @@ export const WALKTHROUGH_UPLOAD_LIMITS: UploadLimits = {
   // No form here sends a bracketed field name, so any index above zero is
   // refused before it can allocate. A multi-photo form would need this raised.
   fieldArrayIndexLimit: 0,
+  // busboy counts neither by default, so without these a request could stream
+  // small fields into memory until the request timeout. The form sends three.
+  fields: 16,
+  files: 1,
+  parts: 17,
 };
 
 export const PHOTO_UPLOAD_LIMITS: UploadLimits = {
@@ -183,8 +188,11 @@ export const PHOTO_UPLOAD_LIMITS: UploadLimits = {
   // character can be four bytes, and still far below anything that would let
   // a text field carry a payload. busboy's own default is 1MB.
   fieldSize: 32 * 1024,
-  // Same reason as the walkthrough upload above.
+  // Same reasons as the walkthrough upload above; the form sends six fields.
   fieldArrayIndexLimit: 0,
+  fields: 16,
+  files: 1,
+  parts: 17,
 };
 
 const upload = multer({

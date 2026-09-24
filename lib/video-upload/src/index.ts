@@ -104,9 +104,9 @@ export const VIDEO_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
  *
  * No `s` and no `m` flag, both load-bearing: `.` must not cross a newline and
  * `$` must mean end of input. A browser percent-encodes CR and LF in the
- * multipart filename and multer 2.3 decodes them back, so a name carrying a
- * newline is refused at both ends. It fails CLOSED, on a name no camera
- * produces.
+ * multipart filename and multer 2.3 decodes them back, so an unlabelled upload
+ * whose name carries a newline is refused at both ends. It fails CLOSED, on a
+ * name no camera produces.
  */
 const EXTENSION_PATTERN = /^.+\.([A-Za-z0-9]+)$/;
 

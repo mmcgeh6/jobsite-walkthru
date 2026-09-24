@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fs from "fs";
+import { createRequire } from "module";
 import path from "path";
 import sharp from "sharp";
 import {
@@ -206,6 +207,22 @@ describe("normalizePhoto, HEIC", () => {
       width: 64,
       height: 48,
     });
+  });
+
+  // GHSA-rgj7-g3m4-5g8c. The libheif that decodes HEIC is compiled into
+  // libheif-js, three levels below heic-convert, where `pnpm audit` cannot see
+  // it, so this is the only check that a lockfile change has not moved it back.
+  it("decodes through libheif-js 1.23.2 or later", () => {
+    const fromConvert = createRequire(require.resolve("heic-convert"));
+    const fromDecode = createRequire(fromConvert.resolve("heic-decode"));
+    const { version } = JSON.parse(
+      fs.readFileSync(fromDecode.resolve("libheif-js/package.json"), "utf8"),
+    ) as { version: string };
+    const [major, minor, patch] = version.split(".").map(Number);
+    expect(
+      major * 1e6 + minor * 1e3 + patch,
+      `libheif-js ${version}`,
+    ).toBeGreaterThanOrEqual(1 * 1e6 + 23 * 1e3 + 2);
   });
 });
 

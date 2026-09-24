@@ -1508,8 +1508,8 @@ installed version moves. Everything this repository assumes about the upload
 parser was read at 2.3: the `fileSize + 1` boundary above, the abort cleanup
 that `client-abort.test.ts` measures through the descriptor table, and the
 `fieldArrayIndexLimit` both uploads set to 0. 2.3 also decodes `%0A`, `%0D` and
-`%22` in the file name, so a name carrying a newline is refused at both ends,
-and the resend check compares the decoded name. 2.4.0 additionally decodes field
+`%22` in the file name, so an unlabelled upload whose name carries a newline
+is refused at both ends, and the resend check compares the decoded name. 2.4.0 additionally decodes field
 names, rewrites abort cleanup again and hands busboy `parts + 1`, so a caret
 would take all three on the next install with nothing going red. Read those, run
 the upload tests, then raise the pin.

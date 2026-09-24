@@ -464,6 +464,41 @@ describe("a bracketed field name, through the real router", () => {
 });
 
 /**
+ * busboy counts neither fields nor parts unless told to, so without a cap a
+ * signed-in request could stream small fields into memory for as long as the
+ * request timeout allows. Each form sends a handful; seventeen is refused.
+ */
+describe("a request with more fields than any form sends", () => {
+  const manyFields = (req: request.Test) => {
+    for (let i = 0; i < 17; i += 1) req.field(`f${i}`, "x");
+    return req;
+  };
+
+  it("is refused on the walkthrough upload", async () => {
+    insertedValues.length = 0;
+    const res = await manyFields(request(app).post("/generate"))
+      .field("new_project_name", "Austin Cafe")
+      .attach("video", Buffer.from("not a real video"), {
+        filename: "walkthrough.mov",
+        contentType: "video/quicktime",
+      });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Too many fields" });
+    expect(insertedValues.find((v) => "videoPath" in v)).toBeUndefined();
+  });
+
+  it("is refused on the photo upload", async () => {
+    const res = await manyFields(request(app).post("/1/findings")).attach(
+      "photo",
+      Buffer.from("not a photo"),
+      { filename: "p.jpg", contentType: "image/jpeg" },
+    );
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Too many fields" });
+  });
+});
+
+/**
  * GHSA-wc9g-mqfw-jrwm: `a[4294967294]` followed by `a[]` made multer 2.2.0
  * throw a RangeError inside busboy's emitter, which nothing could catch, so one
  * signed-in request took the whole API process down.
