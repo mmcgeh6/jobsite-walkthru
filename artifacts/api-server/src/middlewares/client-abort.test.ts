@@ -10,6 +10,7 @@ import {
 import express from "express";
 import http from "node:http";
 import net from "node:net";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -337,4 +338,73 @@ describe("a genuinely destroyed upload, through real multer", () => {
       expect(fs.readdirSync(uploadDir)).toEqual([]);
     },
   );
+
+  /**
+   * GHSA-3pph-fpjx-jg34. The disk engine names a file with an async
+   * randomBytes, and before multer 2.4 an abort landing in that gap cleaned up
+   * only files that already had a path, so the file was written in full
+   * afterwards with nothing left to remove it. Holding randomBytes open is what
+   * makes the gap wide enough to hit on every run.
+   */
+  it("removes a file whose name was still being chosen when the upload was interrupted", async () => {
+    seen.length = 0;
+    const realRandomBytes = crypto.randomBytes;
+    const held: (() => void)[] = [];
+    const naming = vi.spyOn(crypto, "randomBytes").mockImplementation(((
+      size: number,
+      cb?: unknown,
+    ) => {
+      if (typeof cb !== "function") return realRandomBytes(size);
+      held.push(() =>
+        realRandomBytes(size, cb as Parameters<typeof realRandomBytes>[1]),
+      );
+    }) as typeof crypto.randomBytes);
+    const realCreateWriteStream = fs.createWriteStream;
+    const written: fs.WriteStream[] = [];
+    const writes = vi.spyOn(fs, "createWriteStream").mockImplementation(((
+      ...args: Parameters<typeof fs.createWriteStream>
+    ) => {
+      const stream = realCreateWriteStream(...args);
+      written.push(stream);
+      return stream;
+    }) as typeof fs.createWriteStream);
+
+    try {
+      const socket = net.connect(port, "127.0.0.1");
+      socket.on("error", () => {});
+      await new Promise<void>((r) => socket.once("connect", () => r()));
+      // The video part is complete, so its stream is ended rather than
+      // destroyed; the request is not, so the abort still has work to clean.
+      socket.write(requestHead(5_000_000));
+      socket.write(
+        Buffer.concat([
+          Buffer.from(partHead),
+          Buffer.alloc(2048, 7),
+          Buffer.from(
+            `\r\n--${boundary}\r\n` +
+              `Content-Disposition: form-data; name="note"\r\n\r\n`,
+          ),
+        ]),
+      );
+      await vi.waitFor(() => expect(held.length).toBe(1), { timeout: 5000 });
+      socket.destroy();
+      await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0), {
+        timeout: 5000,
+      });
+
+      held.shift()!();
+      await vi.waitFor(() => expect(written).toHaveLength(1), {
+        timeout: 5000,
+      });
+      await vi.waitFor(() => expect(written[0].closed).toBe(true), {
+        timeout: 5000,
+      });
+      await vi.waitFor(() => expect(fs.readdirSync(uploadDir)).toEqual([]), {
+        timeout: 2000,
+      });
+    } finally {
+      naming.mockRestore();
+      writes.mockRestore();
+    }
+  });
 });
