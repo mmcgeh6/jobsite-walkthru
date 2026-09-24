@@ -401,8 +401,9 @@ describe("the size limit multer actually enforces", () => {
  * status alone would be green with the limit missing. A reworded message on a
  * future multer bump is an expected red here, not a regression.
  */
+const ARRAY_INDEX_REFUSED = { error: "Field name array index too large" };
+
 describe("a bracketed field name, through the real router", () => {
-  const REFUSED = { error: "Field name array index too large" };
   const video = () => ({
     buffer: Buffer.from("not a real video"),
     options: { filename: "walkthrough.mov", contentType: "video/quicktime" },
@@ -418,7 +419,7 @@ describe("a bracketed field name, through the real router", () => {
         .field("new_project_name", "Austin Cafe")
         .attach("video", buffer, options);
       expect(res.status).toBe(400);
-      expect(res.body).toEqual(REFUSED);
+      expect(res.body).toEqual(ARRAY_INDEX_REFUSED);
       expect(insertedValues.find((v) => "videoPath" in v)).toBeUndefined();
     });
 
@@ -431,7 +432,7 @@ describe("a bracketed field name, through the real router", () => {
           contentType: "image/jpeg",
         });
       expect(res.status).toBe(400);
-      expect(res.body).toEqual(REFUSED);
+      expect(res.body).toEqual(ARRAY_INDEX_REFUSED);
     });
   }
 
@@ -467,28 +468,12 @@ describe("a bracketed field name, through the real router", () => {
  * throw a RangeError inside busboy's emitter, which nothing could catch, so one
  * signed-in request took the whole API process down.
  *
- * Its own app and its own block, so that on a vulnerable multer the crash it
- * causes cannot take the rest of this file's cases down with it.
+ * Its own block so it can be run alone with `-t`: on a vulnerable multer the
+ * throw fails the whole vitest run, not only this case.
  */
 describe("GHSA-wc9g: a crafted pair of field names", () => {
-  let crashApp: express.Express;
-  beforeAll(async () => {
-    const router = (await import("./reports")).default;
-    crashApp = express();
-    crashApp.use((req, _res, next) => {
-      (req as unknown as { log: Record<string, () => void> }).log = {
-        info: () => {},
-        warn: () => {},
-        error: () => {},
-      };
-      next();
-    });
-    crashApp.use(router);
-    crashApp.use(errorHandler);
-  });
-
   it("is answered with a 400 rather than crashing the process", async () => {
-    const res = await request(crashApp)
+    const res = await request(app)
       .post("/generate")
       .field("a[4294967294]", "x")
       .field("a[]", "y")
@@ -499,16 +484,15 @@ describe("GHSA-wc9g: a crafted pair of field names", () => {
       })
       .timeout(2000);
     expect(res.status, "GHSA-wc9g: the request must be answered").toBe(400);
-    expect(res.body).toEqual({ error: "Field name array index too large" });
+    expect(res.body).toEqual(ARRAY_INDEX_REFUSED);
   });
 });
 
 /**
  * The multer version whose upload behaviour was actually read, installed AND
  * declared. The fileSize + 1 rule, the array-index limit and the abort cleanup
- * above were all read at 2.3.x; 2.4.0 also decodes field names, rewrites abort
- * cleanup and hands busboy parts + 1. Lifting the tilde is a decision with a
- * known diff (docs/GOTCHAS.md, "multer is pinned to 2.3.x"), so it goes red.
+ * above were all read at 2.3.x. Lifting the tilde is a decision with a known
+ * diff (docs/GOTCHAS.md, "multer is pinned to 2.3.x"), so it goes red.
  */
 describe("the multer version this upload path was read at", () => {
   const read = (rel: string) =>
