@@ -548,8 +548,8 @@ describe("GHSA-wc9g: a crafted pair of field names", () => {
 
 /**
  * The multer version whose upload behaviour was actually read, installed AND
- * declared. The fileSize + 1 rule, the array-index limit and the abort cleanup
- * above were all read at 2.4.x. Lifting the tilde is a decision with a known
+ * declared. The fileSize + 1 rule, the field cap, the array-index limit and the
+ * abort cleanup above were all read at 2.4.x. Lifting the tilde is a decision with a known
  * diff (docs/GOTCHAS.md, "multer is pinned to 2.4.x"), so it goes red.
  */
 describe("the multer version this upload path was read at", () => {

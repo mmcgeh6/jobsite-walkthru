@@ -1482,7 +1482,7 @@ API's `fileFilter` and `compression-lab.tsx` ask, and the lab exists to measure
 exactly the oversized walkthroughs the upload screen refuses. Folding size in
 looks like tidying and would disable the instrument.
 
-It compares `>`, and the reason is on the far end: multer 2.3 hands busboy
+It compares `>`, and the reason is on the far end: multer (since 2.3) hands busboy
 `fileSize + 1`, and busboy emits `limit` when a part's running total reaches
 that, so the server accepts a file of exactly the ceiling and refuses one byte
 over. multer 2.2 passed the limit through unchanged, and the comparison was
@@ -1507,12 +1507,13 @@ message. That is the one byte of disagreement a partial rollback costs.
 installed version moves. Everything this repository assumes about the upload
 parser was read at 2.4: the `fileSize + 1` boundary above, the abort cleanup
 that `client-abort.test.ts` measures through the descriptor table and through
-an upload interrupted while its file is still being named, and the
-`fieldArrayIndexLimit` both uploads set to 0. Since 2.3 multer decodes `%0A`,
+an upload interrupted while its file is still being named, the `fields` cap
+and its "Too many fields" refusal, and the `fieldArrayIndexLimit` both uploads
+set to 0. Since 2.3 multer decodes `%0A`,
 `%0D` and `%22` in the file name, so an unlabelled upload whose name carries a
 newline is refused at both ends, and the resend check compares the decoded
 name; 2.4 decodes field names the same way. 2.4 also refuses, when the upload
-is built, any limit that is not a whole number or `Infinity`, so a fractional
+is built, any limit that is not a non-negative integer or `Infinity`, so a fractional
 limit throws at startup instead of silently switching the limit off. A caret
 would take the next minor's changes on install with nothing going red. Read
 its diff, run the upload tests, then raise the pin.
@@ -1522,7 +1523,10 @@ index in a field name. No form here sends a bracketed name, so both uploads
 refuse an index above zero (`a[0]` passes; the comparison is `>`). The refusal,
 and the other new codes (`INVALID_FIELD_NAME`, `STREAM_DESTROYED`), are
 `MulterError`s, so `error-handler.ts` answers 400 with multer's own sentence and
-none of them reaches Sentry.
+none of them reaches Sentry. Since 2.4 a size or unexpected-file refusal also
+carries the uploader's file name as `err.filename`, so it is in the logged
+error (our own log already records it, see `job-runner.ts`), and the
+unexpected-file sentence reads "Unexpected file field".
 
 `pnpm audit` cannot see the libheif that decodes HEIC photos: it is compiled
 into `libheif-js`, which `heic-convert` pulls in. Its version is answered by

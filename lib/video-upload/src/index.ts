@@ -104,7 +104,7 @@ export const VIDEO_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
  *
  * No `s` and no `m` flag, both load-bearing: `.` must not cross a newline and
  * `$` must mean end of input. A browser percent-encodes CR and LF in the
- * multipart filename and multer 2.3 decodes them back, so an unlabelled upload
+ * multipart filename and multer (since 2.3) decodes them back, so an unlabelled upload
  * whose name carries a newline is refused at both ends. One disagreement is
  * left: multer also decodes a name that literally contains `%0A`, which the
  * browser never escaped, so that name passes here and is refused on arrival.
@@ -217,7 +217,7 @@ export const OVERSIZED_WALKTHROUGH_MESSAGE = `Video exceeds the ${MAX_WALKTHROUG
  * Whether an upload is too big to send, asked the way the SERVER asks it.
  *
  * `>`, and matching the server exactly is the whole reason this is a named
- * function rather than an inline comparison. multer 2.3 hands busboy
+ * function rather than an inline comparison. multer (since 2.3) hands busboy
  * `fileSize + 1` (`lib/make-middleware.js`), and busboy emits `limit` when a
  * part's running total reaches that, so the server accepts a file whose length
  * is exactly the ceiling and refuses one byte over.

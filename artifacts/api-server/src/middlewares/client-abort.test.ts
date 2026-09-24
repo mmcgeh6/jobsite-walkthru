@@ -117,7 +117,7 @@ describe("a genuinely destroyed upload, through real multer", () => {
   let server: http.Server;
   let port: number;
   let uploadDir: string;
-  const seen: { err: unknown; level: string }[] = [];
+  const seen: { err: unknown; level: string; probe?: string }[] = [];
 
   beforeAll(async () => {
     uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), "abort-gate-"));
@@ -127,10 +127,12 @@ describe("a genuinely destroyed upload, through real multer", () => {
     // BEFORE the route: errorHandler reads `req.log`, and a middleware
     // registered after the route never runs for a request the route errored on.
     app.use((req, _res, next) => {
+      const probe = req.get("x-probe");
       (req as unknown as { log: unknown }).log = {
         error: (o: { err: unknown }) =>
-          seen.push({ err: o.err, level: "error" }),
-        info: (o: { err: unknown }) => seen.push({ err: o.err, level: "info" }),
+          seen.push({ err: o.err, level: "error", probe }),
+        info: (o: { err: unknown }) =>
+          seen.push({ err: o.err, level: "info", probe }),
       };
       next();
     });
@@ -347,7 +349,6 @@ describe("a genuinely destroyed upload, through real multer", () => {
    * makes the gap wide enough to hit on every run.
    */
   it("removes a file whose name was still being chosen when the upload was interrupted", async () => {
-    seen.length = 0;
     const realRandomBytes = crypto.randomBytes;
     const held: (() => void)[] = [];
     const naming = vi.spyOn(crypto, "randomBytes").mockImplementation(((
@@ -369,14 +370,19 @@ describe("a genuinely destroyed upload, through real multer", () => {
       written.push(stream);
       return stream;
     }) as typeof fs.createWriteStream);
+    const socket = net.connect(port, "127.0.0.1");
+    socket.on("error", () => {});
 
     try {
-      const socket = net.connect(port, "127.0.0.1");
-      socket.on("error", () => {});
       await new Promise<void>((r) => socket.once("connect", () => r()));
       // The video part is complete, so its stream is ended rather than
       // destroyed; the request is not, so the abort still has work to clean.
-      socket.write(requestHead(5_000_000));
+      socket.write(
+        requestHead(5_000_000).replace(
+          "\r\n\r\n",
+          "\r\nX-Probe: naming\r\n\r\n",
+        ),
+      );
       socket.write(
         Buffer.concat([
           Buffer.from(partHead),
@@ -389,9 +395,13 @@ describe("a genuinely destroyed upload, through real multer", () => {
       );
       await vi.waitFor(() => expect(held.length).toBe(1), { timeout: 5000 });
       socket.destroy();
-      await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0), {
-        timeout: 5000,
-      });
+      await vi.waitFor(
+        () => expect(seen.some((r) => r.probe === "naming")).toBe(true),
+        { timeout: 5000 },
+      );
+      // The abort has finished its cleanup and no file has a path yet: the
+      // window the advisory describes.
+      expect(written).toHaveLength(0);
 
       held.shift()!();
       await vi.waitFor(() => expect(written).toHaveLength(1), {
@@ -404,6 +414,8 @@ describe("a genuinely destroyed upload, through real multer", () => {
         timeout: 2000,
       });
     } finally {
+      socket.destroy();
+      while (held.length > 0) held.shift()!();
       naming.mockRestore();
       writes.mockRestore();
     }
